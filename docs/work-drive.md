@@ -183,12 +183,14 @@ stops. It never detaches a drive in use, or while another profile's agent, a tas
 runs on the machine: the task then finds the drive in place, and the setup says that SYSTEM's
 own mount of it is untried.
 
-**Doctor** (`proofkin doctor --profile <profile>`) checks the task: that its triggers, account,
-battery settings and script are the ones above, and the last failure in `mount.log` with its
-time. It says when the task was changed or, on an English Windows, isn't there. A setup of an
-earlier release made the task with `/SC ONSTART` alone. Doctor names it: *the start-up task is
-an earlier release's: it tries once, only when Windows starts, never on battery, and logs
-nothing*. To repair any of these, stop the profile's agent and run:
+**Doctor** (`proofkin doctor --profile <profile>`) checks the task: that its triggers with their
+delay, its account and its battery settings are the ones above, that it runs Windows' own
+PowerShell with exactly the setup's script and nothing else, and the last failure in `mount.log`
+with its time. It says when the task was changed or, on an English Windows, isn't there. The setup
+records which volume the drive is, so another Dev Drive that got its letter isn't taken for it.
+A setup of an earlier release made the task with `/SC ONSTART` alone. Doctor names it: *the
+start-up task is an earlier release's: it tries once, only when Windows starts, never on
+battery, and logs nothing*. To repair any of these, stop the profile's agent and run:
 
 ```powershell
 proofkin setup work-drive --profile P

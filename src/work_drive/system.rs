@@ -229,8 +229,9 @@ pub(crate) fn make_task(windows: &Path, drive: &Drive) -> Result<String, String>
 }
 
 /// Windows' own PowerShell, in `windows`, the Windows folder.
-fn powershell_path(windows: &Path) -> PathBuf {
-    windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+pub(super) fn powershell_path(windows: &Path) -> PathBuf {
+    let parts = ["System32", "WindowsPowerShell", "v1.0", "powershell.exe"];
+    super::under(super::Os::Windows, windows, &parts)
 }
 
 /// The machine, elevated, as the setup tries its start-up task, with the Windows folder.
@@ -1316,6 +1317,59 @@ mod windows {
             );
         }
 
+        /// Gives the folder back to the account as it goes, so it can be removed: its owner,
+        /// the account unless it runs elevated, may always change its DACL.
+        struct GiveBack<'a>(&'a Path, String);
+        impl Drop for GiveBack<'_> {
+            fn drop(&mut self) {
+                let _ = set_dacl(self.0, &format!("D:P(A;OICI;FA;;;{})", self.1));
+            }
+        }
+
+        /// #5056: the log the mount task's own script makes, with Windows' icacls, in a folder
+        /// only SYSTEM and administrators may use, lets every user read it and no more: doctor,
+        /// unelevated, reads it by its path, and can't write it or list its folder.
+        #[test]
+        fn an_unelevated_doctor_reads_the_mount_log_and_cant_write_it() {
+            let root = tempfile::tempdir().unwrap();
+            let account = account_sid().unwrap();
+            let folder = root.path().join("private");
+            fs::create_dir(&folder).unwrap();
+            // The account stands in for SYSTEM while the script runs.
+            let writer = format!("{ADMINISTRATORS_ONLY}(A;OICI;FA;;;{account})");
+            set_dacl(&folder, &writer).unwrap();
+            let drive = crate::work_drive::tests::made_drive(&folder.join("w.vhdx"));
+            let script = crate::work_drive::mount_task::script_lines(&drive).join(" ");
+            let stand_ins = "function Get-DiskImage { throw 'locked' }; function Start-Sleep { };";
+            let ran = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("{stand_ins} {script}"))
+                .output()
+                .unwrap();
+            assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+
+            let log = folder.join("mount.log");
+            let (_, aces) = parts(&dacl_of(&log).unwrap());
+            let users: Vec<&String> = aces.iter().filter(|ace| ace.ends_with(";BU")).collect();
+            assert_eq!(users, ["A;;FR;;;BU"], "{aces:?}");
+
+            // As SYSTEM leaves them: nothing is the account's own.
+            let _log_back = GiveBack(&log, account.clone());
+            let _folder_back = GiveBack(&folder, account);
+            set_dacl(&log, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)").unwrap();
+            set_dacl(&folder, ADMINISTRATORS_ONLY).unwrap();
+            let read = fs::read_to_string(&log).unwrap();
+            assert!(read.contains("try 20 of 20: locked"), "{read}");
+            // An elevated run, as CI's may be, is an administrator's.
+            if fs::read_dir(&folder).is_err() {
+                let written = fs::OpenOptions::new().append(true).open(&log);
+                assert_eq!(
+                    written.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            }
+        }
+
         /// #2268: the setup makes the work folder on the Dev Drive, and those above it that
         /// aren't there, so that only the account, SYSTEM and the administrators may use them,
         /// whatever the drive's root lets every account do, as the account's own folders are.
@@ -1324,15 +1378,6 @@ mod windows {
         /// the administrators alone; one there already must be theirs, and no link.
         #[test]
         fn the_setup_makes_its_folders_for_their_owners_alone() {
-            /// Gives the folder back to the account as it goes, so it can be removed: its owner,
-            /// the account unless it runs elevated, may always change its DACL.
-            struct GiveBack<'a>(&'a Path, String);
-            impl Drop for GiveBack<'_> {
-                fn drop(&mut self) {
-                    let _ = set_dacl(self.0, &format!("D:P(A;OICI;FA;;;{})", self.1));
-                }
-            }
-
             let root = tempfile::tempdir().unwrap();
             let account = account_sid().unwrap();
             let theirs = format!("{ADMINISTRATORS_ONLY}(A;OICI;FA;;;{account})");

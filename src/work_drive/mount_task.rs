@@ -5,6 +5,10 @@ use std::any::Any;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+use super::system::powershell_path;
 use super::{Drive, MOUNT_TASK, OsCommand, check_drive_script, load_record, powershell};
 use super::{single_quoted, under};
 use crate::setup::ToolError;
@@ -148,32 +152,109 @@ fn escaped(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// What is wrong with the task whose definition Windows gave as `xml`, if anything: it must
-/// start when this release's does, as SYSTEM, and run its script for `drive`.
-fn outdated(drive: &Drive, xml: &str) -> Option<&'static str> {
-    // Without the zero bytes UTF-16 has, should schtasks print that.
-    let packed = |text: &str| -> String {
-        let kept = |c: &char| !c.is_whitespace() && *c != '\0';
-        text.chars().filter(kept).collect()
+/// The elements of `xml`, a task's definition as Windows gave it, each by its path, such as
+/// `Task/Actions/Exec`, with its own text: those before the first part that isn't XML.
+fn elements(xml: &str) -> Vec<(String, String)> {
+    // Without the zero bytes UTF-16 has, should schtasks print that, nor what marks it.
+    let xml = xml.replace('\0', "");
+    let mut reader = Reader::from_str(xml.trim_start_matches(|c| c != '<'));
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    while let Ok(event) = reader.read_event() {
+        let text = match &event {
+            Event::Start(element) | Event::Empty(element) => {
+                let name = element.local_name();
+                let name: &str = name.as_ref();
+                let path = match open.last() {
+                    Some(&parent) => format!("{}/{name}", found[parent].0),
+                    None => name.to_owned(),
+                };
+                if matches!(event, Event::Start(_)) {
+                    open.push(found.len());
+                }
+                found.push((path, String::new()));
+                continue;
+            }
+            Event::End(_) => {
+                open.pop();
+                continue;
+            }
+            Event::Text(text) => text.to_string(),
+            Event::GeneralRef(name) => format!("&{};", &**name),
+            Event::Eof => break,
+            _ => continue,
+        };
+        if let Some(&element) = open.last() {
+            found[element].1.push_str(&text);
+        }
+    }
+    for (_, text) in &mut found {
+        if let Ok(plain) = quick_xml::escape::unescape(text) {
+            *text = plain.trim().to_owned();
+        }
+    }
+    found
+}
+
+/// Whether `said` is `ours` as schtasks prints it: in the console's code page, which may not
+/// have a path's letters, so each one outside ASCII may read as one to four others.
+fn reads_as(said: &str, ours: &str) -> bool {
+    let Some(other) = ours.find(|c: char| !c.is_ascii()) else {
+        return said == ours;
     };
-    let xml = packed(xml);
-    if !xml.contains(&format!("<Version>{MOUNT_VERSION}</Version>")) {
+    let (start, rest) = ours.split_at(other);
+    let Some(said) = said.strip_prefix(start) else {
+        return false;
+    };
+    let others = rest.find(|c: char| c.is_ascii()).unwrap_or(rest.len());
+    let most = 4 * rest[..others].chars().count();
+    let mut ends = said.char_indices().map(|(at, c)| at + c.len_utf8());
+    ends.by_ref()
+        .take(most)
+        .any(|end| reads_as(&said[end..], &rest[others..]))
+}
+
+/// What is wrong with the task whose definition Windows gave as `xml`, if anything: it must
+/// start when this release's does, as SYSTEM, and run its script for `drive` and nothing else,
+/// with Windows' own PowerShell at `powershell`.
+fn outdated(drive: &Drive, powershell: &Path, xml: &str) -> Option<&'static str> {
+    let said = elements(xml);
+    let ours = elements(&definition(drive, powershell));
+    let is = |path: &str, want: &str| {
+        let mut texts = said.iter().filter(|(at, _)| at == path);
+        texts.next().is_some_and(|(_, text)| text == want) && texts.next().is_none()
+    };
+    if !is("Task/RegistrationInfo/Version", &MOUNT_VERSION.to_string()) {
         return Some(EARLIER);
     }
     let settings = [
-        "<BootTrigger>",
-        "<LogonTrigger>",
-        "<UserId>S-1-5-18<",
-        "<DisallowStartIfOnBatteries>false<",
-        "<StopIfGoingOnBatteries>false<",
-        "<StartWhenAvailable>true<",
+        ("Task/Principals/Principal/UserId", "S-1-5-18"),
+        ("Task/Settings/DisallowStartIfOnBatteries", "false"),
+        ("Task/Settings/StopIfGoingOnBatteries", "false"),
+        ("Task/Settings/StartWhenAvailable", "true"),
     ];
-    // schtasks prints in the console's code page, which may not have a path's letters.
-    let mut script = script_lines(drive).into_iter().filter(|l| l.is_ascii());
-    let ours = settings.iter().all(|part| xml.contains(part))
-        && !xml.contains("<Enabled>false<")
-        && script.all(|line| xml.contains(&packed(&escaped(&line))));
-    (!ours).then_some("the start-up task was changed since the setup made it")
+    // All that is in `part`, but that it is enabled: Windows may leave that out.
+    let within = |all: &[(String, String)], part: &str| {
+        let kept = |(path, text): &&(String, String)| {
+            path.starts_with(part) && !(path.ends_with("/Enabled") && text == "true")
+        };
+        let mut kept: Vec<_> = all.iter().filter(kept).cloned().collect();
+        kept.sort();
+        kept
+    };
+    let same = |part: &str| {
+        let (said, ours) = (within(&said, part), within(&ours, part));
+        said.len() == ours.len()
+            && said.iter().zip(&ours).all(|((at, text), (path, want))| {
+                let program = path.ends_with("/Command") && text.eq_ignore_ascii_case(want);
+                at == path && (program || reads_as(text, want))
+            })
+    };
+    let unchanged = settings.iter().all(|(path, want)| is(path, want))
+        && !is("Task/Settings/Enabled", "false")
+        && same("Task/Triggers/")
+        && same("Task/Actions/");
+    (!unchanged).then_some("the start-up task was changed since the setup made it")
 }
 
 /// Whether Windows has a drive at `root`: some drivers' volumes have no canonical path.
@@ -182,11 +263,17 @@ pub(super) fn there(facts: &dyn OsFacts, root: &Path) -> bool {
     facts.real_path(root).is_some() || volume().is_some()
 }
 
-/// Whether the drive is mounted at `root`, which is `there`, as far as an unelevated process can
-/// tell: not when the volume there isn't ReFS, as a Dev Drive is.
-pub(super) fn mounted(facts: &dyn OsFacts, root: &Path, there: bool) -> bool {
-    let system = facts.volume(root).and_then(|volume| volume.file_system);
-    there && system.is_none_or(|system| system.eq_ignore_ascii_case("ReFS"))
+/// Whether `drive` is mounted at `root`, which is `there`, as far as an unelevated process can
+/// tell: not when the volume there isn't the one the setup recorded, or isn't ReFS, as a Dev
+/// Drive is.
+pub(super) fn mounted(facts: &dyn OsFacts, drive: &Drive, root: &Path, there: bool) -> bool {
+    let (system, id) = facts
+        .volume(root)
+        .map_or((None, None), |volume| (volume.file_system, volume.id));
+    let same = |ours: &String| id.is_some_and(|id| id.eq_ignore_ascii_case(ours));
+    there
+        && system.is_none_or(|system| system.eq_ignore_ascii_case("ReFS"))
+        && drive.volume.as_ref().is_none_or(same)
 }
 
 /// What the setup repairs of `drive`, which is `mounted` or not, and its task: nothing when the
@@ -203,7 +290,10 @@ pub(super) fn problems(facts: &dyn OsFacts, drive: &Drive, mounted: bool) -> Vec
     }
     let asked = facts.run("schtasks", &["/Query", "/TN", &drive.task, "/XML"]);
     let wrong = match asked {
-        Ok(xml) => outdated(drive, &xml),
+        Ok(xml) => {
+            let windows = facts.windows_folder().unwrap_or_default();
+            outdated(drive, &powershell_path(&windows), &xml)
+        }
         Err(_) if drive.task_version < MOUNT_VERSION => Some(EARLIER),
         // Any account may read this release's task, so Windows means it. In another language
         // than English, the setup's record stands.
@@ -248,7 +338,8 @@ pub(crate) fn finding(
         Err(error) => return found(Status::Miss, format!("{error:#}")),
     };
     let root = under(Os::Windows, Path::new(&format!("{}:\\", drive.letter)), &[]);
-    let problems = problems(facts, &drive, mounted(facts, &root, there(facts, &root)));
+    let mounted = mounted(facts, &drive, &root, there(facts, &root));
+    let problems = problems(facts, &drive, mounted);
     let log = log_path(&drive);
     let last = match read(&log) {
         Ok(bytes) => last_failure(&bytes)
@@ -513,7 +604,8 @@ function icacls { };
     #[test]
     fn the_mount_task_starts_with_windows_and_at_sign_in_also_on_battery() {
         let drive = made_drive(Path::new(r"C:\Dev & Drives\it's.vhdx"));
-        let xml = definition(&drive, Path::new(r"C:\Windows\powershell.exe"));
+        let powershell = Path::new(r"C:\Windows\powershell.exe");
+        let xml = definition(&drive, powershell);
         let flat: String = xml.split_whitespace().collect();
         for want in [
             "<BootTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></BootTrigger>",
@@ -528,12 +620,70 @@ function icacls { };
         ] {
             assert!(flat.contains(want), "{want} in\n{xml}");
         }
-        assert_eq!(outdated(&drive, &xml), None);
+        assert_eq!(outdated(&drive, powershell, &xml), None);
         let script = script_lines(&drive).join(" ");
         assert!(
             !script.contains(['"', '%', '<', '>']) && !script.contains("$("),
             "{script}"
         );
+    }
+
+    /// #5056: a task is the setup's only when all that starts it and all it runs are: Windows'
+    /// own PowerShell, with the whole script and its paths' spaces, half a minute after Windows
+    /// starts. Windows may leave out what is its default, add settings and print a path's
+    /// letters as others.
+    #[test]
+    fn a_task_that_runs_or_starts_otherwise_than_the_setups_was_changed() {
+        let powershell = powershell_path(Path::new(r"C:\Windows"));
+        let drive = made_drive(Path::new(r"C:\Dev Drives\work.vhdx"));
+        let xml = definition(&drive, &powershell);
+        let replaced = |from: &str, to: &str| {
+            assert!(xml.contains(from), "{from}");
+            xml.replace(from, to)
+        };
+        let program = powershell.to_string_lossy();
+        let two_programs = "    </Exec>\n    <Exec><Command>calc.exe</Command></Exec>\n";
+        for changed in [
+            replaced(&program, r"C:\Users\me\powershell.exe"),
+            replaced("-Command \"", "-Command \"exit 0; "),
+            replaced("exit 1\"", "exit 1\" more"),
+            replaced("-NoProfile ", ""),
+            replaced("      <Delay>PT30S</Delay>\n", ""),
+            replaced("PT30S", "PT30M"),
+            replaced(r"C:\Dev Drives\work.vhdx", r"C:\DevDrives\work.vhdx"),
+            replaced("    </Exec>\n", two_programs),
+            replaced("<LogonTrigger>", "<LogonTrigger><UserId>me</UserId>"),
+            replaced("<UserId>S-1-5-18<", "<UserId>S-1-5-19<"),
+            replaced("<Enabled>true<", "<Enabled>false<"),
+        ] {
+            let found = outdated(&drive, &powershell, &changed);
+            assert!(
+                found.is_some_and(|why| why.contains("was changed")),
+                "{changed}"
+            );
+        }
+
+        let defaults = replaced("      <Enabled>true</Enabled>\n", "")
+            .replace("<LogonTrigger>\n    </LogonTrigger>", "<LogonTrigger />")
+            .replace("<Settings>", "<Settings><Priority>7</Priority>")
+            .replace('\'', "&apos;")
+            .replace('\n', "\r\n");
+        assert!(defaults.contains("<LogonTrigger />"), "{defaults}");
+        assert_eq!(outdated(&drive, &powershell, &defaults), None);
+
+        let drive = made_drive(Path::new(r"C:\Büro\日本\work.vhdx"));
+        let xml = definition(&drive, &powershell);
+        for (from, to, same) in [
+            ("ü", "ü", true),
+            ("ü", "?", true),
+            ("日本", "\u{fffd}{\u{fffd}\\", true),
+            ("Büro", "Buero", true),
+            ("Büro", "Bro", false),
+            ("work.vhdx", "other.vhdx", false),
+        ] {
+            let found = outdated(&drive, &powershell, &xml.replace(from, to));
+            assert_eq!(found.is_none(), same, "{from} as {to}");
+        }
     }
 
     /// A machine whose task, when run, ends with `status`, mounting the drive if 0, or logs
@@ -673,7 +823,7 @@ function icacls { };
     fn doctor_names_an_earlier_releases_mount_task_and_the_last_failure() {
         let home = tempfile::tempdir().unwrap();
         let mut drive = made_drive(Path::new(r"C:\D\w.vhdx"));
-        let xml = definition(&drive, Path::new("powershell.exe"));
+        let xml = definition(&drive, &powershell_path(Path::new(r"C:\Windows")));
         let boot_only = xml.replace("LogonTrigger", "OtherTrigger");
         let on_mains = xml.replace("OnBatteries>false", "OnBatteries>true");
         let other_script = xml.replace("$try -le 20", "$try -le 1");
@@ -703,7 +853,9 @@ function icacls { };
         ] {
             drive.task_version = version;
             save_record(home.path(), &recorded(&drive, Path::new(r"W:\proofkin"))).unwrap();
-            let mut facts = Fake::new(Os::Windows).answer_prefix("schtasks /Query", answer);
+            let mut facts = Fake::new(Os::Windows)
+                .var("SystemRoot", r"C:\Windows")
+                .answer_prefix("schtasks /Query", answer);
             if there {
                 facts = facts.exists(&[r"W:\"]).volume(r"W:\", r"W:\", "ReFS");
             }

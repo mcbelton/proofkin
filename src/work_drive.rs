@@ -53,6 +53,7 @@ pub use copy::Pace;
 pub use missing::{MissingDrive, missing_drive};
 pub(crate) use mount_task::finding;
 pub use system::SystemMachine;
+pub(crate) use system::windows_folder;
 
 use copy::{BUSY_PERCENT, Copied, Event};
 use mount_task::{MOUNT_VERSION, mounted, problems, there, try_task};
@@ -409,6 +410,10 @@ pub struct Drive {
     /// The setup tried the task, and it couldn't mount the drive.
     #[serde(default)]
     task_failed: bool,
+    /// Its volume's own name, as Windows gave it once the drive was made or its task repaired:
+    /// another volume may get its letter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume: Option<String>,
 }
 
 /// A toolchain cache the setup moves, by its variable.
@@ -1215,7 +1220,7 @@ impl Setup<'_> {
             && let Some(drive) = &record.drive
         {
             let root = self.machine.drive_root(drive.letter);
-            let there = mounted(facts, &root, root.is_dir());
+            let there = mounted(facts, drive, &root, root.is_dir());
             // To a drive `--to` names, the setup moves without one that isn't there.
             let leaves = !there && self.options.to.is_some();
             let problems = match leaves {
@@ -1619,6 +1624,7 @@ impl Setup<'_> {
             task: MOUNT_TASK.to_owned(),
             task_version: MOUNT_VERSION,
             task_failed: false,
+            volume: None,
         })
     }
 
@@ -1978,7 +1984,14 @@ impl Setup<'_> {
         for line in said.lines().filter(|line| !line.trim().is_empty()) {
             out(format!("  {line}"));
         }
-        save_record(&self.home, record)
+        let mut record = record.clone();
+        if let Some(drive) = &mut record.drive {
+            // The try has just checked that the letter is a partition of the drive's file.
+            let root = self.machine.drive_root(drive.letter);
+            let volume = self.machine.facts().volume(&root);
+            drive.volume = volume.and_then(|volume| volume.id).or(drive.volume.take());
+        }
+        save_record(&self.home, &record)
     }
 
     /// Copies, at a pace, `from` to `to`, then compares the copy with it.
@@ -2526,6 +2539,7 @@ pub(crate) mod tests {
             task: MOUNT_TASK.to_owned(),
             task_version: MOUNT_VERSION,
             task_failed: false,
+            volume: None,
         }
     }
 
@@ -3498,6 +3512,57 @@ pub(crate) mod tests {
             let (outcome, said) = repair(&machine);
             assert_eq!(outcome.unwrap(), Outcome::Nothing, "{said}");
             assert_eq!(machine.elevated.borrow().len(), 2);
+        }
+    }
+
+    /// #5056: the setup records which volume its drive is, so another Dev Drive that got the
+    /// letter isn't taken for it: the setup then moves nothing there, and mounts its own again.
+    #[test]
+    fn the_setup_moves_nothing_to_another_dev_drive_on_its_drives_letter() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let profile = profile_in(&home);
+        fs::create_dir_all(profile.worktrees_dir().join("notes")).unwrap();
+        let drive = root.path().join("W");
+        let work = drive.join("proofkin");
+        fs::create_dir_all(&work).unwrap();
+        let mut old = made_drive(Path::new(r"C:\ProgramData\Proofkin\work-drive.vhdx"));
+        old.task_version = 0;
+        save_record(&home, &recorded(&old, &work)).unwrap();
+        let machine = |id: &str| {
+            let facts = Fake::new(Os::Windows)
+                .exists(&[text(root.path()).as_str(), text(&work).as_str()])
+                .volume(&text(root.path()), r"C:\", "NTFS")
+                .volume(&text(&drive), r"W:\", "ReFS")
+                .volume_id(id)
+                .answer("fsutil devdrv query", Ok(ALLOWED))
+                .answer_prefix("fsutil devdrv query ", denied())
+                .answer_prefix("schtasks /Query", denied());
+            let mut machine = FakeMachine::new(facts);
+            machine.roots = vec![('W', drive.clone())];
+            machine
+        };
+        let (ours, other) = (r"\\?\Volume{1}\", r"\\?\Volume{2}\");
+        let (outcome, said) = run_setup(
+            &profile,
+            &Options::default(),
+            &machine(ours),
+            &Answers::new(&["y"]),
+        );
+        assert_eq!(outcome.unwrap(), Outcome::Done, "{said}");
+        let made = load_record(&home).unwrap().unwrap().drive.unwrap();
+        assert_eq!(made.volume.as_deref(), Some(ours));
+
+        let other_profile = Profile::open_in(&home.join("profiles"), "other").unwrap();
+        other_profile.save().unwrap();
+        fs::create_dir_all(other_profile.worktrees_dir().join("notes")).unwrap();
+        for (id, mounted) in [(ours, true), (other, false)] {
+            let none = Answers::default();
+            let (outcome, said) = run_setup(&other_profile, &dry_run(), &machine(id), &none);
+            assert_eq!(outcome.unwrap(), Outcome::Shown, "{said}");
+            let missing = said.contains("the drive isn't mounted as W:");
+            assert_eq!(missing, !mounted, "{said}");
+            assert_eq!(said.contains("Copy "), mounted, "{said}");
         }
     }
 

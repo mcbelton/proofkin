@@ -1410,13 +1410,16 @@ fn check_tools_ready(
     let shares = profile.shares()?;
     let (mut ready, mut checked) = (true, false);
     let mut told = BTreeMap::new();
-    let on_drive = missing.is_some_and(MissingDrive::explains_path);
     for share in &shares.shares {
         let mut found =
             crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
         checked |= !found.is_empty();
         let not_found = |problem: &String| problem.contains("(not on PATH)");
-        found.retain(|check| !on_drive || !check.problems.iter().any(not_found));
+        found.retain(|check| {
+            let program = check.tool.program();
+            !(missing.is_some_and(|missing| missing.explains_program(program))
+                && check.problems.iter().any(not_found))
+        });
         for check in &found {
             ready &= report(check.ok(), &check.what, check.detail());
         }
@@ -1466,18 +1469,22 @@ fn keep_tools(
     }
 }
 
+/// Whether `text`, a line on what a hook setup lacks, is on a hook tool that `missing` explains.
+fn took_hook_tool(missing: &MissingDrive, text: &str) -> bool {
+    use crate::hook_setup::Tool;
+    [Tool::PreCommit, Tool::Lefthook, Tool::Node]
+        .iter()
+        .any(|tool| text.ends_with(tool.hint()) && missing.explains_program(tool.program()))
+}
+
 /// Doctor's lines on the git hook setups of each of `profile`'s shared folders (see
 /// [`crate::hook_setup`]): which it has, or that it has none, and each hook tool or environment
 /// they need that this machine lacks, with how to install it. They don't make the machine
 /// unready: steps' commits don't run hooks. It leaves out a tool that isn't found while
 /// `missing`, a work drive that isn't mounted, explains it.
 fn hook_setup_lines(profile: &Profile, missing: Option<&MissingDrive>) -> Result<Vec<String>> {
-    use crate::hook_setup::{Line, Tool, Worker, folder_lines};
-    let on_drive = missing.is_some_and(MissingDrive::explains_path);
-    let lacks_tool = |text: &str| {
-        let tools = [Tool::PreCommit, Tool::Lefthook, Tool::Node];
-        tools.iter().any(|tool| text.ends_with(tool.hint()))
-    };
+    use crate::hook_setup::{Line, Worker, folder_lines};
+    let took = |text: &str| missing.is_some_and(|missing| took_hook_tool(missing, text));
     let shares = profile.shares()?;
     if shares.shares.is_empty() {
         return Ok(vec![format!(
@@ -1492,7 +1499,7 @@ fn hook_setup_lines(profile: &Profile, missing: Option<&MissingDrive>) -> Result
         for line in folder_lines(&share.path, &worker) {
             lines.push(match &line {
                 Line::Ok(text) => report_line(true, &what, text),
-                Line::Missing(text) if on_drive && lacks_tool(text) => continue,
+                Line::Missing(text) if took(text) => continue,
                 Line::Missing(text) => report_line(false, &what, text),
                 Line::Note(text) => format!("       {what:<22} {text}"),
             });
@@ -1813,9 +1820,6 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     if let Some(missing) = missing {
         ready = report(false, "work drive", missing.to_string());
     }
-    let explained = |tool: &crate::llm::policy::tools::Tool| {
-        missing.is_some_and(|missing| missing.explains(tool.name))
-    };
 
     ready &= match find_copilot_cli() {
         Ok(cli) => {
@@ -1843,8 +1847,10 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             "optional; easiest Copilot sign-in: winget install GitHub.cli, then gh auth login",
         ),
     };
-    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
-    let node_on_drive = node.is_none() && explained(&crate::llm::policy::tools::NODE);
+    let node = on_path("node");
+    let node_on_drive =
+        node.is_none() && missing.is_some_and(|missing| missing.explains_program("node"));
+    let node = node.and_then(|node| tool_version(&node, "--version"));
     match &node {
         Some(v) => report(true, "node (claude/codex)", v),
         None if node_on_drive => false,
@@ -2016,7 +2022,12 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     ready &= has_tools;
     if let Some(profile) = &profile {
         let mut toolchains = BTreeMap::new();
-        if !explained(&crate::llm::policy::tools::RUST) {
+        let rustc = on_path("rustc");
+        let rust_on_drive = missing.is_some_and(|missing| match &rustc {
+            None => missing.explains(crate::llm::policy::tools::RUST.name),
+            Some(rustc) => missing.has_toolchains() && tool_version(rustc, "--version").is_none(),
+        });
+        if !rust_on_drive {
             println!(
                 "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
                 profile.name
@@ -3213,8 +3224,8 @@ mod tests {
         }
     }
 
-    /// #5056: a check's tool that isn't on PATH isn't to be installed while the work drive PATH
-    /// names isn't mounted.
+    /// #5056: a check's or a hook's tool that isn't on PATH isn't to be installed while the
+    /// work drive with its folder isn't mounted; another tool keeps its line.
     #[test]
     fn doctor_leaves_out_a_checks_tools_that_a_missing_work_drive_took_away() {
         use crate::work_drive::missing::tests::missing_w;
@@ -3223,11 +3234,11 @@ mod tests {
         profile.save().unwrap();
         let app = home.path().join("app");
         std::fs::create_dir(&app).unwrap();
-        let test = checks(&[("test", "node --test")]);
+        let both = checks(&[("build", "dotnet build"), ("test", "node --test")]);
         profile
             .update_shares(|shares| {
                 let access = crate::llm::Access::Full;
-                shares.add_with("app", &app, access, test, false).map(drop)
+                shares.add_with("app", &app, access, both, false).map(drop)
             })
             .unwrap();
         let found = |missing: Option<MissingDrive>| {
@@ -3235,9 +3246,17 @@ mod tests {
             let (ready, told) = check_tools_ready(&profile, empty, missing.as_ref()).unwrap();
             (ready, told["app"].len())
         };
-        assert_eq!(found(Some(missing_w(true))), (true, 0));
-        assert_eq!(found(Some(missing_w(false))), (false, 1));
-        assert_eq!(found(None), (false, 1));
+        assert_eq!(found(Some(missing_w(true))), (false, 1), "only .NET's");
+        assert_eq!(found(Some(missing_w(false))), (false, 2));
+        assert_eq!(found(None), (false, 2));
+
+        use crate::hook_setup::Tool;
+        let drive = missing_w(true);
+        let took = [Tool::Node, Tool::PreCommit, Tool::Lefthook].map(|tool| {
+            let text = format!("it needs {}: {}", tool.name(), tool.hint());
+            took_hook_tool(&drive, &text)
+        });
+        assert_eq!(took, [true, false, false]);
     }
 
     /// A fake rustup and rustc: answers each command (`rustup show active-toolchain`) by folder.

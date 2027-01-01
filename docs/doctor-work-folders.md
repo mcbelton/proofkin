@@ -118,9 +118,13 @@ last failure):
   MISS work drive             The work drive W: isn't mounted: restart Windows, or run `proofkin setup work-drive --profile worker`
 ```
 
-It then leaves out the tools that drive explains, which need no install: Rust when `CARGO_HOME`
-or `RUSTUP_HOME` is on it, and Node.js, Git and the tools of the folders' checks and hooks when
-`PATH` has a folder on it besides Cargo's.
+It then leaves out the tools that aren't found and that drive explains, which need no install:
+Rust when `CARGO_HOME` or `RUSTUP_HOME` is on it, and Node.js, Git or a tool of the folders'
+checks and hooks when `PATH` has a folder on it named for that tool, such as `W:\node`,
+`W:\Git\cmd` or `W:\jdk-21\bin`. Doctor can't tell what a folder such as `W:\tools` held, so it
+keeps the lines of the tools it doesn't find. A tool that is found elsewhere but is too old, fails
+or can't be started keeps its line too, except a Rust that says no version while `RUSTUP_HOME` is
+on the drive: its toolchains are there.
 
 Defender's own line says what it takes of the processors ([how it is
 measured](#how-antivirus-is-measured)):

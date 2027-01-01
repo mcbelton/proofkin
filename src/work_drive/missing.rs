@@ -19,8 +19,10 @@ pub struct MissingDrive {
     pub profile: String,
     /// CARGO_HOME or RUSTUP_HOME is on it.
     rust: bool,
-    /// `PATH` has a folder on it, besides Cargo's.
-    on_path: bool,
+    /// RUSTUP_HOME is on it.
+    toolchains: bool,
+    /// What the folders `PATH` has on it, besides Cargo's, are named for (see [`named_for`]).
+    on_path: Vec<String>,
 }
 
 impl fmt::Display for MissingDrive {
@@ -43,14 +45,32 @@ impl MissingDrive {
     pub fn explains(&self, tool: &str) -> bool {
         match tool {
             tool if tool == RUST.name => self.rust,
-            tool if tool == NODE.name || tool == GIT.name => self.on_path,
+            tool if tool == NODE.name => self.explains_program("node"),
+            tool if tool == GIT.name => self.explains_program("git"),
             _ => false,
         }
     }
 
-    /// Whether the drive explains why a program isn't on `PATH`.
-    pub fn explains_path(&self) -> bool {
-        self.on_path
+    /// Whether the drive explains why `program` isn't on `PATH`: only when a folder `PATH` has
+    /// on the drive is named for it, as `W:\node` is. Nobody can tell what one such as
+    /// `W:\tools` held.
+    pub fn explains_program(&self, program: &str) -> bool {
+        let others: &[&str] = match program {
+            // npm comes with Node.js.
+            "node" | "npm" => &["node", "nodejs", "nvm", "fnm", "volta"],
+            "python" => &["pyenv", "pyenv-win"],
+            "go" => &["golang"],
+            "java" => &["jdk", "jre", "openjdk"],
+            "mvn" => &["maven", "apache-maven"],
+            _ => &[],
+        };
+        let named = |name: &String| name == program || others.contains(&name.as_str());
+        self.on_path.iter().any(named)
+    }
+
+    /// Whether rustup's toolchains are on the drive, so that a rustup elsewhere finds none.
+    pub fn has_toolchains(&self) -> bool {
+        self.toolchains
     }
 }
 
@@ -67,6 +87,40 @@ fn letter_of(path: &Path) -> Option<char> {
     }
 }
 
+/// The names in `path`, the same for each way Windows lets one write it: in any case, with
+/// either slash, more than one or one at the end.
+fn parts(path: &Path) -> Vec<String> {
+    let text = plain(path).to_string_lossy().to_lowercase();
+    text.split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What the folder of these [`parts`] is named for, without its version: `node` for
+/// `W:\node-v24.1.0`, `git` for `W:\Git\cmd`. None for a drive, or only such a subfolder on it.
+fn named_for(parts: &[String]) -> Option<String> {
+    let separators = ['-', '_', '.', ' '];
+    let names = parts.iter().skip(1).rev().map(|folder| {
+        let version = folder.find(|c: char| c.is_ascii_digit());
+        let name = &folder[..version.unwrap_or(folder.len())];
+        let name = match name.strip_suffix('v') {
+            Some(rest) if version.is_some() && (rest.is_empty() || rest.ends_with(separators)) => {
+                rest
+            }
+            _ => name,
+        };
+        name.trim_end_matches(separators)
+    });
+    let inner = [
+        "", "bin", "cmd", "scripts", "shims", "current", "usr", "mingw",
+    ];
+    names
+        .filter(|name| !inner.contains(name))
+        .map(str::to_owned)
+        .next()
+}
+
 /// The drive of `profile`'s work folder, else of a toolchain cache that a variable moved, when
 /// Windows has no such drive now. `home` is the Proofkin home, whose record tells the setup's
 /// own drive from another volume on its letter. None when each drive is there, even without the
@@ -79,9 +133,9 @@ pub fn missing_drive(profile: &Profile, facts: &dyn OsFacts, home: &Path) -> Opt
     let gone = |letter: &char| {
         let root = joined(Os::Windows, Path::new(&format!("{letter}:\\")), &[]);
         let there = there(facts, &root);
-        match made.as_ref().is_some_and(|drive| drive.letter == *letter) {
-            true => !mounted(facts, &root, there),
-            false => !there,
+        match made.as_ref().filter(|drive| drive.letter == *letter) {
+            Some(drive) => !mounted(facts, drive, &root, there),
+            None => !there,
         }
     };
     let env = profile.work_dir_env();
@@ -92,27 +146,26 @@ pub fn missing_drive(profile: &Profile, facts: &dyn OsFacts, home: &Path) -> Opt
         .into_iter()
         .chain(CACHES.iter().filter_map(|(_, name, _)| variable(name)))
         .find(gone)?;
-    let cargo = facts.var("CARGO_HOME").map(|home| {
-        let bin = joined(Os::Windows, Path::new(&home), &["bin"]);
-        bin.to_string_lossy().into_owned()
-    });
+    let cargo = facts
+        .var("CARGO_HOME")
+        .map(|home| parts(&joined(Os::Windows, Path::new(&home), &["bin"])));
     let path = facts.var("PATH").unwrap_or_default();
     let on_path = path
         .split(';')
         .map(|folder| folder.trim().trim_matches('"'))
-        .filter(|folder| letter_of(Path::new(folder)) == Some(letter))
-        .any(|folder| {
-            let folder = folder.trim_end_matches(['\\', '/']);
-            !cargo
-                .as_deref()
-                .is_some_and(|cargo| cargo.eq_ignore_ascii_case(folder))
-        });
+        .map(Path::new)
+        .filter(|folder| letter_of(folder) == Some(letter))
+        .map(parts)
+        .filter(|folder| cargo.as_ref() != Some(folder))
+        .filter_map(|folder| named_for(&folder))
+        .collect();
     Some(MissingDrive {
         letter,
         profile: profile.name.clone(),
         rust: ["CARGO_HOME", "RUSTUP_HOME"]
             .iter()
             .any(|name| variable(name) == Some(letter)),
+        toolchains: variable("RUSTUP_HOME") == Some(letter),
         on_path,
     })
 }
@@ -182,8 +235,59 @@ pub(crate) mod tests {
         assert_eq!((cargo_only.letter, cargo_only.profile.as_str()), ('W', "p"));
         for (missing, node) in [(cargo_only, false), (with_node, true)] {
             let explained = crate::llm::policy::tools::TOOLS.map(|t| missing.explains(t.name));
-            assert_eq!(explained, [false, node, node, true, false, false]);
-            assert_eq!(missing.explains_path(), node);
+            assert_eq!(explained, [false, node, false, true, false, false]);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile_in(home.path(), "p", None);
+        for (path, other) in [
+            ("W:/proofkin/caches/cargo/bin", false),
+            (r#""w:\Proofkin/caches\\cargo/bin/""#, false),
+            (r"\\?\W:\proofkin\caches\cargo\bin", false),
+            ("W:/proofkin/caches/cargo/bin;W:/node", true),
+        ] {
+            let missing = missing_drive(&profile, &rust_on_w(path), home.path()).unwrap();
+            assert_eq!(!missing.on_path.is_empty(), other, "{path}");
+        }
+    }
+
+    /// #5056: a folder of `PATH` on the drive explains only the programs it is named for.
+    #[test]
+    fn a_missing_drive_explains_only_the_programs_its_path_folders_are_named_for() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile_in(home.path(), "p", None);
+        let programs = [
+            "node",
+            "npm",
+            "pnpm",
+            "python",
+            "pytest",
+            "go",
+            "dotnet",
+            "java",
+            "mvn",
+            "git",
+            "pre-commit",
+            "lefthook",
+        ];
+        for (path, explained) in [
+            (r"W:\node", &["node", "npm"][..]),
+            (r"W:\node-v24.1.0-win-x64", &["node", "npm"]),
+            (r"W:\nvm\v24.1.0", &["node", "npm"]),
+            (r"C:\node;W:\Git\cmd;W:\Git\mingw64\bin", &["git"]),
+            (r"W:\Python312\Scripts\", &["python"]),
+            (r"W:\jdk-21.0.2\bin;W:/go1.22/bin", &["go", "java"]),
+            (r"W:\apache-maven-3.9.6\bin", &["mvn"]),
+            (r"W:\tools;W:\;W:\bin", &[]),
+            (r"W:\node\my-app\bin;W:\node-app", &[]),
+        ] {
+            let missing = missing_drive(&profile, &rust_on_w(path), home.path()).unwrap();
+            for program in programs {
+                assert_eq!(
+                    missing.explains_program(program),
+                    explained.contains(&program),
+                    "{program} by {path}"
+                );
+            }
         }
     }
 
@@ -205,10 +309,17 @@ pub(crate) mod tests {
         assert_eq!(missing(Some(r"\\host\share"), &none_set), None);
         assert_eq!(missing(Some(r"W:\x"), &Fake::new(Os::Linux)), None);
 
-        let drive = made_drive(Path::new(r"C:\D\w.vhdx"));
+        let mut drive = made_drive(Path::new(r"C:\D\w.vhdx"));
         save_record(home.path(), &recorded(&drive, Path::new(r"W:\proofkin"))).unwrap();
         assert_eq!(missing(None, &only_volume).unwrap().letter, 'W');
         let mounted = there.volume(r"W:\", r"W:\", "ReFS");
         assert_eq!(missing(None, &mounted), None);
+
+        drive.volume = Some(r"\\?\Volume{1}\".to_owned());
+        save_record(home.path(), &recorded(&drive, Path::new(r"W:\proofkin"))).unwrap();
+        let mounted = mounted.volume_id(r"\\?\Volume{1}\");
+        assert_eq!(missing(None, &mounted), None);
+        let other_dev_drive = mounted.volume_id(r"\\?\Volume{2}\");
+        assert_eq!(missing(None, &other_dev_drive).unwrap().letter, 'W');
     }
 }
