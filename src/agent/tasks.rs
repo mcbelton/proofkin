@@ -2774,6 +2774,11 @@ Your task:
             }
             reports.push(ran.output);
             if let Some(wt) = &mut worktree {
+                // First of all, so that the checks see all that is committed: what the model
+                // committed and switched away from, or git put aside, goes back to the files.
+                wt.recover_work()
+                    .await
+                    .context("taking in the work the model left out of its files")?;
                 // What the model changed, by any means (its file tools, a shell command, Codex,
                 // its own commits), is checked before anything of it is committed or signed: a
                 // file the task may not change fails the attempt, and the next is told to put
