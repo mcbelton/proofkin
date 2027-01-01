@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "SANDBOX-NOTICE-ACTIVITY-4915",
+      "area": "plans",
+      "claim": "A failed command's line in a step's Activity never has the text that the Copilot runtime adds when it guesses that the sandbox blocked it, also when the command ran in the background, its long output was saved in a file, or the line comes from an older peer or record. Where the command's own output says what was blocked, the line says so in words: no network, with the host if it is named, a socket on this computer, or a path, redacted and cut as the rest of the line. Otherwise it says only that the command failed. The kind of what was blocked stays on the line when its output is dropped, and a line without one reads as before (issue #4915).",
+      "tests": [
+        "lib::llm::copilot::activity_says_a_build_script_that_downloads_has_no_network",
+        "lib::llm::copilot::activity_says_a_test_that_opens_a_socket_here_was_blocked",
+        "lib::llm::copilot::activity_says_only_that_a_git_diff_failed",
+        "lib::llm::copilot::activity_says_only_that_a_test_failed_when_its_output_names_no_block",
+        "lib::llm::copilot::activity_names_a_blocked_host_and_a_blocked_path",
+        "lib::llm::copilot::activity_reads_the_reason_of_a_saved_a_background_and_a_refused_command",
+        "lib::step_activity::an_older_line_with_the_runtimes_text_shows_its_reason_and_keeps_its_kind",
+        "lib::step_activity::a_blocked_path_is_redacted_and_cut_and_a_newer_kind_still_reads",
+        "lib::step_activity::a_line_without_why_it_failed_reads_as_before_and_an_older_boss_reads_one_with_it",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round"
+      ]
+    }
+  ]
+}
