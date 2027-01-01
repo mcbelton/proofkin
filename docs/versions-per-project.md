@@ -198,6 +198,7 @@ One module, `src/toolsets.rs`, turns a checkout into a **toolset**: for each pro
 **Packages are restored before the model starts, in two parts that never mix:**
 
 1. **Fetch: network, and the sign-in if needed, but no code of the repository or of a package.** It runs beside the sandbox, in an empty folder with only the lockfile and the manifest, and a configuration that Proofkin writes. The repository's `.npmrc`, `.yarnrc.yml`, `.pnpmfile`, `NuGet.config` and project files aren't there, because they can run code or send the sign-in elsewhere. It fills the worker's package cache.
+   **Which registry a package comes from is read from those files as data:** Proofkin's own parser takes only the lines that name a registry or a package source (`registry` and `@scope:registry` in `.npmrc`, `npmRegistryServer` and `npmScopes` in `.yarnrc.yml`, `packageSources` and `packageSourceMapping` in `NuGet.config`, `index-url` and `extra-index-url` of pip, `[[tool.uv.index]]`), and the hosts the lockfile names. Each must be an `https` address whose host the owner approved; then it is written into the generated configuration. Nothing else of the files is: no token or password, variable, proxy, plugin, script, hook or path. One that names a registry in another way (a variable, a file it includes) is named in the step's reason, and nothing is fetched.
 2. **Install: code may run, but no network and no sign-in.** It runs in the step's sandbox, in the worktree, from that cache.
 
 | Manager | Fetch | Install, in the sandbox |
@@ -321,7 +322,7 @@ The sizes are from the official servers. The download times are calculated, not 
 - **Peers › Details:** under each repository, each tool as **Here**, **Can be brought**, **Being brought** or **Missing**, with what helps.
 - **A step's card**, one line: *Node.js 20.20.2, Python 3.11.18*. The evidence has the rest.
 - **Doctor:** one line per folder and tool, with its file. **Setup:** what the store holds and its size.
-- **CLI:** `proofkin repo tools <repo>` (shows, `--set web node=22`, `--clear`), `proofkin tools` (lists the store, `bring`, `remove`, `verify`).
+- **CLI,** new: under `proofkin repo`, a command `tools` for a repository (shows its versions, `--set web node=22`, `--clear`); and one for the store (lists it, brings, removes and verifies a version).
 - The words are *version*, *tool* and *folder*. "Toolset" and "launcher" stay in the docs for developers.
 
 ### 11. Moving over
