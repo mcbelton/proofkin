@@ -684,6 +684,7 @@ mod tests {
             previous_answer: None,
             found: vec![found],
             built_on: None,
+            made_by: Vec::new(),
         };
         resumed.redo.insert("impl".into(), rework);
         let goes_on = resumed.goes_on_from(
