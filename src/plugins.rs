@@ -462,7 +462,7 @@ async fn download_archive(url: Url) -> Result<Vec<u8>> {
     })
 }
 
-fn windows_archive_name_ok(name: &str) -> bool {
+pub(crate) fn windows_archive_name_ok(name: &str) -> bool {
     // Win32 treats these as aliases, streams or device names rather than ordinary paths.
     if name.contains(':') || name.ends_with(['.', ' ']) {
         return false;

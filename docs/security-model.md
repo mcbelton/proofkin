@@ -1140,6 +1140,23 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   shell and its read and search tools, which also accept paths in these folders and still
   refuse to write there. Nothing else in Cargo's home becomes readable through this grant,
   credential files above all.
+- **Tools Proofkin brings, fixed and checked** (Windows, [#4895](https://github.com/mcbelton/proofkin/issues/4895)):
+  when the machine has no PowerShell 7 that will do, or no Node.js, Proofkin downloads its own copy
+  ([when and where](install.md#the-tools-a-models-shell-needs-on-windows)). What it fetches is
+  fixed in the release you run; no plan, peer, repository, model or setting names it:
+  - **One version of each, with its address and SHA-256**, in the table
+    [src/llm/policy/tools.rs](../src/llm/policy/tools.rs). It comes from the tool's own releases
+    (`github.com/PowerShell/PowerShell`, `nodejs.org`), over HTTPS at every redirect.
+  - **Checked before it is unpacked.** A download with another SHA-256 is refused, and the bytes
+    that were checked are the ones unpacked. A name in the archive that leads out of the folder, or
+    a link, is refused. It is unpacked beside its place and renamed as a whole, so a half-finished
+    copy is never used, and two agents that start together don't disturb each other.
+  - **Only in its own folder**, without administrator rights. Where `tools\<name>` or its version
+    is a link or a file, or the version's a folder that Proofkin didn't make, it uses, writes,
+    grants and removes nothing there, nor does it lock a file through a link. It removes an older
+    version only if it brought that one itself and no run uses it.
+  - **The sandbox may read and run the copy, never write it**, on the terms of a machine's own copy
+    (below), so a command can't replace a tool that a later one runs.
 - **Fails closed**: if a host has no sandbox, Copilot tasks drop the shell tool (printed
   as `copilot: no OS sandbox on this host`) and Claude tasks fail rather than run
   unsandboxed. Run `copilot update` so Proofkin can check sandbox support at startup.
@@ -1257,10 +1274,43 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   MSVC discovery) and grants read-only, which lets the shell read and run but never write:
   the linker's own folder and the folders on the `LIB` and `PATH` it runs with that lie in
   Visual Studio (a folder named `Microsoft Visual Studio…`) or Windows Kits, nothing else
-  of that `LIB` and `PATH`; and Node.js's own folder, where `node` is found on `PATH` (its
-  link followed). A folder that is, holds or lies in a credential folder or file above
-  isn't granted, so those stay denied. On Linux and macOS, whose sandboxes read system
-  folders anyway, nothing is added.
+  of that `LIB` and `PATH`; and Node.js's own folder, that of the first `node` on `PATH` (its
+  link followed, or, for a version manager's `node.cmd`, the one that script says it runs, and no
+  relative folder searched). A folder that is, holds or lies in a credential folder or file above
+  isn't granted, so those stay denied. On
+  Linux and macOS, whose sandboxes read system folders anyway, nothing is added.
+- **PowerShell 7 for the shell, read and run only** (Copilot on Windows, issue #4895):
+  Windows PowerShell 5.1 takes a program that writes to its error stream under `2>&1` for a
+  failure, even when it ends with 0. So Proofkin looks for PowerShell 7.4 or later
+  installed for all users, in a folder of `%ProgramFiles%\PowerShell`, and takes the newest.
+  It passes over previews, whatever their folder is named, and installs from the Microsoft Store
+  or for one user, which the sandbox can't start. The Copilot CLI starts with that folder first on its `PATH`, and the
+  sandbox may read and run it but never write it. Without such an install, or without any
+  Node.js on `PATH`, it is Proofkin's own copy (above) where there is one, with Node.js's
+  folder after PowerShell's on `PATH`: the version this release names or, until that is there,
+  the newest other one Proofkin brought that will do. A folder the sandbox refuses isn't put on
+  `PATH` either.
+  Proofkin looks for these folders before each Copilot run. When they aren't the ones the CLI
+  started with, new runs get another CLI, and the runs under way keep theirs; if no other one
+  starts, new runs go on on the one there is, with the tools it started with: so the `PATH` of a
+  model's shell and what its sandbox may run are always of the same tools. A CLI holds the copies
+  it started with, which keeps them from being removed, and never starts with one that is being
+  removed just then. **Without a PowerShell 7 the worker takes
+  no Copilot task whose model gets a shell**, a pull request step whose rounds Copilot runs among
+  them, rather than run it in Windows PowerShell 5.1: it refuses it with what helps, and still
+  takes tasks that only read and those in folders without full access. A check that got no answer
+  from the sandbox (the shell didn't start, a command ran beside the sandbox, or it hung) doesn't
+  count as no PowerShell 7 while the machine has one that will do. A host without a sandbox gives
+  its models no shell, so it refuses nothing for want of one, also after a later check that got no
+  answer. Such a check is made again while the worker runs. A run with a shell is refused too if
+  PowerShell 7 went after its task was taken: before its model starts the first time, the task goes
+  back to the boss as refused, which uses no attempt and doesn't count toward the hourly quota.
+  Once there is one, and its sandbox starts it, the
+  worker takes such tasks without a restart. The worker's boss knows from its load, and places such steps
+  elsewhere ([Placing steps](plans.md#plan-powershell)). On Linux and macOS nothing changes. This
+  is about Copilot's shell only. A Windows worker without PowerShell 7 still takes Claude's and
+  Codex's tasks: Claude runs commands with its own Bash tool, and Codex picks its shell itself,
+  in its own sandbox and at every access level. Proofkin doesn't check those.
 - **A developer prompt's MSVC environment** (Copilot on Windows, issue #1524): in the
   sandbox, rustc and the `cc` crate in build scripts can't search for Visual Studio (its
   setup API, `vswhere` and the registry fail there), so a model's builds still stopped at
@@ -1332,6 +1382,19 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   the Copilot CLI would start without, or a folder one names in Visual Studio or Windows
   Kits that the sandbox can't read (issue #1524). It doesn't count against **Ready.**: only
   Rust steps need it.
+- **`proofkin doctor` checks the shell's tools in the sandbox** (Copilot, issue #4895). A tool
+  can run on the machine and still not start in the sandbox, so doctor starts the Copilot CLI
+  with a `full` step's sandbox, environment and `PATH`, signed in as nobody and without a
+  model, and asks each tool in the table for its version there. It prints a line for each:
+  `OK` with the version (and the size of a copy Proofkin brought), or `MISS` with the reason
+  and the one command that helps. A tool is `OK` only when the CLI says its command ran in the
+  sandbox. One that doesn't answer in 60 seconds is stopped and is `MISS`. On Windows a missing
+  PowerShell 7 or Git counts against **Ready.**; Node.js and the Rust tools don't, as only their
+  own work needs them. Elsewhere none does. A worker does the same check when it starts, and again
+  when its tools change, and tells the result, never a folder of the machine, to the bosses that
+  get its machine's readings. Another person's peer that doesn't get them learns only whether
+  there is a PowerShell 7 or one is on its way, and what helps, as a refused task says too: no
+  version, no size and no other tool.
 
 ### When a shell command is refused
 

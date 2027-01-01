@@ -440,8 +440,10 @@ impl Retrier {
                         } else {
                             &peers
                         };
+                        let judged =
+                            plan::with_round_provider(&resumed.plan, None, step, &resumed.finished);
                         choose_peer(
-                            step,
+                            &judged,
                             peers,
                             &squads,
                             &Default::default(),

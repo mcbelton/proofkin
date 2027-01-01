@@ -268,6 +268,9 @@ async fn codex_worker_page(owner_name: &str) -> (Ui, Agent, Arc<Supervisor>, tem
     let home = shared_home();
     let mut owner = Profile::open(owner_name).unwrap();
     owner.config.codex = Some(proofkin::profile::CodexAuth::Login);
+    // Its workers serve: on a Windows machine that lacks them, each start would download the
+    // real PowerShell 7 and Node.js.
+    owner.config.bring_tools = Some(false);
     owner.save().unwrap();
     let fake = tempfile::tempdir().unwrap();
     let script = fake.path().join("index.mjs");

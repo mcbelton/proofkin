@@ -880,6 +880,7 @@ mod tests {
                     queue_holds: Vec::new(),
                     check_holds: Vec::new(),
                     quota: None,
+                    tools: None,
                 })
                 .unwrap();
             tokio::time::timeout(deadline, async {

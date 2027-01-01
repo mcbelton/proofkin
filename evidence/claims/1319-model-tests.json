@@ -3,7 +3,7 @@
     {
       "id": "MODEL-SANDBOX-LINKER-1319",
       "area": "sandbox",
-      "claim": "A Copilot model's sandboxed shell may read and run, never write, the MSVC linker's own folder and the folders on its LIB and PATH that lie in Visual Studio or Windows Kits, as the cc crate's MSVC discovery finds them, and Node.js's own folder where node is on PATH, and no other folder of them; a folder that is, holds or lies in a credential store isn't granted and the store stays denied. Each shell command gets TMP and TEMP (and in bash TMPDIR) pointed at the model's own temp folder, .proofkin-tmp in its workspace, which needs no new write grant and which a task's commit always leaves out (issue #1319).",
+      "claim": "A Copilot model's sandboxed shell may read and run, never write, the MSVC linker's own folder and the folders on its LIB and PATH that lie in Visual Studio or Windows Kits, as the cc crate's MSVC discovery finds them, and Node.js's own folder where the node on PATH is 18 or later, and no other folder of them; a folder that is, holds or lies in a credential store isn't granted and the store stays denied. Each shell command gets TMP and TEMP (and in bash TMPDIR) pointed at the model's own temp folder, .proofkin-tmp in its workspace, which needs no new write grant and which a task's commit always leaves out (issue #1319).",
       "tests": [
         "lib::llm::copilot::the_shell_may_read_and_run_the_linker_sdk_and_node_folders_only_and_gets_its_temp_folder",
         "lib::worktree::caches_a_task_made_stay_out_of_its_commit_and_its_report_names_both"

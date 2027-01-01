@@ -9,6 +9,7 @@ who changed it and lets you take a change back. This page describes three parts:
 - [Merges and sign-offs kept with the owner](#merges-and-sign-offs-kept-with-the-owner)
 - [The change history](#the-change-history)
 - [Remote access devices](#remote-access-devices)
+- [Bringing the tools a model's shell needs (`bring_tools`)](#bringing-the-tools-a-models-shell-needs-bring_tools)
 
 They follow guidelines 5.3, 5.7 and 5.8 of the
 [Settings guidelines](ux-guidelines.md#settings).
@@ -145,3 +146,27 @@ Two buttons end a session, each asking first as it can't be undone:
 Revoke ends a session only; it doesn't remove the tunnel's host or the allowed GitHub
 accounts, which stay as they are
 ([troubleshooting](troubleshooting.md#reaching-the-web-ui-remotely)).
+
+## Bringing the tools a model's shell needs (`bring_tools`)
+
+([#4895](https://github.com/mcbelton/proofkin/issues/4895).) On Windows, a serving agent brings
+PowerShell 7 and Node.js when it starts, the first when the machine has none that will do, the
+second when it has none at all ([when and where](install.md#the-tools-a-models-shell-needs-on-windows),
+[what it does without](lifecycle.md#a-windows-worker-and-its-shell)). The setting is **Settings ›
+This agent › Tools for models' shell**, saved as `bring_tools` in the profile:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `bring_tools` | **on** | Lets the agent download the tools the machine lacks, from its next start on. **Off**: it downloads nothing, nor tries a failed download again, and the tools must already be on the machine. A digital worker downloads nothing either when its owner's profile has it off. |
+
+`proofkin setup` is for the machine, not a profile: it doesn't read this setting, and
+`proofkin setup --no-tools` is what keeps it from downloading.
+
+- With it off, a Windows worker that has no PowerShell 7 the sandbox can start takes no Copilot
+  step with a shell. Its row says why, and the boss places such steps on another member.
+  Read-only work, and Claude's and Codex's, goes on.
+- A copy that is there already, the machine's or Proofkin's, is used whatever the setting says.
+- Turning it off removes nothing already brought. An older version goes once nothing uses it.
+- It changes nothing on Linux and macOS.
+- `proofkin doctor` shows what each tool is, and from where, whatever the setting
+  ([the lines](commands.md#doctor-and-the-tools-a-models-shell-needs)).

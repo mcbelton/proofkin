@@ -2,16 +2,95 @@
 //! (#1963): kept by peer until the peer runs the model again, for placement to skip the peer
 //! for a while (see [`crate::model_refusals`]) and its Peers pane to warn of it. A provider's
 //! sign-in that failed there (#4476) is kept with them, until a task of the provider's succeeds.
+//!
+//! And this agent's own refusal of a task whose model gets a shell from the Copilot CLI, on a
+//! Windows machine without a PowerShell 7 for it (#4895). Claude and Codex bring their own.
 
 use std::time::Duration;
 
 use iroh::EndpointId;
 
-use super::{Agent, Event, Inner};
+use super::{Agent, Event, Inner, PeerInfo};
 use crate::factory::routing::Fallback;
-use crate::llm::Provider;
+use crate::llm::policy::tools::{NO_POWERSHELL, no_powershell};
+use crate::llm::{Access, LlmTask, Provider};
 use crate::model_refusals::{FailedSignIns, ModelRefused, Refusal};
 use crate::protocol::{Message, Progress, RoundSignIn};
+
+/// Whether a model may get the Copilot CLI's shell for `task` at `access`: the task's own, if
+/// Copilot runs it, unless it only reads, or that of a pull request step's rounds, when it has
+/// any, whose provider only the work they go on with says. A team step's lead and a lead turn
+/// only read; the steps of its plan are tasks of their own.
+pub(super) fn gets_shell(task: &LlmTask, access: Access) -> bool {
+    if access < Access::Full {
+        return false;
+    }
+    match &task.pull_request {
+        Some(ask) => !(ask.update_off && ask.comments_off && ask.ci_off),
+        None => {
+            task.runs_model()
+                && task.provider == Provider::Copilot
+                && !task.question_only
+                && !task.read_only
+                && task.lead.is_none()
+        }
+    }
+}
+
+/// Whether `error` refused to run a model that gets a shell, before it was asked anything, for
+/// want of a PowerShell 7 (#4895).
+pub(super) fn no_powershell_to_run(error: &anyhow::Error) -> bool {
+    crate::audit::refused_by(error) == Some("powershell")
+}
+
+impl Inner {
+    /// Why this agent doesn't take `task`, which it would run with `access` (#4895): its model
+    /// would get the Copilot CLI's shell, and by what this agent tells its peers of its tools
+    /// ([`super::tool_reports`]) there is no PowerShell 7 for it. It never gets Windows
+    /// PowerShell 5.1 instead. A pull request step's is [`Self::rounds_shell_refusal`].
+    pub(super) fn shell_refusal(&self, task: &LlmTask, access: Access) -> Option<String> {
+        if task.pull_request.is_some() || !gets_shell(task, access) {
+            return None;
+        }
+        self.no_shell_refusal()
+    }
+
+    /// Why this agent doesn't take pull request step `task`, which follows work that `work` did:
+    /// as [`Self::shell_refusal`], when its rounds run on Copilot here.
+    pub(super) fn rounds_shell_refusal(
+        &self,
+        task: &LlmTask,
+        access: Access,
+        work: Option<Provider>,
+    ) -> Option<String> {
+        let serves = self.executor.as_deref()?.providers();
+        let runs = crate::pulls::rounds_run_on(work, &serves);
+        if runs != Some(Provider::Copilot) || !gets_shell(task, access) {
+            return None;
+        }
+        self.no_shell_refusal()
+    }
+
+    fn no_shell_refusal(&self) -> Option<String> {
+        let report = self.slots.lock().unwrap().tools.report();
+        let help = no_powershell(report.as_deref())?.help();
+        let name = &self.name;
+        Some(format!(
+            "{name} refused the task: its model gets a shell, and {name} {NO_POWERSHELL}: {help}"
+        ))
+    }
+}
+
+impl PeerInfo {
+    /// Whether it says that it has no PowerShell 7 for the shell `task`'s model would get there,
+    /// and so refuses it (#4895).
+    pub fn lacks_shell_for(&self, task: &LlmTask) -> bool {
+        let folder = task.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
+        let share = self.shares.iter().find(|share| share.name == folder);
+        self.load.is_some_and(|load| load.no_powershell.is_some())
+            && share.is_some_and(|share| gets_shell(task, share.access))
+    }
+}
 
 impl Inner {
     /// Keeps `refused`, which `peer` said of a task of this agent's, as of now, and asks the
@@ -272,10 +351,292 @@ impl Agent {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use iroh::SecretKey;
 
     use super::*;
-    use crate::agent::tests::local_peer;
+    use crate::agent::connections::tests::connected_peer;
+    use crate::agent::quota::StepKey;
+    use crate::agent::tests::{grant, local_peer};
+    use crate::agent::workspace::Leftovers;
+    use crate::agent::{ShellToolsProbe, TaskRun};
+    use crate::evidence::{Evidence, EvidenceKind, GitCommit};
+    use crate::llm::policy::tools::{look, tests::FakeMachine};
+    use crate::pulls::retry::PullRef;
+    use crate::pulls::{PullRequestAsk, PullTakeover};
+    use crate::shares::ShareStore;
+
+    /// Serves Claude and Copilot.
+    struct Serves;
+
+    #[async_trait::async_trait]
+    impl crate::llm::Executor for Serves {
+        fn providers(&self) -> Vec<Provider> {
+            vec![Provider::Claude, Provider::Copilot]
+        }
+
+        async fn execute(
+            &self,
+            _: &LlmTask,
+            _: &crate::llm::TaskContext,
+        ) -> anyhow::Result<crate::llm::Ran> {
+            unreachable!("no task runs")
+        }
+    }
+
+    /// Opens no pull request.
+    struct NoPulls;
+
+    #[async_trait::async_trait]
+    impl crate::pulls::PullRequests for NoPulls {
+        async fn open(
+            &self,
+            _: &str,
+            _: &crate::pulls::PullRequestAsk,
+            _: &[String],
+            _: &crate::pulls::Asked,
+        ) -> anyhow::Result<crate::pulls::Opened> {
+            unreachable!("none is opened")
+        }
+
+        async fn find(
+            &self,
+            _: &str,
+            _: &crate::pulls::PullRequestAsk,
+        ) -> anyhow::Result<Option<crate::pulls::Opened>> {
+            unreachable!("none is looked for")
+        }
+
+        async fn status(&self, _: &str, _: u64) -> anyhow::Result<crate::pulls::Status> {
+            unreachable!("none is followed")
+        }
+
+        async fn request_reviews(
+            &self,
+            _: &str,
+            _: u64,
+            _: &[String],
+        ) -> Vec<crate::pulls::Review> {
+            unreachable!("none is reviewed")
+        }
+    }
+
+    fn unused_run(step: Option<StepKey>) -> TaskRun {
+        TaskRun {
+            granted: None,
+            leftovers: Leftovers::new(),
+            counted: None,
+            sessions: None,
+            step,
+            in_quota: None,
+        }
+    }
+
+    /// Whether [`Inner::admit_task`] takes `task` of `boss`'s, and why not.
+    fn admitted(worker: &Agent, boss: &EndpointId, task: &LlmTask) -> Result<(), String> {
+        let taken = worker.inner.admit_task(boss, task, &mut unused_run(None));
+        taken.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    /// Issue #4895: without a PowerShell 7 a worker refuses each task whose model gets a shell,
+    /// saying what helps, before it counts toward the hourly quota, and takes the others. A
+    /// worker that reports nothing, as off Windows, takes them all.
+    #[tokio::test]
+    async fn a_worker_without_powershell_7_takes_only_tasks_whose_model_gets_no_shell() {
+        let machine = FakeMachine::new();
+        let windows = Arc::new(AtomicBool::new(false));
+        let dir = tempfile::tempdir().unwrap();
+        let boss = SecretKey::generate().public();
+        let mut config = local_peer("worker");
+        config.shares = ShareStore::with_data(dir.path().to_path_buf());
+        config.shares.shares[0].max_access = Access::Full;
+        let mut entry = grant("boss", boss, crate::shares::DATA_SHARE);
+        entry.access = Access::Full;
+        // As many as it takes below: a refusal doesn't count.
+        entry.tasks_per_hour = 4;
+        config.trust.allow(entry);
+        let (search, on_windows) = (machine.search(true), windows.clone());
+        let probe: ShellToolsProbe =
+            Arc::new(move || look(&search).filter(|_| on_windows.load(Ordering::SeqCst)));
+        config.shell_tools = Some(probe);
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        let mut sent = connected_peer(&worker, boss, 1);
+        let edits = LlmTask::new(Provider::Copilot, "edit");
+
+        worker.inner.find_shell_tools().await;
+        assert_eq!(admitted(&worker, &boss, &edits), Ok(()), "no report");
+        windows.store(true, Ordering::SeqCst);
+        let seven = machine.install("Program Files/PowerShell/7", "pwsh.exe", "7.6.0");
+        worker.inner.find_shell_tools().await;
+        assert_eq!(admitted(&worker, &boss, &edits), Ok(()), "it has one");
+
+        std::fs::remove_dir_all(seven).unwrap();
+        worker.inner.find_shell_tools().await;
+        let told = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|message| match message {
+                Message::Load { tools, .. } => tools,
+                _ => None,
+            })
+            .last();
+        let missing = look(&machine.search(true));
+        assert_eq!(told, missing, "its boss learns it at once");
+        let refusal = "worker refused the task: its model gets a shell, and worker has no \
+                       PowerShell 7 that starts in the sandbox: run `winget install --id \
+                       Microsoft.PowerShell -e --source winget --installer-type wix` on it";
+        for _ in 0..3 {
+            assert_eq!(admitted(&worker, &boss, &edits), Err(refusal.to_owned()));
+        }
+        let mut reads = edits.clone();
+        reads.read_only = true;
+        assert_eq!(admitted(&worker, &boss, &reads), Ok(()));
+        let mut asks = edits.clone();
+        asks.question_only = true;
+        assert_eq!(admitted(&worker, &boss, &asks), Ok(()));
+        worker.shutdown().await;
+    }
+
+    /// Claude runs commands with its own Bash tool and Codex picks its own shell, so a worker
+    /// without a PowerShell 7 refuses only what Copilot runs: of a pull request step, by the
+    /// provider its rounds run on here.
+    #[tokio::test]
+    async fn a_worker_without_powershell_7_takes_claudes_tasks_and_rounds() {
+        let machine = FakeMachine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let boss = SecretKey::generate().public();
+        let mut config = local_peer("worker");
+        config.shares = ShareStore::with_data(dir.path().to_path_buf());
+        config.shares.shares[0].max_access = Access::Full;
+        let mut entry = grant("boss", boss, crate::shares::DATA_SHARE);
+        entry.access = Access::Full;
+        config.trust.allow(entry);
+        config.executor = Some(Arc::new(Serves));
+        let search = machine.search(true);
+        config.shell_tools = Some(Arc::new(move || look(&search)));
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        worker.inner.find_shell_tools().await;
+
+        let copilots = LlmTask::new(Provider::Copilot, "edit");
+        assert!(admitted(&worker, &boss, &copilots).is_err());
+        let claudes = LlmTask::new(Provider::Claude, "edit");
+        assert_eq!(admitted(&worker, &boss, &claudes), Ok(()));
+
+        let mut pull = copilots;
+        pull.pull_request = Some(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "branch": "p2p/boss/1", "commit": "c0ffee", "title": "Ship it",
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(admitted(&worker, &boss, &pull), Ok(()), "its work says it");
+        let refused = |work| {
+            let refusal = worker.inner.rounds_shell_refusal(&pull, Access::Full, work);
+            refusal.is_some()
+        };
+        assert!(refused(Some(Provider::Copilot)));
+        assert!(!refused(Some(Provider::Claude)));
+        assert!(!refused(Some(Provider::Codex)), "Claude runs them here");
+        worker.shutdown().await;
+    }
+
+    /// Issue #4895: a pull request step whose work Copilot did is refused without a PowerShell 7
+    /// only once its signed record is read, after it was admitted: it gives its place in the
+    /// hourly quota back. A refused round of a step counted before leaves that step counted.
+    #[tokio::test]
+    async fn a_pull_request_step_refused_without_powershell_7_doesnt_count_toward_the_quota() {
+        let machine = FakeMachine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let boss = SecretKey::generate().public();
+        let mut config = local_peer("worker");
+        config.shares = ShareStore::with_data(dir.path().to_path_buf());
+        let share = &mut config.shares.shares[0];
+        share.max_access = Access::Full;
+        share.worktrees = true;
+        share.pull_requests = true;
+        let mut entry = grant("boss", boss, crate::shares::DATA_SHARE);
+        entry.access = Access::Full;
+        config.trust.allow(entry);
+        config.executor = Some(Arc::new(Serves));
+        config.pulls = Some(Arc::new(NoPulls));
+        let search = machine.search(true);
+        config.shell_tools = Some(Arc::new(move || look(&search)));
+        let (worker, _events) = Agent::bind(config).await.unwrap();
+        worker.inner.find_shell_tools().await;
+
+        // Another worker did the work, on Copilot, and followed its pull request until now.
+        let first = SecretKey::generate();
+        let mut signed = Evidence::new(EvidenceKind::Task, "first", first.public(), boss, 1);
+        signed.provider = Some(Provider::Copilot);
+        signed.git = Some(GitCommit {
+            branch: "p2p/boss/1".into(),
+            base: "ba5e".into(),
+            commit: Some("c0ffee".into()),
+            files: vec!["a.txt".into()],
+            patch_sha256: None,
+            merged: None,
+            left_out: Vec::new(),
+        });
+        let mut ask: PullRequestAsk = serde_json::from_value(serde_json::json!({
+            "branch": "p2p/boss/1", "commit": "c0ffee", "title": "Ship it",
+        }))
+        .unwrap();
+        ask.takeover = Some(Box::new(PullTakeover {
+            pull: PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            },
+            signed: signed.sign("", &first),
+            from: "first".into(),
+            why: "first went offline".into(),
+            round: None,
+            workers: Vec::new(),
+        }));
+        let mut task = LlmTask::new(Provider::Copilot, "follow the pull request");
+        task.pull_request = Some(Box::new(ask.clone()));
+        let refuse = async |step: Option<StepKey>| {
+            let mut run = unused_run(step);
+            let opened = worker
+                .inner
+                .open_pull_request(&boss, "boss", 1, &task, &ask, None, &mut run);
+            let error = opened.await.err().expect("it is refused");
+            assert_eq!(crate::audit::refused_by(&error), Some("powershell"));
+            assert!(run.granted.is_none(), "its answer says it was refused");
+        };
+        let used = || worker.inner.answer_quota(&boss, None).unwrap().used;
+
+        let ship = StepKey::new(Some("r1".into()), "ship".into(), ask.branch.clone());
+        refuse(None).await;
+        refuse(Some(ship.clone())).await;
+        assert_eq!(used(), 0);
+
+        let mut counted = unused_run(Some(ship.clone()));
+        worker.inner.admit_task(&boss, &task, &mut counted).unwrap();
+        refuse(Some(ship)).await;
+        assert_eq!(used(), 1);
+        worker.shutdown().await;
+    }
+
+    /// Issue #4895: a pull request step's own task runs no model, but its rounds do.
+    #[test]
+    fn a_pull_request_steps_model_gets_a_shell_only_when_it_has_rounds() {
+        let pull = |off: bool| {
+            let mut task = LlmTask::new(Provider::Copilot, "follow the pull request");
+            task.pull_request = Some(Box::new(
+                serde_json::from_value(serde_json::json!({
+                    "branch": "p2p/boss/1", "commit": "c0ffee", "title": "Ship it",
+                    "update_off": off, "comments_off": off, "ci_off": off,
+                }))
+                .unwrap(),
+            ));
+            task
+        };
+        assert!(gets_shell(&pull(false), Access::Full));
+        assert!(!gets_shell(&pull(true), Access::Full));
+        assert!(!gets_shell(&pull(false), Access::WorkspaceWrite));
+        let check = LlmTask::check_run("app", vec!["test".into()], None);
+        assert!(!gets_shell(&check, Access::Full), "no model runs");
+    }
 
     /// Issue #1963: a peer's refusal of a model is kept, once per model (the latest, skipped
     /// for the boss's wait from when it came), until the peer runs that model again; running

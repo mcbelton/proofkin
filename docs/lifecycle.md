@@ -962,6 +962,44 @@ review:
   using the skill** takes the skill off the folder's tasks. Unlinking the repository removes
   its folder's share, and the skill and the draft with it.
 
+## A Windows worker and its shell
+
+([#4895](https://github.com/mcbelton/proofkin/issues/4895).) On Windows, a Copilot step that
+runs commands in a shell runs them in PowerShell 7 (`pwsh`), never in Windows PowerShell 5.1,
+and the model is told so. Linux and macOS don't change.
+
+- **A worker brings what it needs when it starts**, so its first start after an upgrade brings
+  the version the new release names: PowerShell 7 when the machine has none that will do, and
+  Node.js when it has none at all ([where, and how to turn it
+  off](install.md#the-tools-a-models-shell-needs-on-windows)). It says so in its terminal, and
+  its row on the Peers page shows **Being brought**, then **OK** with its size. An older copy
+  that will do serves until the new one is there: its row stays **OK** and says that a newer
+  version is being brought, or why it couldn't be. A download that failed for a reason that may
+  pass, such as no network, is tried again while the worker runs, at most an hour apart. So is
+  one for which the disk was full or the folder couldn't be written, once an hour. If another
+  agent of the machine brought it meanwhile, that try finds it there and the failure goes.
+- **Each start checks the tools from the inside.** The worker asks each tool for its version
+  in the model's sandbox and tells its boss the result, a line a tool: `OK`, or `MISS` with why
+  and what helps. `proofkin doctor` shows the same lines
+  ([commands](commands.md#doctor-and-the-tools-a-models-shell-needs)); what a `MISS` means is in
+  [troubleshooting](troubleshooting.md#a-tool-a-models-shell-needs-is-missing). It checks again
+  once it brought a tool, once the machine has another PowerShell 7, which it looks for every
+  minute and before each such step, and while one that is there doesn't answer.
+- **Without PowerShell 7 it takes no Copilot step with a shell.** There is no fall back to 5.1.
+  When the worker can't have `pwsh` (no network, bringing turned off, the download blocked), its
+  row says why, it tells its boss, and it refuses such a step. The boss places it on another
+  member, or the step waits for one when none can take it
+  ([placing steps](plans.md#plan-powershell)). Once it has one, it takes them again without a
+  restart.
+- **A check without an answer refuses nothing.** When the shell doesn't start, a command ran
+  beside the sandbox, or PowerShell hung there, the line is a `MISS`, but the worker still takes
+  steps with a shell while the machine has a PowerShell 7 that will do. On a host without a
+  sandbox it takes them with or without one: they run
+  [without the shell tool](security-model.md#the-shell-sandbox-full), as before.
+- **Other work goes on.** Steps whose model gets no shell (reading, searching, edits in a
+  folder without full access) are still taken, and so are Claude's and Codex's, which don't use
+  this shell, and a pull request step whose rounds one of them runs.
+
 ## When a task branch is done with
 
 Before listing where each task branch's work is, the card fetches the repository's branch
