@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-TELL-OFF-4783",
+      "area": "plans",
+      "claim": "A pull request step takes tell=off, kept on the step for the boss, to turn off the message that asks code owners to approve its pull request. A plan can only turn it off: any other value, tell= on another kind of step, and an option before the pull request's title that would set the message's channel, people or text are refused, saying that only the owner sets those. The plan check warns when tell=off is in the title, where it isn't an option. The plan editor takes and refuses the same values of tell=.",
+      "tests": [
+        "lib::plan::parsing::a_pull_request_step_keeps_tell_off_for_the_boss",
+        "lib::plan::parsing::a_plan_can_only_turn_the_message_to_code_owners_off",
+        "lib::plan::checking::the_check_warns_about_tell_off_in_a_pull_requests_title",
+        "lib::plan::parsing::the_plan_editor_knows_every_header_option_and_step_kind_the_parser_takes",
+        "ui::the_plan_editor_keeps_plans_valid"
+      ]
+    }
+  ]
+}

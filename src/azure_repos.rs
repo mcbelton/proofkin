@@ -61,6 +61,7 @@ use crate::github::{
 };
 use crate::plan::NamedWorkItem;
 use crate::protocol::{MergeRule, ReadyPullRequest};
+use crate::pulls::approval_need::{ApprovalFacts, ApprovalNeed, ApprovalPerson};
 use crate::pulls::body::{Current, HeadChecks, Host, Update};
 use crate::pulls::ci::{CheckLimits, LOG_TRIES};
 use crate::pulls::merge_rules::{AzureMerge, CheckState, HeadCheck, MergeRules, UnmetPolicy};
@@ -609,12 +610,14 @@ impl AzureRepos {
         let builds = builds_of(&evaluations)?;
         let mut status = with_builds(status, &builds);
         status.work_item_linking_unapproved = linking_unapproved(&evaluations);
+        status.approved = approved(&evaluations, &pr);
         if status.merge_state.as_deref() != Some("CLEAN") {
             return Ok(status);
         }
         let mut status = held_by(status, &policies_of(&evaluations)?, &builds);
         if status.merge_state.as_deref() != Some("CLEAN") {
             status.policies_unmet = unmet_policies(&evaluations, &pr);
+            status.approval = approval_need(&evaluations, &pr).map(Box::new);
         } else {
             status.base_commit = Some(self.live_base(&pr).await?.commit);
         }
@@ -650,6 +653,31 @@ impl AzureRepos {
         .await
         .map(|(_, configs)| configs);
         crate::pulls::merge_rules::azure(branch, configs)
+    }
+
+    /// What a message that asks for an approval of pull request `number` says of it (#4783):
+    /// its title, and who pushed last, whose own approval may not count.
+    pub async fn approval_facts(&self, number: u64) -> Result<ApprovalFacts> {
+        let pr = self.show(number).await?;
+        let route = [("pullRequestId", number.to_string())];
+        let reply = self
+            .git_query("pullRequestIterations", &route, Vec::new())
+            .await?;
+        let last = reply["value"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .max_by_key(|iteration| iteration["id"].as_u64())
+            .context("Azure DevOps didn't list the pull request's pushes")?;
+        let pusher = last["push"]["pushedBy"]["uniqueName"]
+            .as_str()
+            .or(last["author"]["uniqueName"].as_str())
+            .context("Azure DevOps didn't say who pushed to the pull request last")?;
+        Ok(ApprovalFacts {
+            title: pr["title"].as_str().map(str::to_owned),
+            pusher: Some(pusher.to_owned()),
+            ..ApprovalFacts::default()
+        })
     }
 
     /// The messages of pull request `number`'s commits, oldest first, each whole: Azure DevOps
@@ -3203,6 +3231,8 @@ fn status_of(pr: &Value, number: u64) -> Status {
         work_item_linking_unapproved: false,
         head_checks: None,
         policies_unmet: Vec::new(),
+        approval: None,
+        approved: false,
         description: pr["description"].as_str().map(described),
     }
 }
@@ -3392,11 +3422,10 @@ fn unmet_policies(evaluations: &Value, pr: &Value) -> Vec<UnmetPolicy> {
                 ),
             }
         } else {
-            let expired = evaluation["context"]["isExpired"].as_bool() == Some(true);
-            let status = evaluation["status"].as_str();
-            if matches!(status, Some("approved" | "notApplicable")) && !expired {
+            if policy_met(evaluation) {
                 continue;
             }
+            let status = evaluation["status"].as_str();
             let rejected = matches!(status, Some("rejected" | "broken"));
             match kind {
                 PolicyKind::MinimumReviewers => (reviewers_needed(config, pr), true),
@@ -3446,9 +3475,140 @@ fn unmet_policies(evaluations: &Value, pr: &Value) -> Vec<UnmetPolicy> {
             },
             person,
             comments,
+            approval: matches!(
+                kind,
+                PolicyKind::MinimumReviewers | PolicyKind::RequiredReviewers
+            ),
         });
     }
     unmet
+}
+
+/// Whether a policy other than a build validation has passed, or doesn't apply, by its
+/// `evaluation`.
+fn policy_met(evaluation: &Value) -> bool {
+    let expired = evaluation["context"]["isExpired"].as_bool() == Some(true);
+    let status = evaluation["status"].as_str();
+    matches!(status, Some("approved" | "notApplicable")) && !expired
+}
+
+/// Whether pull request `pr` has the approvals its blocking reviewer policies need, by its policy
+/// `evaluations` (see [`Status::approved`]). A branch without such a policy asks nobody.
+fn approved(evaluations: &Value, pr: &Value) -> bool {
+    let reviewers = pr["reviewers"].as_array().map_or(&[][..], Vec::as_slice);
+    let rejected =
+        (reviewers.iter()).any(|reviewer| reviewer["vote"].as_i64().is_some_and(|vote| vote < 0));
+    let policies: Vec<&Value> = (evaluations.as_array().into_iter().flatten())
+        .filter(|evaluation| {
+            let config = &evaluation["configuration"];
+            blocking(config)
+                && matches!(
+                    policy_kind(config),
+                    PolicyKind::MinimumReviewers | PolicyKind::RequiredReviewers
+                )
+        })
+        .collect();
+    !rejected
+        && policies.iter().all(|evaluation| policy_met(evaluation))
+        && (policies.iter()).any(|evaluation| evaluation["status"] == "approved")
+}
+
+/// The approval pull request `pr` still needs by the blocking reviewer policies in its policy
+/// `evaluations` that it doesn't meet (#4783): how many, for which files, and whose. None when
+/// it meets them, and while a reviewer rejects it or waits for its author.
+fn approval_need(evaluations: &Value, pr: &Value) -> Option<ApprovalNeed> {
+    let vote = |reviewer: &Value| reviewer["vote"].as_i64().unwrap_or_default();
+    let reviewers = pr["reviewers"].as_array().map_or(&[][..], Vec::as_slice);
+    if reviewers.iter().any(|reviewer| vote(reviewer) < 0) {
+        return None;
+    }
+    let author = pr["createdBy"]["id"].as_str();
+    let mut need: Option<ApprovalNeed> = None;
+    let mut anyone: Vec<ApprovalPerson> = Vec::new();
+    for evaluation in evaluations.as_array().into_iter().flatten() {
+        let config = &evaluation["configuration"];
+        let kind = policy_kind(config);
+        if !blocking(config) || policy_met(evaluation) {
+            continue;
+        }
+        let settings = &config["settings"];
+        let set = |key: &str| settings[key].as_bool() == Some(true);
+        // Whom a policy may still wait for: `again`, also those who approved an earlier push.
+        let waits_for = |reviewer: &&Value, again: bool| {
+            (again || vote(reviewer) < 5)
+                && (author.is_none() || reviewer["id"].as_str() != author)
+                && !build_service(reviewer)
+        };
+        match kind {
+            PolicyKind::MinimumReviewers => {
+                let need = need.get_or_insert_default();
+                let lacking = approvals_lacking(config, pr);
+                need.approvals = need.approvals.max(u32::try_from(lacking).ok());
+                need.approvals = need.approvals.filter(|&lacking| lacking > 0);
+                need.not_last_pusher |= set("blockLastPusherVote");
+                let again = lacking == 0
+                    && (set("requireVoteOnLastIteration") || set("requireVoteOnEachIteration"));
+                let waited = reviewers.iter().filter(|r| waits_for(r, again));
+                anyone.extend(waited.filter_map(approval_person));
+            }
+            PolicyKind::RequiredReviewers => {
+                let need = need.get_or_insert_default();
+                let listed = |value: &Value| -> Vec<String> {
+                    let items = value.as_array().into_iter().flatten();
+                    items
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                };
+                let ids = listed(&settings["requiredReviewerIds"]);
+                let named = |reviewer: &&Value| match reviewer["id"].as_str() {
+                    Some(id) if !ids.is_empty() => ids.iter().any(|i| i.eq_ignore_ascii_case(id)),
+                    _ => reviewer["isRequired"].as_bool() == Some(true),
+                };
+                let waited = reviewers.iter().filter(|r| waits_for(r, false));
+                need.people
+                    .extend(waited.filter(named).filter_map(approval_person));
+                let mut folders = listed(&settings["filenamePatterns"]);
+                if folders.is_empty() {
+                    folders.push("/".to_owned());
+                }
+                folders.retain(|folder| !need.folders.contains(folder));
+                need.folders.extend(folders);
+            }
+            _ => {}
+        }
+    }
+    let mut need = need?;
+    if need.folders.is_empty() {
+        need.people = anyone;
+    }
+    need.not
+        .extend(pr["createdBy"]["uniqueName"].as_str().map(str::to_owned));
+    Some(need)
+}
+
+/// Whether `identity` is the account Azure Pipelines builds with.
+fn build_service(identity: &Value) -> bool {
+    let has = |key: &str, text: &str| identity[key].as_str().is_some_and(|v| v.contains(text));
+    has("displayName", "Build Service (") || has("uniqueName", "Build\\")
+}
+
+fn approval_person(identity: &Value) -> Option<ApprovalPerson> {
+    let text = |key: &str| {
+        identity[key]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+    };
+    let shown = text("displayName");
+    // A group's sign-in name is only an address of its record.
+    let team = identity["isContainer"].as_bool() == Some(true);
+    let name = if team { shown } else { None }
+        .or(text("uniqueName"))
+        .or(shown)?;
+    Some(ApprovalPerson {
+        name: name.to_owned(),
+        shown: shown.map(str::to_owned),
+        team,
+    })
 }
 
 /// A branch policy's own name, as its configuration gives it ("CI"), else [`policy_name`];
@@ -3484,15 +3644,19 @@ fn reviewers_voting(pr: &Value, wanted: impl Fn(&Value) -> bool) -> Vec<String> 
         .collect()
 }
 
-/// What a minimum number of reviewers policy (its configuration `config`) still needs of pull
-/// request `pr`: the approving votes it lacks, those of its author counting only when the
-/// policy lets them; else the reviewers who rejected it or wait for its author.
-fn reviewers_needed(config: &Value, pr: &Value) -> String {
-    let settings = &config["settings"];
-    let required = settings["minimumApproverCount"]
+/// How many approving votes a minimum number of reviewers policy (its configuration `config`)
+/// requires.
+fn approvals_required(config: &Value) -> u64 {
+    config["settings"]["minimumApproverCount"]
         .as_u64()
         .unwrap_or(1)
-        .max(1);
+        .max(1)
+}
+
+/// How many of them pull request `pr` lacks, those of its author counting only when the policy
+/// lets them.
+fn approvals_lacking(config: &Value, pr: &Value) -> u64 {
+    let settings = &config["settings"];
     let author = pr["createdBy"]["id"].as_str();
     let author_counts = settings["creatorVoteCounts"].as_bool() == Some(true);
     let approved = pr["reviewers"]
@@ -3504,11 +3668,17 @@ fn reviewers_needed(config: &Value, pr: &Value) -> String {
                 && (author_counts || author.is_none() || reviewer["id"].as_str() != author)
         })
         .count() as u64;
-    if approved < required {
-        return format!(
-            "{} of {required} approving reviews still needed",
-            required - approved
-        );
+    approvals_required(config).saturating_sub(approved)
+}
+
+/// What a minimum number of reviewers policy (its configuration `config`) still needs of pull
+/// request `pr`: the approving votes it lacks, those of its author counting only when the
+/// policy lets them; else the reviewers who rejected it or wait for its author.
+fn reviewers_needed(config: &Value, pr: &Value) -> String {
+    let lacking = approvals_lacking(config, pr);
+    if lacking > 0 {
+        let required = approvals_required(config);
+        return format!("{lacking} of {required} approving reviews still needed");
     }
     let rejected = reviewers_voting(pr, |r| r["vote"].as_i64() == Some(-10));
     if !rejected.is_empty() {
@@ -4090,6 +4260,167 @@ mod tests {
             "the boss merges while a conversation is open"
         );
         assert!(fake.lines("merges.jsonl").is_empty());
+    }
+
+    /// #4783: on Azure Repos, the reviewer policies that hold a pull request say how many
+    /// approvals are missing, for which files and whose, and its pushes say who pushed last.
+    /// Its author, the last pusher, the build service and who approved aren't named; a group
+    /// is; and while a reviewer rejects it, no approval is asked for.
+    #[tokio::test]
+    async fn azures_reviewer_policies_say_whose_approval_is_missing() {
+        let mut pr = active_pull_request(&"a".repeat(40));
+        pr["title"] = json!("Keep the cart");
+        pr["createdBy"] = json!({ "id": "author-id", "uniqueName": USER });
+        let reviewer = |id: &str, shown: &str, vote: i64| {
+            json!({ "id": id, "uniqueName": format!("{id}@example.com"), "displayName": shown,
+                "vote": vote })
+        };
+        let mut group = reviewer("web", "[app]\\Web", 0);
+        group["isContainer"] = json!(true);
+        pr["reviewers"] = json!([
+            { "id": "author-id", "uniqueName": USER, "vote": 10 },
+            reviewer("rae", "Rae", 10),
+            reviewer("quinn", "Quinn", 0),
+            reviewer("pat", "Pat", 0),
+            reviewer("build", "app Build Service (acme)", 0),
+            group,
+        ]);
+        let mut minimum = policy("Minimum number of reviewers", None, true, "rejected");
+        minimum["configuration"]["settings"] =
+            json!({ "minimumApproverCount": 2, "blockLastPusherVote": true });
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [pr],
+            "policies": [minimum, policy("Build", Some("lint"), false, "rejected")],
+            "iterations": { "7": [
+                { "id": 1, "author": { "uniqueName": USER } },
+                { "id": 2, "author": { "uniqueName": USER },
+                  "push": { "pushedBy": { "uniqueName": "pat@example.com" } } },
+            ] },
+        }));
+        let azure = fake.repos();
+        let facts = azure.approval_facts(7).await.unwrap();
+        assert_eq!(facts.pusher.as_deref(), Some("pat@example.com"));
+        let people = |need: &ApprovalNeed| -> Vec<String> {
+            let needed = need.needed(&facts, Default::default());
+            assert_eq!(needed.title, "Keep the cart");
+            needed.people.into_iter().map(|p| p.name).collect()
+        };
+
+        let status = azure.status(7).await.unwrap();
+        assert!(status.policies_unmet[0].approval && !status.approved);
+        let need = status.approval.expect("an approval is missing");
+        // The author's own vote doesn't count.
+        assert_eq!(need.approvals, Some(1));
+        assert!(need.not_last_pusher && need.folders.is_empty());
+        assert_eq!(people(&need), ["quinn@example.com", "[app]\\Web"]);
+
+        // A required reviewers policy names its own, for the files it is about.
+        let mut required = policy("Required reviewers", None, true, "running");
+        required["configuration"]["settings"] = json!({
+            "requiredReviewerIds": ["quinn", "rae"], "filenamePatterns": ["/src/*"],
+        });
+        fake.change(|state| state["policies"] = json!([required]));
+        let need = azure.status(7).await.unwrap().approval.unwrap();
+        assert_eq!((need.approvals, need.not_last_pusher), (None, false));
+        assert_eq!(need.folders, ["/src/*"]);
+        assert_eq!(people(&need), ["quinn@example.com"]);
+
+        fake.change(|state| state["prs"][0]["reviewers"][3]["vote"] = json!(-10));
+        assert_eq!(azure.status(7).await.unwrap().approval, None);
+        // Policies that ask for nobody else, or are met, need none, and a met one is an approval
+        // while something else holds the pull request too.
+        fake.change(|state| {
+            state["prs"][0]["reviewers"][3]["vote"] = json!(0);
+            state["policies"] = json!([policy("Comment requirements", None, true, "rejected")]);
+        });
+        let status = azure.status(7).await.unwrap();
+        assert_eq!((status.approval, status.approved), (None, false));
+        fake.change(|state| {
+            state["policies"] = json!([
+                policy("Minimum number of reviewers", None, true, "approved"),
+                policy("Comment requirements", None, true, "rejected"),
+            ]);
+        });
+        let status = azure.status(7).await.unwrap();
+        assert_eq!((status.approval, status.approved), (None, true));
+        // Without its pushes, who pushed last isn't known, and it says so.
+        fake.change(|state| state["iterations"] = json!({}));
+        let error = azure.approval_facts(7).await.unwrap_err();
+        assert!(format!("{error:#}").contains("pushes"), "{error:#}");
+    }
+
+    /// #4783: before a message asks for it, the boss looks itself at an Azure Repos pull request
+    /// that a worker says waits only for a required reviewer's approval. One from another branch
+    /// or at another head, with a comment open, or that a reviewer rejected isn't asked for.
+    #[tokio::test]
+    async fn the_boss_looks_itself_at_an_azure_pull_request_before_a_message_asks_for_it() {
+        use crate::pulls::approval_read::{Seen, Told, on_azure};
+
+        const BRANCH: &str = "p2p/boss/1";
+        let head = "a".repeat(40);
+        let mut pr = active_pull_request(&head);
+        pr["title"] = json!("Keep the cart");
+        pr["createdBy"] = json!({ "id": "author-id", "uniqueName": USER });
+        pr["reviewers"] = json!([{ "id": "quinn", "uniqueName": "quinn@example.com",
+            "displayName": "Quinn", "vote": 0, "isRequired": true }]);
+        let mut required = policy("Required reviewers", None, true, "running");
+        required["configuration"]["settings"] =
+            json!({ "requiredReviewerIds": ["quinn"], "filenamePatterns": ["/src/*"] });
+        let fake = FakeAz::new(json!({
+            "user": USER,
+            "prs": [pr],
+            "policies": [required],
+            "iterations": { "7": [{ "id": 1, "author": { "uniqueName": USER } }] },
+        }));
+        let azure = fake.repos();
+        let url = azure.azure.pull_request_url(7);
+        let look = async |branch: &str, head: &str| {
+            let told = Told {
+                number: 7,
+                url: &url,
+                head,
+                branch: Some(branch),
+                pusher: None,
+                boss_merges: true,
+            };
+            on_azure(&azure, told).await.unwrap()
+        };
+        let more = |seen: Seen| match seen {
+            Seen::More(why) => why,
+            other => panic!("{other:?}"),
+        };
+
+        let Seen::Needed(needed) = look(BRANCH, &head).await else {
+            panic!("only an approval is missing");
+        };
+        assert_eq!((&*needed.title, &needed.url), ("Keep the cart", &url));
+        assert_eq!(needed.folders, ["/src/*"]);
+        let people: Vec<_> = needed.people.iter().map(|p| p.shown.as_deref()).collect();
+        assert_eq!(people, [Some("Quinn")]);
+        assert!(needed.boss_merges);
+
+        let other = more(look("p2p/boss/2", &head).await);
+        assert!(other.contains("isn't the one its step opened"), "{other}");
+        assert_eq!(look(BRANCH, &"c".repeat(40)).await, Seen::NotNow);
+        fake.change(|state| {
+            state["threads"] = json!({ "7": [thread(2, "README.md", 1, REVIEWER, "Say more.")] });
+        });
+        let open = more(look(BRANCH, &head).await);
+        assert!(open.contains("comment on it is open"), "{open}");
+        fake.change(|state| {
+            state["threads"] = json!({});
+            state["prs"][0]["reviewers"][0]["vote"] = json!(-10);
+        });
+        let rejected = more(look(BRANCH, &head).await);
+        assert!(rejected.contains("asks for changes"), "{rejected}");
+        fake.change(|state| {
+            state["prs"][0]["reviewers"][0]["vote"] = json!(10);
+            state["policies"][0]["status"] = json!("approved");
+        });
+        assert_eq!(look(BRANCH, &head).await, Seen::Approved);
+        fake.change(|state| state["prs"][0]["status"] = json!("abandoned"));
+        assert_eq!(look(BRANCH, &head).await, Seen::Closed);
     }
 
     /// Issue #2496: the boss completes an Azure Repos pull request with a merge type its

@@ -1298,7 +1298,9 @@ fn preflight_when(
             });
         }
         let prose = without_code_spans(&step.prompt);
-        if let Some(word) = prose.split_whitespace().find(|w| is_option(w)) {
+        // In a pull request's title, tell=off would leave its message on (#4783).
+        let misplaced = |w: &&str| is_option(w) || (step.pr && w.starts_with("tell="));
+        if let Some(word) = prose.split_whitespace().find(misplaced) {
             report(
                 Some(step),
                 false,
@@ -2619,6 +2621,32 @@ mod tests {
                 "verify=test is in the task text, so it isn't used as an option: options go before what to do; put it in backticks if it is an example"
             ]
         );
+    }
+
+    /// #4783: `tell=off` after a pull request's title has begun doesn't turn its message off, so
+    /// the check says so; as an option, in backticks or in another step's task it says nothing.
+    #[test]
+    fn the_check_warns_about_tell_off_in_a_pull_requests_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let squads = SquadStore::default();
+        let warned = |task: &str, title: &str| -> Vec<(Option<String>, bool)> {
+            let text = format!("a @bob:app {task}\np after a pr @bob:app {title}");
+            let plan = Plan::parse(&text).unwrap();
+            preflight(&plan, &[], &squads, &kb, &skills, &Recipients::default())
+                .into_iter()
+                .filter(|p| p.message.starts_with("tell=off is in the task text"))
+                .map(|p| (p.step, p.error))
+                .collect()
+        };
+        assert_eq!(
+            warned("Do it", "Ship it tell=off"),
+            [(Some("p".to_owned()), false)]
+        );
+        assert!(warned("Do it", "tell=off Ship it").is_empty());
+        assert!(warned("Do it", "Take `tell=off` in plans").is_empty());
+        assert!(warned("Explain tell=off in the docs", "Ship it").is_empty());
     }
 
     /// #2460: a step that tells its task to run `gh issue view` (or another command that needs

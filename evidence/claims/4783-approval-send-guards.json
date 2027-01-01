@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "approval-messages-go-only-as-the-account-used-now",
+      "area": "integrations",
+      "claim": "When the owner changes the Work IQ account while Work IQ starts, the message to code owners on its way isn't posted as the account before: the card says so, and it goes an hour later with the account used then. Tested with the Work IQ fakes.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::an_account_changed_while_work_iq_starts_stops_the_message_on_its_way"
+      ]
+    },
+    {
+      "id": "approval-messages-need-the-record-of-refusals",
+      "area": "integrations",
+      "claim": "While the record of the channels where the tenant's policy refused a message can't be read or saved, no message to code owners is posted, and the card says why. When saving a refusal fails only after the post, the same head still isn't asked for again in that channel. Tested with the Work IQ fakes.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::nothing_is_posted_while_a_refusal_cant_be_read_or_saved",
+        "lib::plan::pull_requests::approval_tests::a_head_whose_refusal_couldnt_be_saved_isnt_asked_for_again"
+      ]
+    }
+  ]
+}

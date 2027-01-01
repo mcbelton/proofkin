@@ -2154,6 +2154,9 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   if (t.status === "running" && t.pull_request && t.progress?.approvals) {
     node.append(approvalsNode(t.progress.approvals));
   }
+  // The message that asks its code owners for that approval (ui/approval-messages.js, #4783).
+  const asked = typeof approvalCardNode === "function" ? approvalCardNode(t) : null;
+  if (asked) node.append(asked);
   // The base branch's rules its merge waits for (#2496).
   if (t.status === "running" && t.pull_request && t.progress?.merge_rules?.length) {
     node.append(mergeRulesNode(t.progress.merge_rules));

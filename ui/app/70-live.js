@@ -422,6 +422,8 @@ function readSettings() {
   // The stand-in's card a refresh reads again is drawn with the others of its frame (#3184).
   if (reads.standin) reads.standin = () => loadStandinInfo({ live: true });
   const pending = Object.entries(reads).map(([key, read]) => settingRead(key, read));
+  // A message may have been sent while the page wasn't connected.
+  if (typeof approvalCardsRead === "function") approvalCardsRead();
   if (typeof settingsPage !== "undefined" && settingsPage.route.open) settingsShow();
   return Promise.all(pending);
 }
@@ -793,6 +795,7 @@ function applyEvent(msg) {
   else if (msg.type === "deps") settingRead("deps", loadDepsPulls);
   else if (msg.type === "approval-messages" && typeof loadApprovalMessages === "function") {
     settingRead("approval-messages", loadApprovalMessages);
+    approvalCardsRead();
     if (typeof loadSettingsHistory === "function") settingRead("history", loadSettingsHistory);
   }
   else if (msg.type === "workers") loadWorkers().catch((err) => toast(err.message, "error"));

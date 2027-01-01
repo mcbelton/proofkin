@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MESSAGES-OUTBOX-ONCE-4783",
+      "area": "integrations",
+      "claim": "The queue of messages to code owners asks once each time a pull request's approval is needed, however often its step reports it, also when two processes of the profile wait for the same approval. That a message is about to be sent is saved before the call, and one that can't be saved isn't sent. After a restart between the two, a timeout or an unclear answer, it is never sent again and its state is that it may have been sent. A refusal isn't tried again on that head, and only a message that certainly wasn't posted is, an hour later. An approval that is needed again, such as after it was dismissed, is asked for again, but not after a moment in which what the base branch requires couldn't be read.",
+      "tests": [
+        "lib::approval_messages::outbox::two_polls_of_a_pull_request_send_one_message",
+        "lib::approval_messages::outbox::two_processes_that_wait_for_the_same_approval_send_one_message",
+        "lib::approval_messages::outbox::a_message_that_cant_be_saved_first_isnt_sent",
+        "lib::approval_messages::outbox::a_restart_between_saving_and_sending_never_sends_again",
+        "lib::approval_messages::outbox::a_restart_before_saving_sends_one_message_after_the_next_report",
+        "lib::approval_messages::outbox::a_send_that_times_out_may_have_been_sent_and_is_never_sent_again",
+        "lib::approval_messages::outbox::a_refusal_isnt_tried_again_and_one_never_sent_is_an_hour_later",
+        "lib::approval_messages::outbox::an_approval_needed_again_on_the_same_head_is_asked_for_again",
+        "lib::plan::pull_requests::approval_tests::a_policy_that_couldnt_be_read_for_a_moment_has_nothing_asked_for_again"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-OUTBOX-GROUPS-4783",
+      "area": "integrations",
+      "claim": "What is reported for a repository within 5 minutes, across plans, makes one message, by the repository's host, owner and name: repositories of one name on two hosts get one each. What doesn't fit in a message goes in the next. A new commit is asked for only once its checks pass and at least 4 hours after the last message that asked for its pull request, and a repository gets at most 20 messages a day.",
+      "tests": [
+        "lib::approval_messages::outbox::pull_requests_of_two_plans_in_a_repository_make_one_message",
+        "lib::approval_messages::outbox::repositories_of_one_name_on_two_hosts_get_a_message_each",
+        "lib::approval_messages::outbox::more_pull_requests_than_a_message_holds_go_in_the_next",
+        "lib::approval_messages::outbox::a_new_commit_is_asked_for_once_its_checks_pass_and_4_hours_after_the_last",
+        "lib::approval_messages::outbox::a_repository_gets_at_most_20_messages_a_day"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-OUTBOX-CANCEL-4783",
+      "area": "integrations",
+      "claim": "An approval, a merge or a close cancels a request to code owners that isn't sent yet. A pull request that the owner leaves out, also after a restart, or that lacks a detail, which is named, doesn't stop the others in its message. One that lacked a detail is looked at again an hour later. While the settings let nothing be sent, a request waits and says why.",
+      "tests": [
+        "lib::approval_messages::outbox::an_approval_a_merge_or_a_close_cancels_what_isnt_sent_yet",
+        "lib::approval_messages::outbox::one_left_out_stays_out_and_the_others_still_go",
+        "lib::approval_messages::outbox::one_that_lacks_a_detail_is_named_and_the_others_still_go",
+        "lib::approval_messages::outbox::one_that_lacked_a_detail_is_looked_at_again_an_hour_later",
+        "lib::approval_messages::outbox::while_the_settings_send_nothing_it_waits_and_says_why"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-OUTBOX-LOG-4783",
+      "area": "integrations",
+      "claim": "The log of messages to code owners keeps each one's pull requests, the channel and the people it named, its time and its outcome, and neither a pull request's title nor its description.",
+      "tests": [
+        "lib::approval_messages::outbox::the_log_keeps_who_was_asked_for_what_and_when_but_not_the_text"
+      ]
+    }
+  ]
+}
