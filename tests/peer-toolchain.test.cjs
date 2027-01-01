@@ -95,17 +95,20 @@ for (const peer of [{}, { tools: null }, { tools: [] }]) {
   assert.equal(vmApi.peerNoShell(peer), null);
 }
 
-// Without PowerShell 7 it takes no steps with a shell, and the row says why; another missing
-// tool doesn't stop them.
+// Without PowerShell 7 it takes no Copilot steps with a shell, and the row says why; another
+// missing tool doesn't stop them, nor does a check that got no answer from one that is there.
 const noShell = (tools) => said(plain(vmApi.peerNoShell({ name: "bob", tools })));
-assert.equal(noShell([git, missing]), "Takes no steps with a shell: PowerShell 7 is missing there (not found)");
+assert.equal(noShell([git, missing]), "Takes no Copilot steps with a shell: PowerShell 7 is missing there (not found)");
 assert.equal(noShell([blocked]),
-  "Takes no steps with a shell: PowerShell 7 is missing there (Proofkin couldn't bring it: github.com said 403 Forbidden)");
-assert.equal(noShell([{ name: "PowerShell 7", ok: false }]), "Takes no steps with a shell: PowerShell 7 is missing there");
+  "Takes no Copilot steps with a shell: PowerShell 7 is missing there (Proofkin couldn't bring it: github.com said 403 Forbidden)");
+assert.equal(noShell([{ name: "PowerShell 7", ok: false }]), "Takes no Copilot steps with a shell: PowerShell 7 is missing there");
 for (const tool of [bringing, { ...bringing, brought: true }]) {
-  assert.equal(noShell([tool]), "Takes no steps with a shell until Proofkin has brought PowerShell 7 there");
+  assert.equal(noShell([tool]), "Takes no Copilot steps with a shell until Proofkin has brought PowerShell 7 there");
 }
 assert.equal(vmApi.peerNoShell({ tools: [{ name: "PowerShell 7", ok: true, version: "7.7.1" }, { name: "Git", ok: false }] }), null);
+const unchecked = { name: "PowerShell 7", ok: false, unchecked: true, why: "the sandbox didn't start" };
+assert.equal(vmApi.peerNoShell({ tools: [unchecked] }), null);
+assert.deepEqual(toolLines([unchecked]), [["badge warn", "MISS PowerShell 7 · the sandbox didn't start"]]);
 
 // A peer's words stay text, never markup.
 const markup = "<img src=x onerror=alert(1)>";

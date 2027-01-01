@@ -73,10 +73,16 @@ impl Machine {
     }
 
     /// `tool` for this machine: its own, or the copy that is there, or else, if it may `bring`
-    /// one, a copy downloaded now, after calling `starts`.
+    /// one, a copy downloaded now, after calling `starts`. It brings the version this release
+    /// names also where a copy of another serves until then.
     pub async fn provide(&self, tool: &'static Tool, bring: bool, starts: impl FnOnce()) -> State {
+        let other = |found: &_| tool.brought.is_some_and(|brought| brought.is_other(found));
+        let lacks = |state: &State| match state {
+            State::Here { found, .. } => other(found),
+            _ => true,
+        };
         let state = self.look(tool, false).await;
-        if state != State::Missing || !bring {
+        if !lacks(&state) || !bring {
             return state;
         }
         let Some((brought, tools)) = tool.brought.as_ref().zip(self.search.tools.as_deref()) else {
@@ -99,7 +105,9 @@ impl Machine {
             Err(error) => return State::Failed(error),
         };
         match self.look(tool, true).await {
-            State::Missing => State::Failed(without_program(brought, held.dir()).about(&copy)),
+            state if lacks(&state) => {
+                State::Failed(without_program(brought, held.dir()).about(&copy))
+            }
             state => state,
         }
     }
@@ -117,13 +125,17 @@ impl Machine {
     }
 
     /// Removes the older copies of each tool this machine has now, once nothing uses them, and
-    /// says for each tool what became of them. It blocks.
+    /// says for each tool what became of them. They stay while one of them is the copy in use,
+    /// as the version this release names isn't there. It blocks.
     pub fn remove_older(&self) -> Vec<(&'static Tool, Older)> {
         let Some(tools) = self.search.tools.as_deref() else {
             return Vec::new();
         };
         self.tools()
-            .filter(|(tool, _)| tool.search(&self.search).is_some())
+            .filter(|(tool, brought)| {
+                let found = tool.search(&self.search);
+                found.is_some_and(|found| !brought.is_other(&found))
+            })
             .filter_map(|(tool, brought)| {
                 let older = remove_older(brought.name, brought.version, tools).ok()?;
                 Some((tool, older))
@@ -156,6 +168,8 @@ pub(crate) mod tests {
         pub(crate) fake: FakeMachine,
         pub(crate) server: Server,
         table: Vec<&'static Tool>,
+        /// Node.js's archive.
+        nodes: Vec<u8>,
     }
 
     impl Fixture {
@@ -181,7 +195,13 @@ pub(crate) mod tests {
                 fake: FakeMachine::new(),
                 server,
                 table,
+                nodes,
             }
+        }
+
+        /// Has the server give Node.js's archive from now on.
+        pub(crate) fn serve_node(&self) {
+            self.server.answer("/node.zip", ok(&self.nodes));
         }
 
         /// As a process that starts now sees it.
@@ -226,10 +246,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn node_is_brought_only_when_the_machine_has_none_that_will_do() {
+    async fn node_is_brought_only_when_the_machine_has_none() {
         for (own, brought) in [
             (Some("v18.0.0"), false),
-            (Some("v17.9.1"), true),
+            (Some("v16.20.2"), false),
             (None, true),
         ] {
             let mut fixture = Fixture::new(true).await;
@@ -243,6 +263,30 @@ pub(crate) mod tests {
             assert_eq!(here(&states[1].1), (brought, size, brought), "{own:?}");
             assert_eq!(fixture.server.asked(), 1 + usize::from(brought), "{own:?}");
         }
+    }
+
+    /// The copy an earlier release brought is used until the version this one names is there,
+    /// and isn't removed before.
+    #[tokio::test]
+    async fn an_older_copy_serves_until_the_named_version_is_brought() {
+        let fixture = Fixture::new(true).await;
+        let older = fixture.fake.bring_version(&POWERSHELL, "7.5.0");
+        let machine = fixture.machine(true);
+        let removed = || -> Vec<String> {
+            let tools = machine.remove_older().into_iter();
+            tools.flat_map(|(_, older)| older.removed).collect()
+        };
+        let off = machine.provide(&POWERSHELL, false, || {}).await;
+        assert!(matches!(&off, State::Here { found, .. } if found.version == [7, 5, 0]));
+        assert!(removed().is_empty());
+        assert!(older.join("pwsh.exe").is_file());
+
+        let (tool, _) = machine.tools().next().unwrap();
+        let named = machine.provide(tool, true, || {}).await;
+        assert!(
+            matches!(&named, State::Here { found, new: true, .. } if found.version == [7, 7, 1])
+        );
+        assert_eq!(removed(), ["7.5.0"]);
     }
 
     #[tokio::test]

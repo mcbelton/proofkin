@@ -774,16 +774,33 @@ pub struct BuildTools {
     pub node: Option<FoundTool>,
 }
 
+/// How often a copy that can't be held, as an agent removes it, is looked for. Its folder goes at
+/// once, before what is in it.
+const HOLD_TRIES: usize = 5;
+const HOLD_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 impl BuildTools {
     /// This machine's: on Windows, the linker and compiler the cc crate finds, and the
     /// PowerShell 7 and Node.js the table finds; elsewhere none, since the sandboxes there read
     /// system folders anyway.
     pub fn from_env() -> Self {
+        Self::locate(Self::linker_here(), Some(&Search::here()))
+    }
+
+    fn linker_here() -> Option<FoundLinker> {
         #[cfg(windows)]
-        let found = FoundLinker::discover();
+        return FoundLinker::discover();
         #[cfg(not(windows))]
-        let found = None;
-        Self::locate(found, Some(&Search::here()))
+        None
+    }
+
+    /// This machine's linker and compiler with the PowerShell 7 and Node.js of `shell`.
+    pub(super) fn with_shell_of(shell: &Self) -> Self {
+        Self {
+            powershell: shell.powershell.clone(),
+            node: shell.node.clone(),
+            ..Self::locate(Self::linker_here(), None)
+        }
     }
 
     /// The build tools of discovery `found` and, on Windows, those the table finds with
@@ -885,13 +902,39 @@ impl BuildTools {
         Self::locate(None, Some(&Search::here())).shell_folders()
     }
 
-    /// The copies Proofkin brought among these, held for use: while this is kept, no agent
-    /// removes them.
-    pub(super) fn hold_brought(&self) -> Vec<crate::brought_tools::InUse> {
-        [(&POWERSHELL, &self.powershell), (&NODE, &self.node)]
-            .into_iter()
-            .filter_map(|(tool, found)| tool.hold(found.as_ref()?))
-            .collect()
+    /// The tools `look` finds, with the copies Proofkin brought among them held for use: while
+    /// those are kept, no agent removes them. One that an agent is removing just now is looked
+    /// for again, for another to take its place, and is left out if none does.
+    pub(super) async fn held(look: impl Fn() -> Self) -> (Self, Vec<crate::brought_tools::InUse>) {
+        let mut tries = 1;
+        loop {
+            let mut tools = look();
+            let (mut held, mut going) = (Vec::new(), false);
+            for (tool, found) in [
+                (&POWERSHELL, &mut tools.powershell),
+                (&NODE, &mut tools.node),
+            ] {
+                let Some(copy) = found.as_ref().filter(|copy| copy.brought) else {
+                    continue;
+                };
+                match tool.hold(copy) {
+                    Ok(Some(copy)) => held.push(copy),
+                    Ok(None) => {
+                        *found = None;
+                        going = true;
+                    }
+                    // Nothing says that it goes: it serves, as the machine's own does.
+                    Err(error) => {
+                        eprintln!("  copilot: {} can't be held for use: {error}", tool.name);
+                    }
+                }
+            }
+            if !going || tries == HOLD_TRIES {
+                return (tools, held);
+            }
+            tries += 1;
+            tokio::time::sleep(HOLD_RETRY).await;
+        }
     }
 
     /// Whether a model step's shell can link Rust code, and so build and run its tests, in

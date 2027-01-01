@@ -3,7 +3,7 @@
     {
       "id": "SHELL-PLACEMENT-WORKER-4895",
       "area": "sandbox",
-      "claim": "A Windows worker that reports no PowerShell 7 that starts in its sandbox refuses each task whose model gets a shell, a pull request step's with rounds among them, with the command that installs one or saying that Proofkin is bringing it, and counts none toward the hourly quota. It still takes tasks that only read and questions, and tells its boss with its load. Once it has one that its check in the sandbox finds, it takes them without a restart. A worker that reports nothing, as on Linux and macOS, takes them all (issue #4895).",
+      "claim": "A Windows worker that reports no PowerShell 7 that starts in its sandbox refuses each Copilot task whose model gets a shell, a pull request step's whose rounds Copilot runs among them, with the command that installs one or saying that Proofkin is bringing it, and counts none toward the hourly quota. It still takes tasks that only read and questions, and tells its boss with its load. Once it has one that its check in the sandbox finds, it takes them without a restart. A worker that reports nothing, as on Linux and macOS, takes them all (issue #4895).",
       "tests": [
         "lib::agent::refusals::a_worker_without_powershell_7_takes_only_tasks_whose_model_gets_no_shell",
         "lib::agent::refusals::a_pull_request_steps_model_gets_a_shell_only_when_it_has_rounds",
@@ -23,7 +23,7 @@
     {
       "id": "SHELL-PLACEMENT-BOSS-4895",
       "area": "plans",
-      "claim": "The boss places no step whose model gets a shell on a worker that reports no PowerShell 7: a squad step goes to another member, one the worker refused moves there without using an attempt, and with no member that has one, or pinned to the worker, it waits, its card saying why and what helps. Steps that only read, and those in folders without full access, still go there, and a peer without a report gets every step (issue #4895).",
+      "claim": "The boss places no Copilot step whose model gets a shell on a worker that reports no PowerShell 7: a squad step goes to another member, one the worker refused moves there without using an attempt, and with no member that has one, or pinned to the worker, it waits, its card saying why and what helps. Steps that only read, and those in folders without full access, still go there, and a peer without a report gets every step (issue #4895).",
       "tests": [
         "lib::plan::placement::a_step_with_a_shell_skips_a_worker_without_powershell_7_and_waits_when_none_has_it",
         "lib::plan::placement::a_pull_request_steps_rounds_keep_off_a_worker_without_powershell_7",

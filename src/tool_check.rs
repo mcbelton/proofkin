@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use futures_util::future::BoxFuture;
 
 use crate::llm::copilot::UPDATE_CLI;
-use crate::llm::copilot::step_shell::{Answer, RUN_LIMIT, StepShell};
+use crate::llm::copilot::step_shell::{Answer, NoSandbox, RUN_LIMIT, StepShell};
 use crate::llm::policy::tools::{NeededFor, Search, TOOLS, Tool, Version, version_in};
 use crate::protocol::ToolReport;
 
@@ -48,6 +48,8 @@ impl ToolCheck for InSandbox {
 enum Why {
     /// The sandbox itself didn't start, so nothing is known of the tool.
     NoSandbox,
+    /// No shell started, for another reason: the Copilot CLI is missing or failed, say.
+    NoShell,
     /// Its command didn't run, or ran beside the sandbox.
     NotSandboxed,
     Hung,
@@ -55,18 +57,33 @@ enum Why {
         version: String,
         oldest: Version,
     },
+    Preview {
+        version: String,
+    },
     NotFound,
     /// The machine has it, but the sandbox can't read or start it.
     CantStart,
     NoVersion(Option<i64>),
+    /// It said its version, but its command ended with this code.
+    Failed(i64),
 }
 
 impl Why {
+    /// Why no shell started, by the `error`.
+    fn no_shell(error: &anyhow::Error) -> Self {
+        if error.is::<NoSandbox>() {
+            Why::NoSandbox
+        } else {
+            Why::NoShell
+        }
+    }
+
     /// In words, without what the tool printed: that may name the machine's folders, and the
     /// boss gets this.
     fn text(&self) -> String {
         match self {
             Why::NoSandbox => "the sandbox of a model's shell doesn't start".to_owned(),
+            Why::NoShell => "a model's shell didn't start".to_owned(),
             Why::NotSandboxed => "its command didn't run in the sandbox".to_owned(),
             Why::Hung => {
                 let limit = RUN_LIMIT.as_secs();
@@ -76,11 +93,21 @@ impl Why {
                 let [major, minor, patch] = oldest;
                 format!("{version} is too old: it needs {major}.{minor}.{patch} or later")
             }
+            Why::Preview { version } => format!("{version} is a preview: it needs a release"),
             Why::NotFound => "not found".to_owned(),
             Why::CantStart => "it can't be started in the sandbox".to_owned(),
             Why::NoVersion(Some(code)) => format!("it said no version (exit code {code})"),
             Why::NoVersion(None) => "it said no version".to_owned(),
+            Why::Failed(code) => format!("it said its version but failed (exit code {code})"),
         }
+    }
+
+    /// Whether the sandbox gave no answer of the tool, which may start there all the same.
+    fn no_answer(&self) -> bool {
+        matches!(
+            self,
+            Why::NoSandbox | Why::NoShell | Why::NotSandboxed | Why::Hung
+        )
     }
 
     /// The one command or sentence that helps `tool`.
@@ -90,6 +117,7 @@ impl Why {
                 "install Bubblewrap (bwrap), e.g. sudo apt install bubblewrap"
             }
             Why::NoSandbox | Why::NotSandboxed => UPDATE_CLI,
+            Why::NoShell => "run `proofkin doctor` on it: it says why",
             _ => tool.help,
         }
     }
@@ -109,9 +137,12 @@ fn judge(tool: &Tool, answer: &Answer, on_machine: bool) -> Result<String, Why> 
         let word = version.split_whitespace().next()?;
         Some((word.to_owned(), version_in(word)?))
     });
-    if let Some((version, numbers)) = said {
+    let failed = answer.code.filter(|code| *code != 0 && !tool.version_fails);
+    if let (Some((version, numbers)), None) = (&said, failed) {
+        let version = version.clone();
         return match tool.oldest {
-            Some(oldest) if !tool.will_do(numbers) => Err(Why::TooOld { version, oldest }),
+            Some(oldest) if !tool.will_do(*numbers) => Err(Why::TooOld { version, oldest }),
+            _ if tool.is_preview(&version) => Err(Why::Preview { version }),
             _ => Ok(version),
         };
     }
@@ -128,7 +159,10 @@ fn judge(tool: &Tool, answer: &Answer, on_machine: bool) -> Result<String, Why> 
             Why::NotFound
         });
     }
-    Err(Why::NoVersion(answer.code))
+    Err(match failed {
+        Some(code) if said.is_some() => Why::Failed(code),
+        _ => Why::NoVersion(answer.code),
+    })
 }
 
 /// What was found of a tool outside the sandbox. It never makes the tool OK.
@@ -172,6 +206,7 @@ fn report(tool: &Tool, judged: Result<String, Why>, outside: Outside) -> ToolRep
         version,
         brought: outside.brought.is_some(),
         size: outside.brought,
+        unchecked: outside.found && why.as_ref().is_some_and(Why::no_answer),
         help: why.as_ref().map(|why| why.help(tool).to_owned()),
         why: why.map(|why| why.text()),
         ..ToolReport::default()
@@ -209,7 +244,7 @@ async fn check() -> (Vec<ToolReport>, Option<anyhow::Error>) {
         Err(error) => {
             let reports = needed().map(|tool| {
                 let outside = outside.get(tool.name).copied().unwrap_or_default();
-                report(tool, Err(Why::NoSandbox), outside)
+                report(tool, Err(Why::no_shell(&error)), outside)
             });
             (reports.collect(), Some(error))
         }
@@ -271,10 +306,12 @@ const MAX_TOOLS: usize = 16;
 const MAX_NAME: usize = 40;
 const MAX_TEXT: usize = 200;
 
-/// A peer's report, kept within bounds: its words are shown to the owner.
+/// A peer's report, kept within bounds: its words are shown to the owner, without characters
+/// that hide or that reorder the text around them.
 pub(crate) fn cleaned(reports: Vec<ToolReport>) -> Vec<ToolReport> {
     let clean = |text: String, max: usize| {
-        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        let shown = |c: &char| !c.is_control() && !crate::hidden::is_format(*c);
+        let text: String = text.chars().filter(shown).collect();
         crate::team::clip(&text, max)
     };
     let kept = reports.into_iter().take(MAX_TOOLS);
@@ -292,7 +329,9 @@ pub(crate) fn cleaned(reports: Vec<ToolReport>) -> Vec<ToolReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::policy::tools::{GIT, MSVC, NODE, POWERSHELL, RUST, WINDOWS_SDK};
+    use crate::llm::policy::tools::{
+        GIT, MSVC, NODE, POWERSHELL, RUST, WINDOWS_SDK, no_powershell,
+    };
 
     /// What a tool printed in the sandbox, ending with `code`.
     fn said(text: &str, code: i64) -> Answer {
@@ -395,6 +434,82 @@ mod tests {
         }
     }
 
+    /// A sandbox that gave no answer, for each of the three reasons, leaves PowerShell 7 MISS, but
+    /// is no reason to refuse work while the machine has one (#4895).
+    fn refuses_work(why: Why, found: bool) -> bool {
+        let outside = Outside {
+            found,
+            brought: None,
+        };
+        let line = report(&POWERSHELL, Err(why), outside);
+        assert!(!line.ok && line.help.is_some(), "{line:?}");
+        assert!(doctor_line(&line).starts_with("  MISS PowerShell 7"));
+        no_powershell(Some(&[line])).is_some()
+    }
+
+    #[test]
+    fn a_sandbox_that_didnt_start_refuses_no_work_while_the_machine_has_powershell_7() {
+        assert!(!refuses_work(Why::NoSandbox, true));
+        assert!(refuses_work(Why::NoSandbox, false));
+    }
+
+    #[test]
+    fn a_command_beside_the_sandbox_refuses_no_work_while_the_machine_has_powershell_7() {
+        assert!(!refuses_work(Why::NotSandboxed, true));
+        assert!(refuses_work(Why::NotSandboxed, false));
+    }
+
+    #[test]
+    fn a_check_that_hung_refuses_no_work_while_the_machine_has_powershell_7() {
+        assert!(!refuses_work(Why::Hung, true));
+        assert!(refuses_work(Why::Hung, false));
+        // What the sandbox did say counts.
+        assert!(refuses_work(Why::CantStart, true));
+    }
+
+    /// A Copilot CLI that is missing or failed isn't a sandbox to mend: doctor says which it is.
+    #[test]
+    fn a_shell_that_didnt_start_is_blamed_on_the_sandbox_only_when_the_host_has_none() {
+        let of =
+            |error: anyhow::Error| report(&NODE, Err(Why::no_shell(&error)), Outside::default());
+        let no_sandbox = of(NoSandbox("no bwrap".to_owned()).into());
+        assert!(no_sandbox.why.unwrap().contains("sandbox"));
+        assert!(!no_sandbox.help.unwrap().contains("doctor"));
+
+        let error = || anyhow::anyhow!("the Copilot CLI didn't start a shell in 120 seconds");
+        let no_shell = of(error());
+        assert_eq!(
+            no_shell.why.as_deref(),
+            Some("a model's shell didn't start")
+        );
+        assert!(no_shell.help.unwrap().contains("proofkin doctor"));
+        assert!(!refuses_work(Why::no_shell(&error()), true));
+        assert!(refuses_work(Why::no_shell(&error()), false));
+    }
+
+    #[tokio::test]
+    async fn a_version_said_by_a_command_that_failed_or_by_a_preview_is_missing() {
+        for (tool, text, code, expected) in [
+            (
+                &NODE,
+                "v24.18.0\nsomething broke",
+                3,
+                "it said its version but failed (exit code 3)",
+            ),
+            (
+                &POWERSHELL,
+                "PowerShell 7.8.0-rc.1",
+                0,
+                "7.8.0-rc.1 is a preview: it needs a release",
+            ),
+        ] {
+            let report = report_of(tool, said(text, code)).await;
+            assert!(!report.ok && report.version.is_none(), "{report:?}");
+            assert_eq!(report.why.as_deref(), Some(expected));
+            assert_eq!(report.help.as_deref(), Some(tool.help));
+        }
+    }
+
     #[tokio::test]
     async fn a_tool_that_hung_is_missing_even_if_it_said_its_version() {
         let hung = Answer {
@@ -486,9 +601,9 @@ mod tests {
 
     #[test]
     fn a_peers_report_is_kept_within_bounds() {
-        let long = Some("x\n\u{1b}".repeat(500));
+        let long = Some("x\n\u{1b}\u{202e}\u{200b}".repeat(500));
         let report = ToolReport {
-            name: "Node\u{1b}[31m.js".to_owned(),
+            name: "Node\u{202e}\u{1b}[31m\u{2066}.js\u{feff}".to_owned(),
             version: long.clone(),
             failed: long.clone(),
             why: long.clone(),
@@ -513,7 +628,7 @@ mod tests {
         ] {
             let text = text.as_deref().unwrap();
             assert_eq!(text.chars().count(), most);
-            assert!(!text.contains(char::is_control), "{text:?}");
+            assert!(text.chars().all(|c| c == 'x' || c == '…'), "{text:?}");
         }
         let help = POWERSHELL.help.to_owned();
         let own = ToolReport {

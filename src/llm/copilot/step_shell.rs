@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 use super::{
     AccessPolicy, SandboxSupport, client_options, command_output, exit_code, said_shell,
-    saving_outputs_in, session_options, shell_env, shell_temp, start_client, task_workspace,
+    sandbox_config, saving_outputs_in, session_options, shell_env, shell_temp, start_client,
+    task_workspace,
 };
 use crate::brought_tools::InUse;
 use crate::llm::policy::{BuildTools, RustToolchain, home_secret_paths};
@@ -65,18 +66,30 @@ pub(crate) struct Answer {
     pub hung: bool,
 }
 
+/// Why there is no [`StepShell`] on a host without a sandbox.
+#[derive(Debug)]
+pub(crate) struct NoSandbox(pub(crate) String);
+
+impl std::fmt::Display for NoSandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no OS sandbox on this host: {}", self.0)
+    }
+}
+
+impl std::error::Error for NoSandbox {}
+
 impl StepShell {
-    /// Starts one. An error where the host has no sandbox: a step gets no shell there.
+    /// Starts one. The error is [`NoSandbox`] where the host has no sandbox: a step gets no
+    /// shell there.
     pub(crate) async fn open() -> Result<Self> {
         let started = crate::awake::timeout(START_LIMIT, async {
             let scratch = Scratch::new()?;
             let mut env = vec![("COPILOT_HOME".to_owned(), scratch.home().into_os_string())];
-            let tools = BuildTools::from_env();
-            let held = tools.hold_brought();
+            let (tools, held) = BuildTools::held(BuildTools::from_env).await;
             let path = std::env::var_os("PATH");
             env.extend(shell_env(&tools, &RustToolchain::from_env(), path).await?);
             let started = start_client(|program| client_options(program, &env, None)).await?;
-            let shell = Self::on(started.client, scratch).await?;
+            let shell = Self::on(started.client, scratch, &tools).await?;
             Ok(Self {
                 _held: held,
                 ..shell
@@ -88,8 +101,9 @@ impl StepShell {
         })?
     }
 
-    async fn on(client: Client, scratch: Scratch) -> Result<Self> {
-        match Self::session(&client, &scratch.work()).await {
+    /// One of `client`, whose CLI started with `tools`.
+    async fn on(client: Client, scratch: Scratch, tools: &BuildTools) -> Result<Self> {
+        match Self::session(&client, &scratch.work(), tools).await {
             Ok(session) => Ok(Self {
                 session,
                 client,
@@ -105,10 +119,10 @@ impl StepShell {
     }
 
     /// A session as a step's at full access has in the folder `work`.
-    async fn session(client: &Client, work: &Path) -> Result<Session> {
+    async fn session(client: &Client, work: &Path, tools: &BuildTools) -> Result<Session> {
         let support = SandboxSupport::of(client).await;
         if let SandboxSupport::Unsupported(reason) = &support {
-            bail!("no OS sandbox on this host: {reason}");
+            return Err(NoSandbox(reason.to_string()).into());
         }
         let access = Access::Full;
         let policy = Arc::new(AccessPolicy {
@@ -127,7 +141,8 @@ impl StepShell {
         });
         let task = LlmTask::new(Provider::Copilot, "");
         let denied = support.denied_paths();
-        let options = session_options(&task, work, &policy, &[], denied, None, None);
+        let sandbox = |outputs: Option<&Path>| sandbox_config(denied, outputs, tools);
+        let options = session_options(&task, work, &policy, &[], &sandbox, None, None);
         let session = client
             .create_session(saving_outputs_in(options, None))
             .await
@@ -269,7 +284,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::super::fake_cli::{read_frame, write_frame};
-    use super::super::sandbox_config;
     use super::*;
 
     /// The requests a fake CLI got, in order.
@@ -334,7 +348,8 @@ mod tests {
         });
         let scratch = Scratch::new().unwrap();
         let (folder, work) = (scratch.0.clone(), scratch.work());
-        let shell = StepShell::on(client, scratch).await.unwrap();
+        let tools = BuildTools::from_env();
+        let shell = StepShell::on(client, scratch, &tools).await.unwrap();
         let answer = shell.run("node --version").await;
         assert_eq!(
             answer,
@@ -347,7 +362,7 @@ mod tests {
         );
 
         let created = requests(&asked, "session.create").remove(0);
-        let sandbox = serde_json::to_value(sandbox_config(true, None)).unwrap();
+        let sandbox = serde_json::to_value(sandbox_config(true, None, &tools)).unwrap();
         assert_eq!(created["permissions"]["sandbox"], sandbox);
         assert_eq!(created["workingDirectory"], json!(work));
         let run = requests(&asked, "session.tools.execute").remove(0);
@@ -374,7 +389,8 @@ mod tests {
                 Some(json!("v24.18.0"))
             }
         });
-        let shell = StepShell::on(client, Scratch::new().unwrap())
+        let tools = BuildTools::default();
+        let shell = StepShell::on(client, Scratch::new().unwrap(), &tools)
             .await
             .unwrap();
         for command in ["beside", "silent about it", "only text"] {
@@ -383,8 +399,9 @@ mod tests {
         assert_eq!(requests(&asked, "session.tools.execute").len(), 3);
 
         let (client, asked) = fake_cli(false, |_| None);
-        let opened = StepShell::on(client, Scratch::new().unwrap()).await;
+        let opened = StepShell::on(client, Scratch::new().unwrap(), &tools).await;
         let error = opened.err().expect("no shell without a sandbox");
+        assert!(error.is::<NoSandbox>(), "{error:#}");
         assert!(error.to_string().contains("no bwrap"), "{error:#}");
         assert!(requests(&asked, "session.create").is_empty());
     }
@@ -399,7 +416,8 @@ mod tests {
             let said = "<command with shellId: 6 is still running after 60 seconds.>";
             result(said, json!({"sandboxApplied": "true"}))
         });
-        let mut shell = StepShell::on(client, Scratch::new().unwrap())
+        let tools = BuildTools::default();
+        let mut shell = StepShell::on(client, Scratch::new().unwrap(), &tools)
             .await
             .unwrap();
         assert!(shell.run("runs on").await.hung);

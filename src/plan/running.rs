@@ -43,7 +43,7 @@ use super::pull_requests::{
     PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci, note_finished,
     plan_checks, pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description, pr_sources,
     reviewers_for, round_provider, round_signed_out, signed_out_members, signoff_steps,
-    sources_rely_on_ci,
+    sources_rely_on_ci, with_round_provider,
 };
 use super::release_bump::may_open;
 use super::releases;
@@ -1407,7 +1407,7 @@ pub(crate) async fn run_plan_reporting(
         let pr_routes = PullRequestRoutes::new(plan, &squads);
         pick_peer(
             agent,
-            step,
+            &with_round_provider(plan, pull, step, states),
             &squads,
             ctx,
             route,
@@ -4718,7 +4718,10 @@ pub(crate) async fn run_plan_reporting(
                 // step waits for a task to leave the peer's hour, saying so.
                 // The same for one its peer refused for want of a PowerShell 7 for its model's
                 // shell (#4895), which its load, sent before the refusal, says since.
-                if quota_refused(&result) || shell_refused(agent, step, &peer, &result) {
+                let pull = routes.get(&id).and_then(|route| route.pull.as_ref());
+                let pull = pull.or_else(|| ctx.resume.pulls.get(&id));
+                let asked_on = with_round_provider(plan, pull, step, &states);
+                if quota_refused(&result) || shell_refused(agent, &asked_on, &peer, &result) {
                     ctx.retro.moved(&id);
                     notes.remove(&id);
                     upgrade_waits.remove(&id);

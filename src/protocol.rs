@@ -335,8 +335,9 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quota: Option<TaskQuota>,
         /// The tools a model's shell needs, as the sender's sandbox runs them (#4895, see
-        /// [`crate::tool_check`]). None says nothing of them: from older agents, before the
-        /// first check ends, and while the sender's machine's readings are withheld.
+        /// [`crate::tool_check`]). None says nothing of them: from older agents, and before the
+        /// first check ends. While the sender's machine's readings are withheld it holds only
+        /// whether there is a PowerShell 7, and what helps.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -1777,6 +1778,10 @@ pub struct ToolReport {
     /// The command or sentence that helps when it is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
+    /// It is MISS only because the check got no answer of it in the sandbox, though the machine
+    /// has one that will do: no work is refused for that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 /// `a`, `a and b`, `a, b and c`.

@@ -105,6 +105,16 @@ pub enum Reason {
     NoProgram,
 }
 
+impl Reason {
+    /// Whether it may pass without anybody doing anything, so that trying again can help.
+    pub(crate) fn may_pass(self) -> bool {
+        matches!(
+            self,
+            Self::NoNetwork | Self::Blocked | Self::Refused | Self::BrokenOff | Self::Busy
+        )
+    }
+}
+
 /// A tool couldn't be brought: why, and in words what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BringError {
@@ -446,6 +456,11 @@ fn is_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
 }
 
+/// Whether `path` is a file itself, not a link to one.
+fn is_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| found.is_file())
+}
+
 fn not_a_link(folder: &Path) -> Brought<()> {
     is_folder(folder)
         .then_some(())
@@ -481,12 +496,12 @@ impl Place {
         open_lock(&self.version_lock_path(version))
     }
 
-    /// Whether version `version` is there as [`Self::install`] leaves one: a folder, no link,
-    /// with its lock.
+    /// Whether version `version` is there as [`Self::install`] leaves one: a folder with its
+    /// lock, neither of them a link.
     fn has(&self, version: &str) -> bool {
         is_folder(&self.dir)
             && is_folder(&self.dir.join(version))
-            && self.version_lock_path(version).is_file()
+            && is_file(&self.version_lock_path(version))
     }
 
     fn hold(&self, version: &str) -> io::Result<Option<InUse>> {
@@ -596,7 +611,12 @@ impl Place {
     }
 }
 
+/// Opens the lock `path`, made if missing. Not through a link, which could make a file elsewhere.
 fn open_lock(path: &Path) -> io::Result<File> {
+    if fs::symlink_metadata(path).is_ok() && !is_file(path) {
+        let text = format!("{} is a link or a folder: remove it", path.display());
+        return Err(io::Error::new(ErrorKind::AlreadyExists, text));
+    }
     OpenOptions::new()
         .write(true)
         .create(true)
@@ -724,8 +744,8 @@ fn safe_path(name: &str) -> Option<PathBuf> {
 pub(crate) mod tests {
     use std::io::Write;
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -770,14 +790,20 @@ pub(crate) mod tests {
         [head.as_bytes(), body].concat()
     }
 
+    /// What a [`Server`] answers, by path.
+    type Answers = Vec<(&'static str, Vec<u8>)>;
+
     /// A server on this machine that gives each path its answer, byte for byte, and closes.
     pub(crate) struct Server {
         address: SocketAddr,
         asked: Arc<AtomicUsize>,
+        answers: Arc<Mutex<Answers>>,
     }
 
     impl Server {
-        pub(crate) async fn start(answers: Vec<(&'static str, Vec<u8>)>) -> Self {
+        pub(crate) async fn start(answers: Answers) -> Self {
+            let given = Arc::new(Mutex::new(answers));
+            let answers = given.clone();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let asked = Arc::new(AtomicUsize::new(0));
@@ -800,6 +826,8 @@ pub(crate) mod tests {
                     }
                     let request = String::from_utf8_lossy(&request).into_owned();
                     let answer = answers
+                        .lock()
+                        .unwrap()
                         .iter()
                         .find(|(path, _)| request.starts_with(&format!("GET {path} ")))
                         .map_or_else(
@@ -811,7 +839,16 @@ pub(crate) mod tests {
                     let _ = stream.shutdown().await;
                 }
             });
-            Self { address, asked }
+            Self {
+                address,
+                asked,
+                answers: given,
+            }
+        }
+
+        /// Gives `path`, which had none, its `answer` from now on.
+        pub(crate) fn answer(&self, path: &'static str, answer: Vec<u8>) {
+            self.answers.lock().unwrap().push((path, answer));
         }
 
         pub(crate) fn url(&self, path: &str) -> String {
@@ -1130,6 +1167,46 @@ pub(crate) mod tests {
         }
         assert_eq!(server.asked(), 0);
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 5);
+    }
+
+    /// Nor does one in the place of a lock: no file is made or locked where it leads.
+    #[tokio::test]
+    async fn a_link_in_the_place_of_a_lock_leads_nothing_elsewhere() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as link_file;
+
+        use crate::llm::policy::tests::link_dir;
+        let archive = zip_of(&[PROGRAM]);
+        let server = Server::start(vec![("/t.zip", ok(&archive))]).await;
+        let tool = tool("1.0.0", server.url("/t.zip"), &archive);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (made, missing) = (elsewhere.path().join("made"), elsewhere.path().join("new"));
+        fs::write(&made, "").unwrap();
+        // Windows lets only some users link to a file, and all to a folder.
+        let link = |to: &Path, at: PathBuf| match link_file(to, &at) {
+            Err(_) if cfg!(windows) => link_dir(elsewhere.path(), &at),
+            linked => linked.unwrap(),
+        };
+
+        let tools = tempfile::tempdir().unwrap();
+        let place = tools.path().join("t");
+        fs::create_dir_all(place.join("1.0.0")).unwrap();
+        link(&made, place.join("1.0.0.lock"));
+        assert!(!is_there("t", "1.0.0", tools.path()));
+        assert!(hold("t", "1.0.0", tools.path()).unwrap().is_none());
+
+        let tools = tempfile::tempdir().unwrap();
+        let place = tools.path().join("t");
+        fs::create_dir(&place).unwrap();
+        link(&missing, place.join(".lock"));
+        let error = server.bring(tool, tools.path()).await.unwrap_err();
+        assert_eq!(error.reason, Reason::NotWritable, "{error}");
+        assert!(error.to_string().contains("is a link"), "{error}");
+        assert!(remove_older("t", "2.0.0", tools.path()).is_err());
+        assert!(!missing.exists());
+        assert_eq!(server.asked(), 0);
     }
 
     #[test]

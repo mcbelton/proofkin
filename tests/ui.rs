@@ -28998,7 +28998,7 @@ impl proofkin::tool_check::ToolCheck for FoundTools {
 }
 
 /// #4895: the report a worker sends of its tools is in GET /api/state (`tools`), and the page
-/// draws it: why the worker takes no steps with a shell on its row, and a line a tool in its
+/// draws it: why the worker takes no Copilot steps with a shell on its row, and a line a tool in its
 /// Details. A worker that sends none, as an older one, has neither
 /// (tests/peer-toolchain.test.cjs, run in node on that state).
 #[tokio::test]
@@ -29126,8 +29126,8 @@ async fn a_workers_tools_reach_its_row_on_the_peers_page() {
         drawn,
         json!({
             "w1": [
-                "Takes no steps with a shell: PowerShell 7 is missing there (Proofkin couldn't \
-                 bring it: no network)",
+                "Takes no Copilot steps with a shell: PowerShell 7 is missing there (Proofkin \
+                 couldn't bring it: no network)",
                 "MISS PowerShell 7 · not found · Proofkin couldn't bring it: no network · On its \
                  machine: install it",
                 "OK Git 2.56.1",

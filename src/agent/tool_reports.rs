@@ -2,8 +2,9 @@
 //! sandbox ([`crate::tool_check`]) when it starts, when Proofkin brought it one, and when its
 //! machine has another PowerShell 7. Only that check makes a tool OK: a look beside the sandbox
 //! and what its start brings ([`crate::workers::tools`]) say no more than that one isn't there.
-//! It tells its boss in its load, with its machine's readings, and by the same report refuses
-//! tasks whose model gets a shell ([`Inner::shell_refusal`]).
+//! It tells its boss in its load, with its machine's readings (without them, of PowerShell 7
+//! alone), and by the same report refuses Copilot's tasks whose model gets a shell
+//! ([`Inner::shell_refusal`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use super::{Agent, Inner, TOOLCHAIN_POLL};
-use crate::llm::policy::tools::no_powershell;
+use crate::llm::policy::tools::{POWERSHELL, no_powershell};
 use crate::protocol::ToolReport;
 use crate::tool_check::ToolCheck;
 
@@ -39,7 +40,7 @@ impl KnownTools {
         let gone = self.found.iter().flatten().filter(|tool| !tool.ok);
         for tool in gone {
             match report.iter_mut().find(|line| line.name == tool.name) {
-                Some(line) if line.ok => *line = tool.clone(),
+                Some(line) if line.ok || line.unchecked => *line = tool.clone(),
                 Some(_) => {}
                 None => report.push(tool.clone()),
             }
@@ -54,24 +55,31 @@ impl KnownTools {
                     line.version.clone_from(&tool.version);
                     line.size = tool.size;
                 }
+                // Until the new version is there, another copy serves.
+                None if !tool.brought && self.has(&tool.name) => {}
                 None => report.push(tool.clone()),
             }
         }
         (!report.is_empty()).then_some(report)
     }
 
+    /// Whether the machine has the tool `name`, by the last look beside the sandbox.
+    fn has(&self, name: &str) -> bool {
+        let mut found = self.found.iter().flatten();
+        found.any(|tool| tool.ok && tool.name == name)
+    }
+
     /// Whether the machine has a PowerShell 7 that the last check didn't find in the sandbox.
     fn in_doubt(&self) -> bool {
-        let found = self.found.as_deref();
-        no_powershell(self.checked.as_deref()).is_some()
-            && found.is_some()
-            && no_powershell(found).is_none()
+        let mut checked = self.checked.iter().flatten();
+        checked.any(|tool| tool.name == POWERSHELL.name && !tool.ok) && self.has(POWERSHELL.name)
     }
 }
 
 impl Agent {
-    /// What each connected peer last said of its tools: none for an older peer, one that hasn't
-    /// checked them yet, or one that withholds its machine's readings from this agent.
+    /// What each connected peer last said of its tools: none for an older peer or one that hasn't
+    /// checked them yet. One that withholds its machine's readings from this agent says only
+    /// whether it has a PowerShell 7, and what helps.
     pub fn peer_tools(&self) -> HashMap<EndpointId, Vec<ToolReport>> {
         let peers = self.inner.peers.lock().unwrap();
         let told = |(id, peer): (&EndpointId, &super::PeerHandle)| Some((*id, peer.tools.clone()?));
@@ -199,7 +207,6 @@ pub(crate) mod tests {
     use crate::agent::slots::Slots;
     use crate::agent::tests::{grant, local_peer};
     use crate::agent::{Message, ShellToolsProbe};
-    use crate::llm::policy::tools::POWERSHELL;
     use crate::shares::DATA_SHARE;
 
     /// A tool's line: OK with `version`, or not found.
@@ -457,20 +464,144 @@ pub(crate) mod tests {
         assert_eq!(known.report(), Some(vec![powershell(Some("7.4.0"))]));
     }
 
-    /// Issue #1214: neither what a load is made of nor what is sent tells them.
+    /// What the check in the sandbox couldn't ask refuses no work while the machine has it, nor
+    /// does a newer version on its way while another copy serves.
+    #[test]
+    fn a_powershell_7_that_is_there_serves_while_the_check_or_a_download_says_nothing_of_it() {
+        let lacks = |known: &KnownTools| no_powershell(known.report().as_deref()).is_some();
+        let unchecked = ToolReport {
+            unchecked: true,
+            why: Some("the sandbox didn't start".into()),
+            ..powershell(None)
+        };
+        let mut known = KnownTools {
+            checked: Some(vec![unchecked.clone()]),
+            found: Some(vec![powershell(Some("7.7.0"))]),
+            ..KnownTools::default()
+        };
+        assert_eq!(known.report(), Some(vec![unchecked]), "it is still MISS");
+        assert!(!lacks(&known));
+        assert!(known.in_doubt(), "it is checked again later");
+        known.found = Some(vec![powershell(None)]);
+        assert_eq!(known.report(), Some(vec![powershell(None)]));
+        assert!(lacks(&known), "it is gone since");
+
+        let bringing = ToolReport {
+            bringing: true,
+            ..powershell(None)
+        };
+        known = KnownTools {
+            found: Some(vec![powershell(Some("7.7.0"))]),
+            brought: vec![bringing],
+            ..KnownTools::default()
+        };
+        assert!(!lacks(&known));
+        known.found = Some(vec![powershell(None)]);
+        assert!(lacks(&known));
+    }
+
+    /// A worker of another person's tells its boss no more of its tools than that PowerShell 7
+    /// is on its way, which is enough for a step pinned there to wait for it, then run.
+    #[tokio::test]
+    async fn a_step_waits_for_another_persons_worker_to_bring_powershell_7_then_runs() {
+        use crate::llm::{Access, Executor, LlmTask, Provider, Ran, TaskContext};
+        use crate::plan::{Plan, SquadStore, StepState, run_plan};
+
+        struct Works;
+        #[async_trait::async_trait]
+        impl Executor for Works {
+            fn providers(&self) -> Vec<Provider> {
+                vec![Provider::Copilot]
+            }
+
+            async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+                Ok(Ran::new("worked".to_owned(), None))
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let mut boss = local_peer("boss");
+        let mut worker = local_peer("worker");
+        let boss_id = boss.secret_key.public();
+        boss.trust
+            .allow(grant("worker", worker.secret_key.public(), DATA_SHARE));
+        let mut entry = grant("boss", boss_id, DATA_SHARE);
+        entry.access = Access::Full;
+        worker.trust.allow(entry);
+        worker.trust.set_other_person(boss_id, true);
+        worker.shares = crate::shares::ShareStore::with_data(data.path().to_path_buf());
+        worker.shares.shares[0].max_access = Access::Full;
+        worker.executor = Some(Arc::new(Works));
+        let (worker, _we) = Agent::bind(worker).await.unwrap();
+        let (boss, _be) = Agent::bind(boss).await.unwrap();
+        let bringing = ToolReport {
+            bringing: true,
+            size: Some(256),
+            ..powershell(Some("7.7.1"))
+        };
+        let bringing = ToolReport {
+            ok: false,
+            ..bringing
+        };
+        worker.note_brought(bringing.clone());
+        boss.connect(worker.addr()).await.unwrap();
+        let only = ToolReport {
+            version: None,
+            size: None,
+            ..bringing.clone()
+        };
+        told(&boss, &worker, &[only]).await;
+
+        let plan = Plan::parse("work @worker do it").unwrap();
+        let mut waited = false;
+        let squads = SquadStore::default();
+        let run = run_plan(&boss, &squads, &plan, |_, state| {
+            if let StepState::WaitingForPeer { progress } = state
+                && progress.text.contains("Proofkin is bringing it there")
+                && !waited
+            {
+                waited = true;
+                worker.note_brought(ToolReport {
+                    brought: true,
+                    ..bringing.clone()
+                });
+            }
+        });
+        let states = tokio::time::timeout(Duration::from_secs(60), run).await;
+        let states = states.expect("the step runs once it is there");
+        assert!(
+            matches!(&states["work"], StepState::Done { output, .. } if output == "worked"),
+            "{states:?}"
+        );
+        assert!(waited);
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #1214: another person's agent is told only whether there is a PowerShell 7, and what
+    /// helps, by what a load is made of and by what is sent.
     #[tokio::test]
     async fn a_load_tells_the_tools_only_to_peers_that_get_the_machines_readings() {
         let peer = iroh::SecretKey::generate().public();
         let mut slots = Slots::default();
-        slots.tools.checked = Some(vec![powershell(None)]);
+        slots.tools.checked = Some(vec![line("Git", Some("2.56.1")), powershell(None)]);
         let tools = |load: Message| match load {
             Message::Load { tools, .. } => tools,
             other => panic!("a load report: {other:?}"),
         };
         assert_eq!(
             tools(slots.load_for(&peer, true, false)),
-            Some(vec![powershell(None)])
+            slots.tools.checked
         );
+        let only = ToolReport {
+            why: None,
+            ..powershell(None)
+        };
+        assert_eq!(
+            tools(slots.load_without_machine(&peer, true, false)),
+            Some(vec![only.clone()])
+        );
+        slots.tools.checked = Some(vec![line("Git", Some("2.56.1"))]);
         assert_eq!(tools(slots.load_without_machine(&peer, true, false)), None);
 
         for withheld in [false, true] {
@@ -486,8 +617,16 @@ pub(crate) mod tests {
             let last = std::iter::from_fn(|| sent.try_recv().ok())
                 .filter(|message| matches!(message, Message::Load { .. }))
                 .last();
-            let expected = (!withheld).then(|| vec![powershell(None)]);
-            assert_eq!(tools(last.unwrap()), expected, "withheld: {withheld}");
+            let expected = if withheld {
+                only.clone()
+            } else {
+                powershell(None)
+            };
+            assert_eq!(
+                tools(last.unwrap()),
+                Some(vec![expected]),
+                "withheld: {withheld}"
+            );
             worker.shutdown().await;
         }
     }

@@ -13,6 +13,7 @@ use super::{
     TASK_QUEUE, queue_full_refusal,
 };
 use crate::check_slots::{MACHINE_FULL, Machine, RunningTask};
+use crate::llm::policy::tools::powershell_only;
 use crate::plan::Priority;
 use crate::profile::HonorPriority;
 use crate::protocol::{
@@ -501,7 +502,9 @@ impl Slots {
 
     /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
     /// withheld from it (#1214): its slots and whether there's room, without the machine, what
-    /// it holds the queue or its checks for, what the agent's work keeps on it, or its tools.
+    /// it holds the queue or its checks for, what the agent's work keeps on it, or its tools,
+    /// but for whether it has the PowerShell 7 its models' shell needs: a task it refuses for
+    /// that says so too.
     pub(super) fn load_without_machine(
         &self,
         peer: &EndpointId,
@@ -524,7 +527,7 @@ impl Slots {
             *room = Some(self.has_room(serves, paused));
             *machine_withheld = true;
             *housekeeping = None;
-            *tools = None;
+            *tools = tools.take().and_then(powershell_only);
             queue_holds.clear();
             check_holds.clear();
         }

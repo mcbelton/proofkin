@@ -30,7 +30,7 @@
     {
       "id": "TOOL-CHECK-REPORTED-4895",
       "area": "protocol",
-      "claim": "A worker checks its tools when it starts, again when one was brought, and when its machine has another PowerShell 7, and tells its boss in its load; one that went is told as missing without another check. A peer that this machine's readings are withheld from isn't told, and the boss keeps a peer's report within bounds and without control characters (issue #4895).",
+      "claim": "A worker checks its tools when it starts, again when one was brought, and when its machine has another PowerShell 7, and tells its boss in its load; one that went is told as missing without another check. A peer that this machine's readings are withheld from is told only whether there is a PowerShell 7 or one is on its way, and what helps, and the boss keeps a peer's report within bounds and without control, format or bidirectional characters (issue #4895).",
       "tests": [
         "lib::agent::tool_reports::a_worker_tells_its_boss_its_tools_at_its_start_and_again_when_one_was_brought",
         "lib::agent::tool_reports::another_powershell_7_is_ok_only_once_checked_in_the_sandbox_and_a_gone_one_never",

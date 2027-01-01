@@ -3468,11 +3468,11 @@ async function workersCases() {
   assert.deepEqual(row().querySelectorAll(".peer-tools li").map(words),
     ["MISS PowerShell 7 · On its machine: install <b>PowerShell 7</b>", "OK Git 2.54.0"]);
   assert.equal(row().querySelector("b"), null);
-  assert.match(words(row()), /Takes no steps with a shell: PowerShell 7 is missing there/);
+  assert.match(words(row()), /Takes no Copilot steps with a shell: PowerShell 7 is missing there/);
   sandbox.state.peers = [{ id: "h1", name: "helper" }];
   run("renderWorkers")();
   assert.equal(row().querySelector(".peer-tools"), null);
-  assert.doesNotMatch(words(row()), /Takes no steps/);
+  assert.doesNotMatch(words(row()), /Takes no Copilot steps/);
   sandbox.state.peers = before;
   helper.id = null;
   await S.loadWorkers();

@@ -253,23 +253,28 @@ Building from source is described in the [development guide](develop.md).
 ### The tools a model's shell needs on Windows
 
 On Windows a Copilot model's shell needs PowerShell 7.4 or later, installed for all users, and
-Node.js 18 or later (issue #4895). When the machine has none that will do, Proofkin downloads
-its own copy from the tool's official release and checks its SHA-256
+Node.js 18 or later (issue #4895). When the machine has no such PowerShell, or no Node.js on
+`PATH`, Proofkin downloads its own copy from the tool's official release and checks its SHA-256
 ([why it is safe to trust](security-model.md#the-shell-sandbox-full)), for you only and without
 administrator rights:
 
 - **When:** at `proofkin setup`, and each time an agent with `--serve` starts, so the first
   start after an upgrade brings the version the new release names. The agent serves meanwhile:
-  it takes no step with a shell until PowerShell 7 answers in the model's sandbox, and then
-  takes them without a restart. `proofkin setup` prints each copy's size and folder, or why it
+  without a PowerShell 7 it takes no Copilot step with a shell until the new one answers in the
+  model's sandbox, and then takes them without a restart. `proofkin setup` prints each copy's
+  size and folder, or why it
   failed; a serving agent prints the same in its terminal and tells its boss, whose Peers page
   shows it.
 - **Where:** in `tools\powershell\<version>` and `tools\node\<version>` beside the installed
   program (`%LOCALAPPDATA%\proofkin\bin\tools\…` with the installer's default folder), one copy
-  for all profiles, each with its own license. After an upgrade the older version goes once no
-  run uses it. Proofkin removes only versions it brought itself.
-- **If a download fails,** the agent starts all the same and says why. It tries again at its
-  next start. To do it yourself, use the command it prints:
+  for all profiles, each with its own license. After an upgrade an older version that will do is
+  used until the new one is there, and goes once no run uses it. Proofkin removes only versions
+  it brought itself.
+- **If a download fails,** the agent starts all the same and says why. When the reason may pass
+  (no network, a broken, refused or blocked download, a busy folder), it tries again while it
+  runs: after 5 minutes, then after twice as long each time, up to an hour, unless `bring_tools`
+  is off by then. Otherwise it tries at its next start. To do it yourself, use the command it
+  prints:
   `winget install --id Microsoft.PowerShell -e --source winget --installer-type wix` for
   PowerShell (an install from the Microsoft Store or for one user won't do), or
   [nodejs.org](https://nodejs.org) for Node.js. A running agent finds a new PowerShell 7 within
@@ -280,7 +285,10 @@ administrator rights:
   worker also follows its owner's profile.
 
 Your own install always comes first, and then nothing is downloaded; nor is anything on Linux
-and macOS. Claude and Codex tasks still need a Node.js and npm of your own, on `PATH`:
+and macOS. That holds for a Node.js older than 18 too: your repositories may need that very
+version, so it stays the one in the shell, and its line says that it is too old.
+
+Claude and Codex tasks still need a Node.js and npm of your own, on `PATH`:
 `proofkin setup` installs their bridge after the tools, so on a machine without npm it ends with
 an error though the tools are there. Codex runs its commands in its own sandbox and picks its
 shell itself; Proofkin doesn't check which.

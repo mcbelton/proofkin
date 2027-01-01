@@ -1826,7 +1826,8 @@ fn pick_peer(
             serving
                 .iter()
                 .filter(|p| refused(p).is_none())
-                .min_by_key(|p| p.pause().is_some())
+                // One without a PowerShell 7 for its model's shell would refuse it (#4895).
+                .min_by_key(|p| (p.pause().is_some(), p.lacks_shell_for(task)))
                 .cloned()
                 .ok_or_else(|| match serving.first().and_then(refused) {
                     Some(why) => anyhow!("{why}"),
@@ -2106,6 +2107,84 @@ fn print_result(label: &str, result: Result<proofkin::Ran>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/delegate` without a name, as [`Agent::find_peer`], passes over a peer that says it has
+    /// no PowerShell 7 for its models' shell (#4895), which would refuse the task.
+    #[tokio::test]
+    async fn delegate_without_a_name_prefers_a_peer_whose_model_gets_its_shell() {
+        use proofkin::llm::{Access, LlmTask, Provider};
+        use proofkin::shares::{DATA_SHARE, ShareStore};
+        use proofkin::{AgentConfig, TrustedPeer};
+
+        struct Serves;
+        #[async_trait::async_trait]
+        impl proofkin::llm::Executor for Serves {
+            fn providers(&self) -> Vec<Provider> {
+                vec![Provider::Copilot]
+            }
+
+            async fn execute(
+                &self,
+                _: &LlmTask,
+                _: &proofkin::llm::TaskContext,
+            ) -> Result<proofkin::llm::Ran> {
+                unreachable!("no task runs")
+            }
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let config = |name: &str| {
+            let mut config = AgentConfig::new(name, iroh::SecretKey::generate());
+            config.network = proofkin::agent::Network::Local;
+            config.bind = Some("127.0.0.1:0".parse().unwrap());
+            config
+        };
+        let trusted = |name: &str, id: iroh::EndpointId| -> TrustedPeer {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "id": id, "can_delegate": true,
+                "access": "full", "shares": [DATA_SHARE],
+            }))
+            .unwrap()
+        };
+        let boss = config("boss");
+        let boss_id = boss.secret_key.public();
+        let (boss, _events) = Agent::bind(boss).await.unwrap();
+        let mut workers = Vec::new();
+        for (name, has_it) in [("a-lacking", false), ("b-has-it", true)] {
+            let mut worker = config(name);
+            worker.shares = ShareStore::with_data(data.path().to_path_buf());
+            worker.shares.shares[0].max_access = Access::Full;
+            worker.trust.allow(trusted("boss", boss_id));
+            worker.executor = Some(Arc::new(Serves));
+            worker.shell_tools = Some(Arc::new(move || {
+                Some(vec![proofkin::protocol::ToolReport {
+                    name: "PowerShell 7".into(),
+                    ok: has_it,
+                    ..Default::default()
+                }])
+            }));
+            let (worker, events) = Agent::bind(worker).await.unwrap();
+            boss.allow(trusted(name, worker.id()));
+            boss.connect(worker.addr()).await.unwrap();
+            workers.push((worker, events));
+        }
+        let task = LlmTask::new(Provider::Copilot, "Fix it");
+        let told = async {
+            while boss.peers().len() < 2 || !boss.peers().iter().any(|p| p.lacks_shell_for(&task)) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        };
+        let told = tokio::time::timeout(std::time::Duration::from_secs(30), told).await;
+        told.expect("the boss learns it");
+
+        let (_, choice, _) = pick_peer(&boss, &SquadStore::default(), &task, None).unwrap();
+        assert_eq!(choice.peer.name, "b-has-it");
+        assert_eq!(boss.find_peer(Provider::Copilot).unwrap().name, "b-has-it");
+        boss.shutdown().await;
+        for (worker, _) in workers {
+            worker.shutdown().await;
+        }
+    }
 
     #[test]
     fn a_terminal_plan_in_a_project_is_tracked() {

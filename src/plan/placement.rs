@@ -216,14 +216,25 @@ pub(crate) fn model_refusal(step: &Step, peer: &PeerInfo, now: u64) -> Option<St
 }
 
 /// Why `peer` would refuse `step` for its model's shell (#4895), after "it" or its name
-/// [`NO_POWERSHELL`]: it is a Windows worker that reports no PowerShell 7, and a model would get a
-/// shell there, the step's own or, for a pull request step, its rounds'. A step that only reads,
-/// or goes to a folder without full access, has none. None as well for a peer that reports
+/// [`NO_POWERSHELL`]: it is a Windows worker that reports no PowerShell 7, and Copilot would get a
+/// shell there, for the step itself or, for a pull request step, for its rounds
+/// ([`super::pull_requests::with_round_provider`] gives it their provider). A step that only
+/// reads, or goes to a folder without full access, has none. None as well for a peer that reports
 /// nothing, such as an older one.
 pub(super) fn no_shell(step: &Step, peer: &PeerInfo) -> Option<NoPowershell> {
     let folder = step.share.as_deref().unwrap_or(crate::shares::DATA_SHARE);
-    let rounds = step.pr && !(step.update_off && step.comments_off && step.ci_off);
-    let gets_shell = (rounds || (step.runs_model() && !step.read_only))
+    let gets_shell = if step.pr {
+        !(step.update_off && step.comments_off && step.ci_off)
+    } else {
+        step.runs_model() && !step.read_only
+    };
+    let provider = if step.pr {
+        crate::pulls::rounds_run_on(Some(step.provider), &peer.capabilities)
+    } else {
+        Some(step.provider)
+    };
+    let gets_shell = gets_shell
+        && provider == Some(crate::llm::Provider::Copilot)
         && peer
             .shares
             .iter()
@@ -1824,6 +1835,55 @@ mod tests {
         assert!(no_shell(&ship("comments=off ci=off"), &peers[0]).is_some());
         let off = ship("update=off comments=off ci=off");
         assert_eq!(no_shell(&off, &peers[0]), None);
+    }
+
+    /// Only Copilot's shell is PowerShell 7: a step Claude runs goes to a worker without one, as
+    /// does a pull request step whose rounds Claude runs there, by the work they follow.
+    #[test]
+    fn claudes_steps_and_rounds_go_to_a_worker_without_powershell_7() {
+        let mut peers = checked_peers(&["w1"]);
+        peers[0].capabilities = vec![Provider::Copilot, Provider::Claude];
+        peers[0].load = Some(crate::agent::PeerLoad {
+            slots: 2,
+            no_powershell: Some(NoPowershell::Missing),
+            ..Default::default()
+        });
+        let plan = |using: &str| {
+            let text =
+                format!("build @w1:app using {using} fix it\nship after build pr @w1:app Ship it");
+            Plan::parse(&text).unwrap()
+        };
+        let lacks = |plan: &Plan, states: &BTreeMap<String, StepState>, peer: &PeerInfo| {
+            [0, 1].map(|at| {
+                let step = crate::plan::with_round_provider(plan, None, &plan.steps[at], states);
+                no_shell(&step, peer).is_some()
+            })
+        };
+        let (claude, copilot) = (plan("claude"), plan("copilot"));
+        let mut states = BTreeMap::new();
+        assert_eq!(lacks(&claude, &states, &peers[0]), [false, false]);
+        assert_eq!(lacks(&copilot, &states, &peers[0]), [true, true]);
+
+        // What ran the work counts, not what the plan names.
+        let mut evidence = committed_work("w1");
+        evidence.provider = Some(Provider::Copilot);
+        let done = StepState::Done {
+            peer: "w1".into(),
+            output: String::new(),
+            evidence: Some(evidence),
+            verified: true,
+            patch: None,
+            model: None,
+            note: None,
+            pull: None,
+            built_on: None,
+            repo: None,
+        };
+        states.insert("build".to_owned(), done);
+        assert_eq!(lacks(&claude, &states, &peers[0]), [false, true]);
+        // A worker that doesn't serve it runs the rounds on its own first provider.
+        peers[0].capabilities = vec![Provider::Claude];
+        assert_eq!(lacks(&claude, &states, &peers[0]), [false, false]);
     }
 
     /// A load whose hourly quota for the boss has `used` of 20 tasks, the next freeing at

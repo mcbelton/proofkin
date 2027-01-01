@@ -1634,10 +1634,12 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   **OK** with its version, and its size when Proofkin brought it; **Being brought** while
   Proofkin brings it, with its size once it is there and until its check in the sandbox ends; or
   **MISS** with why, why Proofkin couldn't bring it if it tried, and the command or the sentence
-  that helps on its machine. A peer that reports PowerShell 7 as missing takes no steps with a
-  shell: its row says so, and why, without opening **Details**. A peer that sends no report,
-  such as one on an older release or one that doesn't share its machine's readings, shows no
-  list. **Settings › This agent › Tools for models' shell** (`bring_tools`, on by default) lets
+  that helps on its machine. A peer that reports PowerShell 7 as missing takes no Copilot steps
+  with a shell: its row says so, and why, without opening **Details**, unless only the check in
+  the sandbox got no answer, which refuses nothing. **Auto** prefers another peer for such a task.
+  A peer that doesn't share its machine's readings lists PowerShell 7 alone, and one that sends no
+  report, such as one on an older release, shows no list. **Settings › This agent › Tools for
+  models' shell** (`bring_tools`, on by default) lets
   Proofkin download its own copy of PowerShell 7 or Node.js on Windows when the machine lacks
   one ([the setting](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)).
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,

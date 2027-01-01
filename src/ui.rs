@@ -1714,8 +1714,8 @@ impl Shared {
                 peer["sign_in_warnings"] = json!(peers::sign_in_warnings(p));
                 // The tools its models' shell needs, a line each: whether it is OK, its version,
                 // whether Proofkin brought it with its size, is bringing it or couldn't, why it
-                // is missing and what helps (#4895). None from older agents, or while it
-                // withholds its machine's readings.
+                // is missing and what helps (#4895). None from older agents, and only PowerShell 7
+                // while it withholds its machine's readings.
                 peer["tools"] = json!(tools.get(&p.id));
                 // Pinned steps still wait during a restart or retry, after the request ends.
                 let waiting = self.agent.steps_waiting_for_upgrade(&p.name);

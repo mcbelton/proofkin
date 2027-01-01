@@ -5,8 +5,9 @@
 //! token's expiry, but renews one that has expired or soon will before it gives it: so a token
 //! that isn't the CLI's own is the sign that new runs need another CLI. A run whose credentials
 //! are refused all the same goes on once on another CLI, in its session unless that is gone.
-//! It keeps its `PATH` too, while the sandbox of each new session reads the tools there are then:
-//! so a tool that came, moved or went since is such a sign as well.
+//! It keeps its `PATH` too, and the sandbox of its sessions lets them read the tools on it: so a
+//! tool that came, moved or went since is such a sign as well. If no other CLI starts then, new
+//! runs go on on this one, with its own tools.
 //! Runs under way keep the CLI they are on, which ends with the last of them.
 
 use std::sync::Arc;
@@ -230,7 +231,8 @@ impl SdkExecutor {
                     eprintln!("  copilot: started another CLI, as this machine's tools changed");
                     Ok(Some(backend))
                 }
-                // The run goes on without them, or, if it needs a shell, may be refused.
+                // The run goes on with its CLI's own, or, if it needs a shell and the PowerShell 7
+                // among them is gone, is refused.
                 Err(why) => {
                     eprintln!("  copilot: no CLI started with this machine's new tools: {why:#}");
                     Ok(None)
@@ -391,6 +393,7 @@ mod tests {
     use crate::gh_auth::GhCli;
     use crate::gh_auth::expiring_gh::ExpiringGh;
     use crate::llm::copilot::fake_cli::{FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
+    use crate::llm::policy::tools::FoundTool;
     use crate::llm::policy::{PRIVATE_OUTPUTS, temp_folder};
     use crate::llm::{Access, Executor};
 
@@ -448,8 +451,19 @@ mod tests {
             let folder = self.folder.clone();
             let cli = FakeCli::signed_in(folder, &creds.token, &self.github);
             let mut backend = cli.in_home(creds.home).backend;
-            backend.tools = self.tools.lock().unwrap().clone();
-            backend.powershell = backend.tools.first().map(|folder| folder.join("pwsh.exe"));
+            let mut tools = self.tools.lock().unwrap().clone().into_iter();
+            let mut next = || {
+                let folder = tools.next()?;
+                Some(FoundTool {
+                    folder,
+                    version: [7, 7, 1],
+                    brought: false,
+                })
+            };
+            backend.tools.powershell = next();
+            backend.tools.node = next();
+            let powershell = backend.tools.powershell.as_ref();
+            backend.powershell = powershell.map(|found| found.folder.join("pwsh.exe"));
             backend.needs_powershell = self.windows.load(Ordering::SeqCst);
             Ok(backend)
         }
@@ -640,6 +654,31 @@ mod tests {
         assert_eq!(agent.run("look again").await.unwrap(), "done");
         agent.source.broken.store(false, Ordering::SeqCst);
         assert_eq!(edits("mend it now").await.unwrap(), "done");
+    }
+
+    /// #4895: the sandbox lets a model's shell read the tools on its CLI's `PATH`, not newer ones
+    /// that no CLI started with.
+    #[tokio::test]
+    async fn a_run_on_a_cli_from_before_new_tools_came_is_granted_that_clis_own() {
+        let agent = Agent::on_windows().await;
+        agent.has_tools(&["tools/powershell/7.7.1"]);
+        let granted = async |prompt| {
+            let ran = agent.run_at(Access::Full, prompt).await;
+            assert_eq!(ran.unwrap(), "done");
+            let opened = agent.github.saves();
+            let sandbox = opened.last().unwrap().sandbox.to_string();
+            ["7.7.1", "7.8.0"].map(|version| sandbox.contains(version))
+        };
+        assert_eq!(granted("mend the roof").await, [true, false]);
+
+        let newer = agent.dir.path().join("PowerShell").join("7.8.0");
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(newer.join("pwsh.exe"), "").unwrap();
+        *agent.source.tools.lock().unwrap() = vec![newer];
+        agent.source.broken.store(true, Ordering::SeqCst);
+        assert_eq!(granted("no other CLI starts").await, [true, false]);
+        agent.source.broken.store(false, Ordering::SeqCst);
+        assert_eq!(granted("another one starts").await, [false, true]);
     }
 
     /// #4634: the expired token's CLI gets no message, and the agent isn't restarted.

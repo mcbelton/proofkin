@@ -557,7 +557,7 @@ impl FakeCli {
                 "github.com".to_owned(),
             ),
             signed_out: AtomicBool::new(false),
-            tools: Vec::new(),
+            tools: Default::default(),
             powershell: None,
             needs_powershell: false,
             _held: Vec::new(),

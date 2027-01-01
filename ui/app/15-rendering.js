@@ -2141,15 +2141,16 @@ function peerToolFailed(tool) {
   return tool.failed ? `Proofkin couldn't bring it: ${tool.failed}` : null;
 }
 
-/** That a peer takes no steps with a shell, and why (#4895): it reports no PowerShell 7 that
- * starts in its sandbox. Null when it takes them, or doesn't say. */
+/** That a peer takes no Copilot steps with a shell, and why (#4895): it reports no PowerShell 7
+ * that starts in its sandbox. Null when it takes them, or doesn't say, or when its machine has
+ * one that the check in the sandbox couldn't ask (`unchecked`): it still takes them then. */
 function peerNoShell(p) {
-  const shell = p.tools?.find((tool) => tool.name === "PowerShell 7" && !tool.ok);
+  const shell = p.tools?.find((tool) => tool.name === "PowerShell 7" && !tool.ok && !tool.unchecked);
   if (!shell) return null;
   const why = peerToolFailed(shell) ?? shell.why;
   return el("span", { class: "machine-warnings" }, el("span", { class: "badge warn", text: shell.bringing
-    ? "Takes no steps with a shell until Proofkin has brought PowerShell 7 there"
-    : `Takes no steps with a shell: PowerShell 7 is missing there${why ? ` (${why})` : ""}` }));
+    ? "Takes no Copilot steps with a shell until Proofkin has brought PowerShell 7 there"
+    : `Takes no Copilot steps with a shell: PowerShell 7 is missing there${why ? ` (${why})` : ""}` }));
 }
 
 /** Different folders on the same worker can have different Rust overrides. */

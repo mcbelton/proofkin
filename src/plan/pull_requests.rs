@@ -1,6 +1,7 @@
 //! Pull request steps: the work each opens, where it runs, and who is asked to review and
 //! approve it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, bail};
@@ -491,14 +492,41 @@ pub(super) fn round_provider(pull: &crate::resume::ContinuedPull, step: &Step) -
     pull.request.signed.provider.unwrap_or(step.provider)
 }
 
+/// Pull request step `step` with the provider its rounds run on, for placement to judge what they
+/// need where it goes (#4895): that of the work `pull` carries, else of the work it opens its pull
+/// request from, as `states` says once that is done. Another step stays as it is.
+pub(crate) fn with_round_provider<'a>(
+    plan: &Plan,
+    pull: Option<&crate::resume::ContinuedPull>,
+    step: &'a Step,
+    states: &BTreeMap<String, StepState>,
+) -> Cow<'a, Step> {
+    if !step.pr {
+        return Cow::Borrowed(step);
+    }
+    let provider = match pull {
+        Some(pull) => round_provider(pull, step),
+        None => match pr_branch_sources(plan, step).as_slice() {
+            [source] => match states.get(&source.id) {
+                Some(StepState::Done {
+                    evidence: Some(evidence),
+                    ..
+                }) => evidence.provider.unwrap_or(source.provider),
+                _ => source.provider,
+            },
+            _ => step.provider,
+        },
+    };
+    Cow::Owned(Step {
+        provider,
+        ..step.clone()
+    })
+}
+
 /// The failed sign-in on `member` that would stop a round there (#4476), `provider` running it
 /// where it is served, else the first one `member` serves.
 pub(super) fn round_signed_out(provider: Provider, member: &PeerInfo) -> Option<&Refusal> {
-    let runs = if member.capabilities.contains(&provider) {
-        provider
-    } else {
-        *member.capabilities.first()?
-    };
+    let runs = crate::pulls::rounds_run_on(Some(provider), &member.capabilities)?;
     member.refusals.iter().find(|refusal| refusal.stops(runs))
 }
 

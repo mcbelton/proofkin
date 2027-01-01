@@ -607,9 +607,9 @@ variables as they were when it started: restart it after setting them.
 
 ([#4895](https://github.com/mcbelton/proofkin/issues/4895).) **Symptoms.** A worker's
 **Details** on **Peers** have a `MISS` line for a tool, or `proofkin doctor` prints one on its
-machine. Without PowerShell 7, a Windows worker's row says that it takes no step with a shell:
-a squad's step goes to another member, and waits if none has it, as does a step pinned to the
-worker. Read-only steps are still taken.
+machine. Without PowerShell 7, a Windows worker's row says that it takes no Copilot step with a
+shell: a squad's step goes to another member, and waits if none has it, as does a step pinned to
+the worker. Read-only steps, and Claude's and Codex's, are still taken.
 
 **Diagnose.** On the worker's machine, as the user that runs the agent:
 
@@ -629,14 +629,19 @@ one line, and a `MISS` ends with the command or the sentence that helps:
 | `16.20.2 is too old: it needs 18.0.0 or later` | The first one on `PATH` is too old. | Update it. |
 | `it didn't answer in 60 seconds and was stopped` | It hangs in the sandbox. | Try again when the machine is less busy, then install it again. |
 | `it said no version` | Another program of that name answered, or the tool failed. | Install the tool as the line says, or install it again. |
-| `its command didn't run in the sandbox`, `the sandbox of a model's shell doesn't start` | Nothing is known of the tool: the sandbox is what to mend. | On Linux install Bubblewrap; elsewhere update the Copilot CLI. |
+| `it said its version but failed` | The tool starts but is broken. | Install it again. |
+| `7.8.0-rc.1 is a preview: it needs a release` | The shell is a preview of PowerShell, which never counts. | The line's command, which installs a release for all users. |
+| `a model's shell didn't start` | Nothing is known of the tool: the Copilot CLI is missing, failed or took too long. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | `proofkin doctor` on that machine, which says why. |
+| `its command didn't run in the sandbox`, `the sandbox of a model's shell doesn't start` | Nothing is known of the tool: the sandbox is what to mend. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | On Linux install Bubblewrap; elsewhere update the Copilot CLI. |
 
 For Rust, the MSVC tools and the Windows SDK, see also
 [a worker that can't build](#a-worker-that-cant-build).
 
 **Proofkin couldn't bring PowerShell 7 or Node.js.** The worker's line on **Peers** then also
-says why, and so do `proofkin setup` and the agent, in its terminal. The agent tries again at its
-next start; `proofkin setup` tries at once.
+says why, and so do `proofkin setup` and the agent, in its terminal. The agent tries again while it
+runs when the reason may pass (no network, a broken, refused or blocked download, a busy folder):
+after 5 minutes, then ever later, up to an hour. Else it tries at its next start; `proofkin setup`
+tries at once.
 
 | It says | What helps |
 | --- | --- |

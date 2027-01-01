@@ -279,17 +279,22 @@ impl SandboxSupport {
 /// of the MSVC linker and C compiler, and those the MSVC environment of a developer prompt that
 /// the Copilot CLI starts with names (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`),
 /// and the folders of PowerShell 7 and Node.js, the machine's or Proofkin's copies
-/// ([`super::policy::tools::TOOLS`]); no folder those variables name elsewhere.
+/// ([`super::policy::tools::TOOLS`]), that the CLI started with (`shell`): its `PATH` names
+/// those, whatever the machine has by now; no folder those variables name elsewhere.
 /// The MCP servers a task may use (its folder owner's, and the one that runs the task's
 /// checks) run outside it, with the owner's rights, as at the other access levels and as the
 /// checks after the model do. They may also read, not write, `outputs`, the session's own folder
 /// for long outputs, if it has one.
-pub(crate) fn sandbox_config(deny_secrets: bool, outputs: Option<&Path>) -> SandboxConfig {
+pub(crate) fn sandbox_config(
+    deny_secrets: bool,
+    outputs: Option<&Path>,
+    shell: &BuildTools,
+) -> SandboxConfig {
     sandbox_policy(
         deny_secrets,
         home_secret_paths(),
         &RustToolchain::from_env(),
-        &BuildTools::from_env(),
+        &BuildTools::with_shell_of(shell),
         outputs,
     )
 }
@@ -417,10 +422,10 @@ pub struct CopilotBackend {
     /// Its last call failed on that sign-in (#4476): new runs need another one, once its
     /// profile has another token.
     signed_out: AtomicBool,
-    /// The folders of the PowerShell 7 and Node.js its models' shells have, as it found them
-    /// when it started: its `PATH` is fixed since. A run on a machine that has others by now
-    /// needs another one ([`renewal`]).
-    tools: Vec<PathBuf>,
+    /// The PowerShell 7 and Node.js its models' shells have, as it found them when it started:
+    /// its `PATH` is fixed since, so its sessions' sandboxes let them read these. A run on a
+    /// machine that has others by now needs another one ([`renewal`]).
+    tools: BuildTools,
     /// On Windows, the PowerShell 7 its `PATH` starts with, which is its models' shell. Without
     /// one, or once it is gone, that would be Windows PowerShell 5.1: no run with a shell goes on
     /// it then (#4895).
@@ -459,9 +464,8 @@ impl CopilotBackend {
         if creds.host != DEFAULT_GITHUB_HOST {
             env.push(("COPILOT_GH_HOST".to_owned(), creds.host.clone().into()));
         }
-        let tools = BuildTools::from_env();
-        // Before it starts, so that nothing removes them in between.
-        let held = tools.hold_brought();
+        // Held before it starts, so that nothing removes them in between.
+        let (tools, held) = BuildTools::held(BuildTools::from_env).await;
         let shell = shell_env(&tools, &RustToolchain::from_env(), std::env::var_os("PATH")).await?;
         let powershell = first_powershell(&shell, &tools);
         env.extend(shell);
@@ -483,7 +487,7 @@ impl CopilotBackend {
             frozen: Arc::default(),
             signed_in_with: (creds.token, creds.host),
             signed_out: AtomicBool::new(false),
-            tools: tools.shell_folders(),
+            tools,
             powershell,
             needs_powershell: cfg!(windows),
             _held: held,
@@ -507,9 +511,9 @@ impl CopilotBackend {
     }
 
     /// Whether its models' shells have the tools in `folders`, the PowerShell 7 and Node.js the
-    /// machine has now, which is what a new session's sandbox lets them read.
+    /// machine has now.
     pub(super) fn has_tools(&self, folders: &[PathBuf]) -> bool {
-        self.tools == folders
+        self.tools.shell_folders() == folders
     }
 
     /// Whether its models' shell would be Windows PowerShell 5.1: it started without a
@@ -819,10 +823,11 @@ impl CopilotBackend {
         // them.
         let mut tier = session_tier(task.context_window.as_deref(), listed.as_ref());
         let deny_paths = self.sandbox.denied_paths();
+        let sandbox = |outputs: Option<&Path>| sandbox_config(deny_paths, outputs, &self.tools);
         let options = |effort: Option<&str>, tier: Option<&crate::models::Window>| {
             let tier = tier.map(|w| w.tier.as_str());
             let options =
-                session_options(task, workspace, &policy, allowed, deny_paths, effort, tier);
+                session_options(task, workspace, &policy, allowed, &sandbox, effort, tier);
             saving_outputs_in(options, outputs.as_deref())
         };
         // A session is opened again without the effort or the tier its CLI refuses. An earlier
@@ -1177,14 +1182,14 @@ fn session_window(kind: &str, sub_agent: bool, data: &Value) -> Option<u64> {
 /// `allowed` (empty: any), at `effort` (none: the model's own), on context tier `tier` (none:
 /// the model's own). It is offered the built-in tools of its access (none for a chat question)
 /// and the allowed tools of its MCP servers, and the policy decides every permission request.
-/// Shell commands at full access run in the OS sandbox (`deny_paths`: one that denies the
-/// credential stores), where they may read the workspace's own folder for long outputs.
+/// Shell commands at full access run in the OS sandbox that `sandbox` gives
+/// ([`sandbox_config`]) for the workspace's own folder for long outputs, which they may read.
 fn session_options(
     task: &LlmTask,
     dir: &Path,
     policy: &Arc<AccessPolicy>,
     allowed: &[String],
-    deny_paths: bool,
+    sandbox: &dyn Fn(Option<&Path>) -> SandboxConfig,
     effort: Option<&str>,
     tier: Option<&str>,
 ) -> CreateSessionOptions {
@@ -1194,8 +1199,7 @@ fn session_options(
         tools.extend(available_tools(access).into_iter().map(String::from));
     }
     tools.extend(mcp_tool_allowlist(mcp));
-    let sandbox =
-        (access == Access::Full).then(|| sandbox_config(deny_paths, policy.workspace.outputs()));
+    let sandbox = (access == Access::Full).then(|| sandbox(policy.workspace.outputs()));
     let patches = !task.question_only && available_tools(access).contains(&PATCH_TOOL);
     let temp = policy.temp.clone();
     let handler: Arc<dyn PermissionHandler> = policy.clone();
@@ -2351,6 +2355,11 @@ mod tests {
         assert_eq!(task_instructions(&ruled, false, true), ruled, "no shell");
     }
 
+    /// The sandbox of a CLI that starts on this machine now.
+    fn offline(outputs: Option<&Path>) -> SandboxConfig {
+        sandbox_config(true, outputs, &BuildTools::from_env())
+    }
+
     #[test]
     fn a_tasks_session_options_carry_its_tools_policy_sandbox_hooks_servers_and_models() {
         let (dir, ws) = workspace();
@@ -2373,15 +2382,15 @@ mod tests {
         task.model = Some("gpt-5.5".to_owned());
         let allowed = ["gpt-5.5".to_owned(), "claude-sonnet-5.5".to_owned()];
         let full = policy(Access::Full, false, &mcp);
-        let full = session_options(&task, dir.path(), &full, &allowed, true, Some("high"), None);
+        let high = Some("high");
+        let full = session_options(&task, dir.path(), &full, &allowed, &offline, high, None);
         let mut tools = strings(available_tools(Access::Full));
         tools.extend(mcp_tool_allowlist(&mcp));
         assert_eq!(full.working_directory.as_deref(), Some(dir.path()));
         assert_eq!(full.tools.available_tools, Some(tools));
         assert!(full.permissions.on_request.is_some());
         let sandbox = serde_json::to_value(&full.permissions.sandbox).unwrap();
-        let offline = serde_json::to_value(sandbox_config(true, None)).unwrap();
-        assert_eq!(sandbox, offline);
+        assert_eq!(sandbox, serde_json::to_value(offline(None)).unwrap());
         // A shared repository's own hooks (.github/hooks/) never run; the task's own do.
         assert_eq!(full.hooks.enable_repository_hooks, Some(false));
         assert!(full.hooks.handlers.is_some());
@@ -2396,7 +2405,7 @@ mod tests {
         // and still none of the repository's.
         task.model = None;
         let read = policy(Access::ReadOnly, false, &none);
-        let read = session_options(&task, dir.path(), &read, &[], true, None, None);
+        let read = session_options(&task, dir.path(), &read, &[], &offline, None, None);
         assert_eq!(
             read.tools.available_tools,
             Some(strings(vec!["view", "glob", "grep"]))
@@ -2412,7 +2421,7 @@ mod tests {
 
         // Workspace write: patches are checked before they run, outside the OS sandbox.
         let write = policy(Access::WorkspaceWrite, false, &none);
-        let write = session_options(&task, dir.path(), &write, &[], true, None, None);
+        let write = session_options(&task, dir.path(), &write, &[], &offline, None, None);
         assert!(write.hooks.handlers.is_some());
         assert!(write.permissions.sandbox.is_none());
 
@@ -2420,7 +2429,7 @@ mod tests {
         // their results enveloped.
         task.question_only = true;
         let question = policy(Access::ReadOnly, true, &mcp);
-        let question = session_options(&task, dir.path(), &question, &[], true, None, None);
+        let question = session_options(&task, dir.path(), &question, &[], &offline, None, None);
         assert_eq!(
             question.tools.available_tools,
             Some(mcp_tool_allowlist(&mcp))
@@ -2492,7 +2501,7 @@ mod tests {
         let asks_for = |listed: Option<&crate::models::Offered>, context: Option<&str>| {
             let tier = session_tier(context, listed);
             let tier = tier.as_ref().map(|w| w.tier.as_str());
-            let options = session_options(&task, dir.path(), &policy, &[], true, None, tier);
+            let options = session_options(&task, dir.path(), &policy, &[], &offline, None, tier);
             options.inference.context_tier
         };
         // As the SDK lists it: the default tier's prompt budget in the model's token prices,
@@ -4228,7 +4237,7 @@ mod tests {
 
     #[test]
     fn shell_runs_in_an_offline_sandbox_without_bypass() {
-        let config = serde_json::to_value(sandbox_config(true, None)).unwrap();
+        let config = serde_json::to_value(offline(None)).unwrap();
         assert_eq!(config["enabled"], true);
         assert_eq!(config["allowBypass"], false);
         assert_eq!(
@@ -4238,7 +4247,8 @@ mod tests {
         assert_eq!(config["userPolicy"]["network"]["allowOutbound"], false);
         assert_eq!(config["userPolicy"]["network"]["allowLocalNetwork"], false);
         assert!(config["userPolicy"]["filesystem"]["deniedPaths"].is_array());
-        let without = serde_json::to_value(sandbox_config(false, None)).unwrap();
+        let without = sandbox_config(false, None, &BuildTools::from_env());
+        let without = serde_json::to_value(without).unwrap();
         assert!(
             policy_paths(&without, "deniedPaths").is_empty(),
             "older Windows backends refuse any command under a policy with denied paths"
@@ -4626,7 +4636,7 @@ mod tests {
             program_files: None,
             path: Some(std::env::join_paths([&git_bin, &node_dir]).unwrap()),
             tools: None,
-            version: &|_| Some([24, 1, 0]),
+            version: &|_| Some("v24.1.0".to_owned()),
         };
         let tools = BuildTools::locate(Some(found), Some(&search));
         let msvc_folders = [

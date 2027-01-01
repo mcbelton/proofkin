@@ -3,11 +3,11 @@
     {
       "id": "MODEL-TOOLS-SEARCH-4895",
       "area": "sandbox",
-      "claim": "On Windows, the PowerShell a model's shell gets is the machine's newest PowerShell 7 that is installed for all users in Program Files and is 7.4 or later, else Proofkin's own copy in tools/powershell/<version> beside its program. Windows PowerShell 5.1, a preview, and an install from the Microsoft Store or for one user, even one that a link in Program Files leads to, never count. Its Node.js is the first on PATH when that is 18 or later, else on Windows Proofkin's own copy; a relative folder on PATH is never searched. A tool's version is the one it says itself (issue #4895).",
+      "claim": "On Windows, the PowerShell a model's shell gets is the machine's newest PowerShell 7 that is installed for all users in Program Files and is 7.4 or later, else Proofkin's own copy in tools/powershell/<version> beside its program. Windows PowerShell 5.1, a preview, and an install from the Microsoft Store or for one user, even one that a link in Program Files leads to, never count. Its Node.js is the first on PATH, whatever its version, else on Windows Proofkin's own copy; a relative folder on PATH is never searched. A tool's version is the one it says itself (issue #4895).",
       "tests": [
         "lib::llm::policy::tools::powershell_7_is_the_machines_newest_for_all_users_that_will_do_else_proofkins_copy",
         "lib::llm::policy::tools::a_link_in_program_files_doesnt_make_an_install_one_for_all_users",
-        "lib::llm::policy::tools::node_is_the_machines_from_18_on_else_on_windows_proofkins_copy",
+        "lib::llm::policy::tools::node_is_the_machines_whatever_its_version_else_on_windows_proofkins_copy",
         "lib::llm::policy::tools::a_program_in_a_relative_folder_on_path_is_never_the_machines",
         "lib::llm::policy::tools::a_tools_version_is_read_from_what_it_says"
       ]

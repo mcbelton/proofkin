@@ -787,8 +787,8 @@ pub struct PeerLoad {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota: Option<QuotaStand>,
     /// It is a Windows worker that reports no PowerShell 7 for its models' shell (#4895), and
-    /// why: it refuses each task whose model gets one. None when it has one or doesn't say, as
-    /// older peers and those that withhold their machine's readings don't.
+    /// why: it refuses each Copilot task whose model gets one. None when it has one or doesn't
+    /// say, as older peers don't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_powershell: Option<crate::llm::policy::tools::NoPowershell>,
 }
@@ -958,7 +958,8 @@ struct PeerHandle {
     /// What its work keeps on disk and its last cleanup, as its load last said (#1614); none
     /// from older agents, or while it withholds its machine's readings from this agent.
     housekeeping: Option<crate::housekeeping::Report>,
-    /// The tools a model's shell needs there, as its load last said (#4895), likewise.
+    /// The tools a model's shell needs there, as its load last said (#4895); none from older
+    /// agents, and only its PowerShell 7 while it withholds its machine's readings.
     tools: Option<Vec<crate::protocol::ToolReport>>,
     models: crate::models::Models,
     offers: crate::models::Offers,
@@ -2475,12 +2476,16 @@ impl Agent {
     }
 
     /// First connected peer (by name) that serves `provider`, preferring one not paused, then
-    /// one whose sign-in to it hasn't failed.
+    /// one whose sign-in to it hasn't failed, then, for Copilot, one that doesn't say it has no
+    /// PowerShell 7 for its models' shell (#4895).
     pub fn find_peer(&self, provider: Provider) -> Option<PeerInfo> {
+        let no_shell = |p: &PeerInfo| {
+            provider == Provider::Copilot && p.load.is_some_and(|load| load.no_powershell.is_some())
+        };
         self.peers()
             .into_iter()
             .filter(|p| p.capabilities.contains(&provider))
-            .min_by_key(|p| (p.pause().is_some(), p.signed_out(provider)))
+            .min_by_key(|p| (p.pause().is_some(), p.signed_out(provider), no_shell(p)))
     }
 
     /// The current allowlist.

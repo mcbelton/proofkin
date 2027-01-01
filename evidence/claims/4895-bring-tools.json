@@ -3,10 +3,10 @@
     {
       "id": "TOOLS-BRING-MISSING",
       "area": "workspace",
-      "claim": "On Windows, `proofkin setup` and each start of a serving agent download PowerShell 7, and Node.js, only when the machine has none that will do; with the machine's own, and on Linux and macOS, nothing is downloaded. The first start after an upgrade brings the version the new release names, and the older one is removed once nothing holds it. A Copilot run that starts after the tools changed gets another Copilot CLI, which has them, while a run under way keeps its own (issue #4895).",
+      "claim": "On Windows, `proofkin setup` and each start of a serving agent download PowerShell 7 only when the machine has none that will do, and Node.js only when it has none; with the machine's own, and on Linux and macOS, nothing is downloaded. The first start after an upgrade brings the version the new release names, and the older one is removed once nothing holds it. A Copilot run that starts after the tools changed gets another Copilot CLI, which has them, while a run under way keeps its own (issue #4895).",
       "tests": [
         "lib::brought_tools::missing::the_machines_own_tools_are_used_without_a_download",
-        "lib::brought_tools::missing::node_is_brought_only_when_the_machine_has_none_that_will_do",
+        "lib::brought_tools::missing::node_is_brought_only_when_the_machine_has_none",
         "lib::brought_tools::missing::nothing_is_brought_when_turned_off_nor_on_linux_and_macos",
         "lib::workers::tools::the_first_start_after_an_upgrade_brings_the_new_version_and_the_old_goes_once_unused",
         "lib::llm::policy::tools::the_copies_held_for_a_copilot_cli_stay_until_it_lets_them_go",
@@ -16,7 +16,7 @@
     {
       "id": "TOOLS-BRING-SAID",
       "area": "workspace",
-      "claim": "`proofkin setup` says each tool it brought with its size and folder, or why it couldn't and what helps, and goes on. A serving agent reports each tool to the peers that get its machine's readings: while it is brought, then its version and size, or the reason it failed, without a path of the machine. One tool's failure doesn't keep the other from coming, and it is tried again at the next start (issue #4895).",
+      "claim": "`proofkin setup` says each tool it brought with its size and folder, or why it couldn't and what helps, and goes on. A serving agent reports each tool to the peers that get its machine's readings: while it is brought, then its version and size, or the reason it failed, without a path of the machine. One tool's failure doesn't keep the other from coming, and it is tried again, at the latest at the next start (issue #4895).",
       "tests": [
         "lib::setup::setup_brings_what_is_missing_and_says_its_size_or_why_not",
         "lib::workers::tools::a_tool_that_cant_be_brought_is_reported_with_the_reason_and_the_rest_still_comes",
