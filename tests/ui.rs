@@ -35508,6 +35508,7 @@ async fn the_channel_check_api_posts_what_it_showed_once_and_only_for_the_owner_
 
 const APPROVAL_MESSAGES: &str = "/api/approval-messages";
 const APPROVAL_MESSAGES_TEST: &str = "/api/approval-messages/test";
+const APPROVAL_MESSAGES_LEAVE_OUT: &str = "/api/approval-messages/leave-out";
 const WEB: &str = "github.com/acme/web";
 
 /// The page of `owner`, signed in to the fake Work IQ, whose folder web takes pull request
@@ -35736,9 +35737,16 @@ async fn messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_thi
         ("POST", APPROVAL_MESSAGES_TEST, body.clone()),
         ("GET", teams, Value::Null),
         ("GET", channels, Value::Null),
+        (
+            "POST",
+            APPROVAL_MESSAGES_LEAVE_OUT,
+            json!({ "repo": WEB, "number": 7 }),
+        ),
     ];
     let preview = "/api/approval-messages/preview";
+    let card = "/api/approval-messages/pull?repo=github.com/acme/web&number=7";
     let read = [
+        ("GET", card, Value::Null),
         ("GET", APPROVAL_MESSAGES, Value::Null),
         ("POST", preview, body.clone()),
     ];
@@ -35778,6 +35786,108 @@ async fn messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_thi
 
     assert_eq!(page.saved(), [None, None]);
     assert!(!page.asked_work_iq());
+    let card = page.call("GET", card, Value::Null).await;
+    assert_eq!(card.json()["state"], "none", "{}", card.body);
+    page.agent.shutdown().await;
+}
+
+/// #4783: the API gives what a pull request's card says of its message, also on Azure Repos, and
+/// the list the last messages of each repository. The owner's Not this one leaves out that pull
+/// request alone. None of it starts Work IQ.
+#[tokio::test]
+async fn a_pull_requests_card_gives_its_messages_state_and_takes_not_this_one() {
+    let page = ApprovalMessagesPage::new().await;
+    let card = async |repo: &str, number: u64| {
+        let path = format!("/api/approval-messages/pull?repo={repo}&number={number}");
+        let answer = page.call("GET", &path, Value::Null).await;
+        assert_eq!(answer.status, 200, "{path}: {}", answer.body);
+        answer.json()
+    };
+    const AZURE: &str = "dev.azure.com/contoso/Shop/web";
+    let line = json!({
+        "event": "sending", "id": "one", "at_ms": 1_750_000_000_000_i64, "to": "Payments/General",
+        "repo": { "host": "github.com", "slug": "acme/web" },
+        "pulls": [
+            { "number": 7, "url": "https://github.com/acme/web/pull/7", "head": "a",
+              "people": ["Ana Silva"] },
+        ],
+    });
+    let link = "https://teams.microsoft.com/l/message/1";
+    let ended = json!({ "event": "ended", "id": "one",
+        "outcome": { "result": "sent", "link": link } });
+    let log = page.owner.dir.join("approval-messages-sent.jsonl");
+    std::fs::write(&log, format!("{line}\n{ended}\n")).unwrap();
+
+    let sent = card(WEB, 7).await;
+    assert_eq!(
+        (&sent["state"], &sent["link"], &sent["people"]),
+        (&json!("sent"), &json!(link), &json!(["Ana Silva"])),
+        "{sent}"
+    );
+    let text = "Sent: asked Ana Silva for approval in Payments/General.";
+    assert_eq!(sent["text"], text, "{sent}");
+    for (repo, number) in [(WEB, 8), (AZURE, 7)] {
+        assert_eq!(card(repo, number).await["state"], "none", "{repo} {number}");
+        let body = json!({ "repo": repo, "number": number });
+        let left = page.call("POST", APPROVAL_MESSAGES_LEAVE_OUT, body).await;
+        assert_eq!(left.status, 200, "{}", left.body);
+        assert_eq!(left.json()["state"], "left-out", "{}", left.body);
+        assert_eq!(card(repo, number).await, left.json());
+    }
+    assert_eq!(card(WEB, 7).await, sent);
+    assert_eq!(card(WEB, 9).await["state"], "none");
+    for wrong in [
+        json!({ "repo": WEB, "number": 0 }),
+        json!({ "repo": "not a repository", "number": 7 }),
+        json!({ "repo": "dev.azure.com/contoso", "number": 7 }),
+    ] {
+        let shown = wrong.to_string();
+        let refused = page.call("POST", APPROVAL_MESSAGES_LEAVE_OUT, wrong).await;
+        assert_eq!(refused.status, 400, "{shown}: {}", refused.body);
+    }
+
+    let listed = page
+        .call("GET", APPROVAL_MESSAGES, Value::Null)
+        .await
+        .json();
+    let messages = listed["repos"][0]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "{listed}");
+    assert_eq!(messages[0]["text"], sent["text"]);
+    assert_eq!(
+        messages[0]["pulls"],
+        json!([{ "number": 7, "url": "https://github.com/acme/web/pull/7" }])
+    );
+    assert!(!page.asked_work_iq());
+    page.agent.shutdown().await;
+}
+
+/// #4783: a line of the log of sent messages that can't be read takes only the last messages out
+/// of the list, which says so: the settings show, and can be changed.
+#[tokio::test]
+async fn an_unreadable_log_of_sent_messages_hides_only_the_last_messages() {
+    let page = ApprovalMessagesPage::new().await;
+    let list = async || {
+        let listed = page.call("GET", APPROVAL_MESSAGES, Value::Null).await;
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        listed.json()
+    };
+    assert_eq!(list().await["messages_unread"], Value::Null);
+    let log = page.owner.dir.join("approval-messages-sent.jsonl");
+    std::fs::write(&log, "{\"event\": \"from a newer release\"}\n{}\n").unwrap();
+
+    let listed = list().await;
+    let why = listed["messages_unread"].as_str().unwrap();
+    assert!(
+        why.contains("the messages sent to code owners can't be read: line 1 of"),
+        "{listed}"
+    );
+    assert_eq!(listed["can_change"], true, "{listed}");
+    let web = &listed["repos"][0];
+    assert_eq!(
+        (&web["repo"], &web["messages"]),
+        (&json!(WEB), &json!([])),
+        "{listed}"
+    );
     page.agent.shutdown().await;
 }
 
@@ -36206,6 +36316,17 @@ async fn open_pages_hear_of_each_change_to_messages_to_code_owners_wherever_it_w
     let restored = page.call("POST", RESTORE, restore).await;
     assert_eq!(restored.status, 200, "{}", restored.body);
     heard(true, "a restore").await;
+
+    // A plan's step had a message sent: the rows and the step's card say so.
+    let sending = json!({
+        "event": "sending", "id": "one", "at_ms": 1_750_000_000_000_i64, "to": "Payments/General",
+        "repo": { "host": "github.com", "slug": "acme/web" },
+        "pulls": [{ "number": 7, "url": "https://github.com/acme/web/pull/7", "head": "a",
+            "people": ["Ana Silva"] }],
+    });
+    let log = page.owner.dir.join("approval-messages-sent.jsonl");
+    std::fs::write(log, format!("{sending}\n")).unwrap();
+    heard(true, "a message sent").await;
     page.agent.shutdown().await;
 }
 
@@ -52335,6 +52456,16 @@ fn approval_messages_test_to_me_sends_what_is_typed_and_saves_nothing() {
 #[test]
 fn the_workiq_card_checks_a_channel_only_after_showing_what_it_posts() {
     approval_messages_case("channel-check");
+}
+
+/// Issue #4783: a pull request step's card says in one line what became of the message for its
+/// approval, with names and reasons as text and only https links, and nothing while messages are
+/// off. It is read again when the step reports something else, a message is sent or its time
+/// comes, and no more once the step ended. Not this one asks first, on Cancel, and shows a
+/// refusal; a read that an answer overtook changes nothing.
+#[test]
+fn approval_messages_card_says_what_became_of_a_pull_requests_message() {
+    approval_messages_case("card");
 }
 
 /// Runs one part of the cases of the page's busy buttons, incomplete forms, inline Undo and

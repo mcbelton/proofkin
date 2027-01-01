@@ -2,6 +2,7 @@
 //! peers review or approve one goes to that pull request's own host, with the account that
 //! reaches its repository (#4424).
 
+use crate::github::GithubCredentials;
 use crate::profile::Profile;
 use crate::repo_account::{self, Cli};
 use crate::tracker::GhApi;
@@ -19,13 +20,33 @@ pub(super) enum BossHub {
 
 /// The boss's client for the pull requests of `slug` on `host`, as `profile` is signed in now.
 pub(super) async fn boss_hub(profile: &Profile, host: &str, slug: &str) -> anyhow::Result<BossHub> {
+    Ok(match boss_account(profile, host, slug).await? {
+        BossAccount::Ready(creds) => BossHub::Account(Box::new(GhApi::new(creds))),
+        BossAccount::Missing(why) | BossAccount::Unusable(why) => BossHub::NoAccount(why),
+    })
+}
+
+/// The boss's account for a pull request's repository (see [`BossHub::Account`]).
+pub(crate) enum BossAccount {
+    Ready(GithubCredentials),
+    /// It has none on the host, and says so.
+    Missing(String),
+    /// It has one there that can't be used now, and why.
+    Unusable(String),
+}
+
+/// The boss's account for the pull requests of `slug` on `host`, as `profile` is signed in now.
+pub(crate) async fn boss_account(
+    profile: &Profile,
+    host: &str,
+    slug: &str,
+) -> anyhow::Result<BossAccount> {
     let profile = profile.reload()?;
     let on_host = repo_account::github_account_for(&profile, host, slug)?
         .is_some_and(|(account_host, _)| account_host.eq_ignore_ascii_case(host));
     if !on_host {
-        return Ok(BossHub::NoAccount(format!(
-            "the boss isn't signed in to GitHub on {host}"
-        )));
+        let why = format!("the boss isn't signed in to GitHub on {host}");
+        return Ok(BossAccount::Missing(why));
     }
     let account = match repo_account::github_for(&profile, host, slug, &Cli::gh()).await {
         Ok(creds) => creds.with_token().await,
@@ -35,7 +56,7 @@ pub(super) async fn boss_hub(profile: &Profile, host: &str, slug: &str) -> anyho
         Ok(creds) => creds,
         Err(error) => {
             let why = format!("the boss can't use its GitHub account on {host}: {error:#}");
-            return Ok(BossHub::NoAccount(crate::redact::redact(&why).0));
+            return Ok(BossAccount::Unusable(crate::redact::redact(&why).0));
         }
     };
     anyhow::ensure!(
@@ -43,5 +64,5 @@ pub(super) async fn boss_hub(profile: &Profile, host: &str, slug: &str) -> anyho
         "the boss's GitHub account is on {} now, not on {host}",
         creds.host
     );
-    Ok(BossHub::Account(Box::new(GhApi::new(creds))))
+    Ok(BossAccount::Ready(creds))
 }

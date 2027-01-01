@@ -27,6 +27,7 @@ use proofkin::plan::{
 };
 use proofkin::profile::{CopilotAuth, PlanMerge};
 use proofkin::project::StepRepo;
+use proofkin::pulls::approval_need::ApprovalFacts;
 use proofkin::pulls::merge_rules::MergeRules;
 use proofkin::pulls::{
     Asked, ChecksWait, CiLog, CommitStatus, CopilotReview, FailedCheck, LogWait, MergedPullRequest,
@@ -316,6 +317,15 @@ impl PullRequests for FastPulls {
 
     async fn approval_reviews(&self, share: &str, number: u64) -> Result<approvals::PullReviews> {
         self.0.approval_reviews(share, number).await
+    }
+
+    async fn approval_facts(
+        &self,
+        share: &str,
+        number: u64,
+        owners_on: Option<&str>,
+    ) -> Result<ApprovalFacts> {
+        self.0.approval_facts(share, number, owners_on).await
     }
 
     async fn request_review(
@@ -878,7 +888,7 @@ impl World {
 
     /// [`World::run_plan`] in `ctx`, as the boss's owner runs it. What step `ship` said includes
     /// its card's note of its place in its merge queue, and the links of the merge rules its card
-    /// names (#2496).
+    /// names (#2496), and whose approval alone is missing, for which files (#4783).
     async fn run_plan_in(
         &self,
         boss: &Agent,
@@ -938,6 +948,12 @@ impl World {
                                 .iter()
                                 .flat_map(|rule| rule.links.iter().map(|link| link.url.clone())),
                         );
+                        let approval = progress.approval.as_ref().and_then(|a| a.needed.as_ref());
+                        said.extend(approval.map(|needed| {
+                            let people = needed.people.iter().map(|p| p.name.as_str());
+                            let people = people.collect::<Vec<_>>().join(", ");
+                            format!("only {people} for {}", needed.folders.join(", "))
+                        }));
                     }
                 },
             )),
@@ -1847,6 +1863,77 @@ async fn on_azure_repos_the_comment_requirements_policy_keeps_the_pull_request_w
     );
     // Nothing completed it but the person.
     assert!(lines(&world.az.join("merges.jsonl")).is_empty());
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
+/// Issue #4783: on Azure Repos, a step whose pull request only needs a required reviewer's
+/// approval reports it to its boss, and whose: not while a comment is open too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_step_reports_when_only_a_required_reviewers_approval_is_missing() {
+    let _az = FAKE_AZ.lock().await;
+    let policy = |kind: &str, settings: Value| {
+        json!({
+            "configuration": { "isBlocking": true, "isEnabled": true, "isDeleted": false,
+                "type": { "displayName": kind }, "settings": settings },
+            "status": "rejected",
+        })
+    };
+    let reviewers = json!({ "requiredReviewerIds": ["r-id"], "filenamePatterns": ["/src/*"] });
+    let world = World::new(json!({
+        "prs": [],
+        "policies": [
+            policy("Required reviewers", reviewers),
+            policy("Comment requirements", json!({})),
+        ],
+        "iterations": { "7": [{ "id": 1, "author": { "uniqueName": USER } }] },
+    }))
+    .await;
+    // It runs no model: it serves its folder for the pull request step.
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+
+    let polls = |state: &Value| state["policyLists"].as_u64().unwrap_or(0);
+    let mut settled = 0;
+    let person = async {
+        let opened = |state: &Value| state["prs"].as_array().is_some_and(|prs| !prs.is_empty());
+        let reviewers = json!([{ "id": "r-id", "uniqueName": REVIEWER, "vote": 0,
+            "isRequired": true }]);
+        world
+            .change_once(opened, |state| state["prs"][0]["reviewers"] = reviewers)
+            .await;
+        world
+            .change_once(
+                |state| polls(state) >= 4,
+                |state| {
+                    state["policies"][1]["status"] = json!("approved");
+                    settled = polls(state);
+                },
+            )
+            .await;
+        world
+            .change_once(
+                |state| polls(state) >= settled + 4,
+                |state| {
+                    state["policies"][0]["status"] = json!("approved");
+                    state["prs"][0]["status"] = json!("completed");
+                    state["prs"][0]["closedBy"] = json!({ "uniqueName": REVIEWER });
+                },
+            )
+            .await;
+    };
+    let ((states, said), ()) =
+        tokio::join!(world.run(&boss, "reviewers=none update=off ci=off"), person);
+    let StepState::Done { output, .. } = &states["ship"] else {
+        panic!("{:?}\n{said:#?}", states["ship"]);
+    };
+    assert!(output.starts_with("Pull request #7 was merged"), "{output}");
+    let alone = format!("only {REVIEWER} for /src/*");
+    let first = said.iter().position(|text| *text == alone);
+    let first = first.unwrap_or_else(|| panic!("{said:#?}"));
+    let open = |text: &String| text.contains("comments to be resolved");
+    assert!(said[..first].iter().any(open), "{said:#?}");
+    assert!(!said[first - 1].contains("comments"), "{said:#?}");
     boss.shutdown().await;
     worker.shutdown().await;
 }
