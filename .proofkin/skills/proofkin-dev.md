@@ -32,14 +32,8 @@ includes with `include_str!`. Integration tests are in `tests/*.rs`, unit tests 
   a test elsewhere that expects the page as it was. It can't run those that get arguments from
   `tests/ui.rs`: run the ones of the area you changed by name. A new test that needs more than
   node goes in the script's `NEEDS_MORE`.
-- Don't put a script or a file's text inside a shell command (no `@' ... '@ | python -`, no
-  heredoc): the check of your commands reads it as paths and refuses it, with the calls sent
-  beside it (#4822). Edit files with the edit tool. For a script, create
-  `.proofkin-tmp/<name>.py` with the create tool, then run `python .proofkin-tmp/<name>.py`.
-  Search with the grep tool, or in single quotes without escapes (`'one|two'`, not
-  `"one\|two"`). Name paths from the workspace's top: no `cd`, no `..`, no `src\*\*\*.rs`.
-  Never set `TMP` or `TEMP` in a command: Proofkin does that in front of each one, and setting
-  them again is refused.
+- For a script, create `.proofkin-tmp/<name>.py` with the create tool and run it. Edit and search
+  files with the tools, not the shell. Never set `TMP` or `TEMP` in a command: it is refused.
 - If Proofkin refuses your shell commands, say so in your report and leave the tests to the
   checks below. Keep working by reading and editing files.
 - When you finish, the folder's owner runs the checks your step names on your work, and you
@@ -349,3 +343,11 @@ to do.
 - In `src/agent/`, never delete a worktree or reset a round until edits are saved or handed over, even on failed exports, patches over `MAX_PATCH_BYTES`, unreadable worktrees, unknown file counts or upgrades. Until then wait uncounted on its peer. (evidence: #4652 review-1 1975ec444706, #4652 review-2 8b39687edf0d, #4652 review-3 24c54f9eea35)
 - In `src/agent/tasks.rs`, classify uncounted errors, like an expired sign-in, before ordinary retries but keep provider fallback; skip same-provider retries. Uncount only if every route failed on it alone. Test one, several and mixed routes. (evidence: #4652 review-1 1975ec444706, #4652 review-2 8b39687edf0d, #4652 review-3 24c54f9eea35)
 - Gate a round on the minimum release only when it has an owner's pending request and a patch, and isn't `unmatched`. Enforce it on every placement path, including the fallback in `src/plan/running.rs`, not only `QueuedRound::unfit`. Test the chosen member disconnecting before dispatch. (evidence: #4652 review-1 1975ec444706)
+- In concurrency tests like `tests/gh_token.rs`, hold all workers at a per-round `Barrier` until every one is ready, then make the contended call; otherwise early threads finish before later ones spawn and the test never exercises the contention it claims. (evidence: #4782 review-1 cc64cf283491)
+- In `src/ui/tools.rs`, decide Work IQ wording and rules from the built server's `workiq`, not the request's `body.workiq`: plugins and pasted MCP configuration can offer Work IQ with that flag false. Test an imported Work IQ offer's activity message. (evidence: #4792 review-1 184c5a86669d)
+- In `ui/tools.js`, take MCP offer eligibility and warnings per folder and access level from `/api/mcp`, computed by `McpServer::allows`; never compare access levels by option order in the page. If the API lacks a field, add it there. (evidence: #4792 review-1 184c5a86669d)
+- When documenting MCP access defaults in `docs/security-model.md`, check each way to offer a server: the web form defaults to the folder's maximum, not `full`, and Work IQ's exception covers only its dedicated option, not imports or plugins. (evidence: #4792 review-1 184c5a86669d)
+- In `src/tracker/closed_work.rs`, hold the resume lock of the creating run and of every run sharing its step issues from the last in-use check through remote writes and save; `settling.lock` alone doesn't stop resumes. Test resuming each kind of run during cleanup. (evidence: #4791 review-1 5c4a8cd483b6, #4791 review-2 96443371746d)
+- In `src/tracker`, a capped comment search is incomplete: return a retryable error, not absence. After a lost close or update reply, persist the pre-write state and revision and skip the retry if a person reopened the item. Never record a text-matched issue as created by the run. (evidence: #4791 review-1 5c4a8cd483b6)
+- When adding or renaming a `docs/` heading or a link to one, check that the `#anchor` matches a heading on the target page; run `cargo test --locked --test new_repo the_get_started_guide_covers_both_hosts_and_links_the_azure_devops_page`. (evidence: #4791 ci-1 601fae7b3cc3)
+- In `src/runs.rs`, make a new kind of step failure veto every success path: `passed()`, `checked_pull_request()`, `team_verdict()` and nested `evidence.team` records. Test it on an unrelated step beside proven claims, a merged PR and a team. (evidence: #4798 review-1 44a608a756d9, #4798 review-2 a177d2bbd6ed, #4798 review-3 7fdb4c1278c8)

@@ -1,0 +1,23 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-ASK-AS-SHOWN-4783",
+      "area": "integrations",
+      "claim": "A message to code owners that the owner confirmed isn't posted as another Work IQ account than the one they were shown when the account changes during the boss's last look or after it: nothing is posted, and they are told to ask again. When the repository's channel changed since they were shown the message, nothing is posted in either channel, and they are shown the message for the new one. A preview for an Azure Repos pull request from a fork is for the commit Azure DevOps reported with the status the boss read, not for one pushed during the look. Tested with the Work IQ and Azure Repos fakes only.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::ask::an_account_changed_from_the_last_look_on_never_posts_what_was_shown_for_another",
+        "lib::plan::pull_requests::approval_tests::ask::a_channel_changed_since_it_was_shown_is_shown_again_instead_of_sent",
+        "lib::azure_repos::the_boss_looks_itself_at_an_azure_pull_request_before_a_message_asks_for_it"
+      ]
+    },
+    {
+      "id": "APPROVAL-ASK-ENDS-AS-TOLD-4783",
+      "area": "integrations",
+      "claim": "A message to code owners that the owner confirmed and that certainly wasn't posted isn't tried again by the boss's queue at the same head. The owner may ask again, and the queue asks for a new head as usual. When how a confirmed message ended can't be saved, the answer is that it may have been sent, not an error.",
+      "tests": [
+        "lib::approval_messages::outbox::the_owners_message_that_wasnt_posted_is_only_sent_again_by_the_owner",
+        "lib::approval_messages::outbox::the_owners_message_says_whether_it_was_sent_when_the_log_cant_be_written"
+      ]
+    }
+  ]
+}

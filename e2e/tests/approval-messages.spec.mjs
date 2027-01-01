@@ -6,17 +6,21 @@
 // agent's warning about a channel people outside the organization can read; a refused save, which
 // keeps what was typed; the whole way with the keyboard alone; and the check of a channel, which
 // posts only once Post in the channel is pressed. And, on a pull request step's card, the line that
-// says what became of its message, by state, with Not this one. Each state is held to the UX
-// check's measurements and to axe, as screens.spec.mjs holds a screen. What would reach Teams or a
-// mailbox comes from routes of the check's own (e2e/ux/approval-messages.mjs).
+// says what became of its message, by state, with Not this one. And Ask for approval…, from
+// Settings and from that card's More… menu, with the keyboard alone: empty, loading, refused,
+// nothing ready, the message, changed since, sending, sent, can't send, may have been sent, Send
+// refused and none left to ask for. Each state is held to the UX check's measurements and to axe,
+// as screens.spec.mjs holds a screen. What would reach Teams or a mailbox comes from routes of the
+// check's own (e2e/ux/approval-messages.mjs).
 import { test, expect } from "../ux/fixtures.mjs";
 import { describeFailures } from "../ux/run.mjs";
 import { holdToTheCheck, tabTo } from "../ux/standin-setup.mjs";
 import { inboxRepoLayout } from "../ux/inbox-settings.mjs";
 import {
-  APPROVAL_SIZES, CARD, CHANNEL_DIALOG, DIALOG, LIMITS, MARKUP, NOT_HERE, OUTSIDERS, PARTNERS, PULL, RELEASES,
-  SHOP, STEP_CARD, TEAMS_LINK, WEB, approvalRow, openApprovalMessages, openApprovalStep, openWorkiqCard, pullCards,
-  readAgain, readStepAgain, repository, routeApprovalMessages, routeChannelCheck,
+  APPROVAL_SIZES, ASK_DIALOG, ASK_LINK, CARD, CHANNEL_DIALOG, DIALOG, LIMITS, MARKUP, NOT_HERE, OUTSIDERS, PARTNERS, PULL,
+  RELEASES, SHOP, STEP_CARD, TEAMS_LINK, WEB, approvalRow, askNothingReady, askPreview, openApprovalMessages,
+  openApprovalStep, openWorkiqCard, pullCards, readAgain, readStepAgain, repository, routeApprovalAsk,
+  routeApprovalMessages, routeChannelCheck,
 } from "../ux/approval-messages.mjs";
 
 /** Runs `walk` with a list for what the UX check finds on the way, then fails on any: the list
@@ -36,6 +40,41 @@ async function heldToTheCheck(testInfo, walk) {
 }
 
 const ON = { on: true, channel: RELEASES };
+
+/** Opens Ask for approval… from Settings and, with `link`, types it and shows its message: with
+ * the keyboard alone. */
+async function askFromSettings(page, link = ASK_LINK) {
+  await routeApprovalMessages(page, [repository(WEB)]);
+  await openApprovalMessages(page);
+  await tabTo(page, page.locator("#approval-ask-open"), { max: 10 });
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#approval-ask-links")).toBeFocused();
+  if (!link) return;
+  await page.keyboard.type(link);
+  await askShow(page);
+}
+
+/** Presses Show the message, or Look again, from the links. */
+async function askShow(page) {
+  await tabTo(page, page.locator("#approval-ask-show"), { max: 6 });
+  await page.keyboard.press("Enter");
+}
+
+/** Presses Send the message, from the preview's heading. */
+async function askSend(page) {
+  await expect(page.locator("#approval-ask-shown-h")).toBeFocused();
+  await tabTo(page, page.locator("#approval-ask-send"), { max: 12 });
+  await page.keyboard.press("Enter");
+}
+
+/** How sending the message shown can end, without a new message to look at: what the dialog says,
+ * and the button that has the focus. */
+const ASK_ENDS = [
+  { name: "sent", outcome: pullCards().sent, says: /^Sent: asked Ana Silva and Ben Okafor/, focus: "#approval-ask-cancel", link: true },
+  { name: "can't send", outcome: { state: "cant-send", text: "Can't send: the tenant's policy allows no changes." }, says: /^Can't send: the tenant's policy/, focus: "#approval-ask-show", warns: true },
+  { name: "may have been sent", outcome: pullCards().unsure, says: /^May have been sent: Work IQ gave no answer\./, focus: "#approval-ask-cancel", warns: true },
+  { name: "no answer", outcome: null, says: /It isn't known whether the message was sent: look in Payments\/Releases before you ask again\.$/, focus: "#approval-ask-cancel", warns: true },
+];
 
 /** The states of a repository's row: its values, what limits it, and what the row says and
  * offers. */
@@ -215,6 +254,7 @@ for (const size of APPROVAL_SIZES) {
         await expect(page.locator("#approval-messages-why-not")).toHaveText(NOT_HERE);
         await expect(page.locator("#approval-messages li[data-repo]")).toHaveCount(2);
         await expect(page.locator("#approval-messages").getByRole("button")).toHaveCount(0);
+        await expect(page.locator("#approval-ask-open")).toBeHidden();
         await holdToTheCheck(page, testInfo, found, "Ask code owners, read only", { root: CARD });
 
         // A read that fails later keeps the rows it had.
@@ -401,6 +441,172 @@ for (const size of APPROVAL_SIZES) {
         expect(fake.saved).toEqual([
           { repo: SHOP, on: true, channel: RELEASES, mention_channel: true }, { repo: SHOP, on: false }, { repo: SHOP, channel: null },
         ]);
+      });
+    });
+
+    test("Ask for approval… is empty at first, says that it looks, and keeps the links it refuses", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await routeApprovalAsk(page);
+        const layout = { root: ASK_DIALOG, measure: inboxRepoLayout };
+        await askFromSettings(page, "");
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, empty", layout);
+        await askShow(page);
+        await expect(page.locator("#approval-ask-links-problem")).toHaveText("Pull requests: give the link of an open pull request");
+        await expect(page.locator("#approval-ask-links")).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, no link", layout);
+        expect(fake.asked).toEqual([]);
+
+        let looked;
+        fake.wait = new Promise((resolve) => { looked = resolve; });
+        fake.refusal = { error: "“nonsense” isn't a pull request's link: give its page's address", field: "links" };
+        await page.keyboard.type("nonsense");
+        await askShow(page);
+        await expect(page.locator("#approval-ask-show")).toHaveText("Looking…");
+        await expect(page.locator("#approval-ask-said")).toHaveText("Looking at the pull requests. Nothing is sent.");
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, loading", layout);
+        looked();
+        await expect(page.locator("#approval-ask-error")).toHaveText(fake.refusal.error);
+        await expect(page.locator("#approval-ask-links")).toBeFocused();
+        await expect(page.locator("#approval-ask-links")).toHaveValue("nonsense");
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, refused", layout);
+      });
+    });
+
+    test("Ask for approval… says why nothing is ready, and offers no Send", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        await routeApprovalAsk(page, askNothingReady());
+        await askFromSettings(page);
+        await expect(page.locator("#approval-ask-shown-h")).toHaveText("Nothing to send yet");
+        await expect(page.locator("#approval-ask-shown-h")).toBeFocused();
+        await expect(page.locator("#approval-ask-parts")).toContainText("the required check build <b>failed</b>");
+        await expect(page.locator("#approval-ask-send")).toBeHidden();
+        await expect(page.locator("#approval-ask-show")).toHaveText("Look again");
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, nothing ready", { root: ASK_DIALOG, measure: inboxRepoLayout });
+      });
+    });
+
+    test("Ask for approval… shows the message as text, and again when it changed, before it sends it", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await routeApprovalAsk(page);
+        const layout = { root: ASK_DIALOG, measure: inboxRepoLayout };
+        await askFromSettings(page);
+        const parts = page.locator("#approval-ask-parts");
+        await expect(page.locator("#approval-ask-shown-h")).toBeFocused();
+        for (const text of ["In Payments/Releases, as Ada Example (ada@contoso.com), once.", `Warning: ${OUTSIDERS}`, MARKUP, "<b>failed</b>"]) {
+          await expect(parts).toContainText(text);
+        }
+        await expect(parts.locator(".message-preview")).toHaveText(askPreview().text);
+        await expect(parts.locator("img, b")).toHaveCount(0);
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, the message", layout);
+
+        fake.outcome = { state: "changed", text: "Nothing was sent: it changed.", preview: askPreview({ id: "preview-2", text: "Hi Ben, could you approve it?" }) };
+        await askSend(page);
+        await expect(page.locator("#approval-ask-said")).toHaveText("Nothing was sent: it changed.");
+        await expect(parts.locator(".message-preview")).toHaveText("Hi Ben, could you approve it?");
+        await expect(page.locator("#approval-ask-shown-h")).toBeFocused();
+        await page.keyboard.press("Enter");
+        expect(fake.confirmed).toEqual([{ id: "preview-1" }]);
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, changed since", layout);
+
+        fake.outcome = pullCards().sent;
+        await askSend(page);
+        await expect(page.locator("#approval-ask-said")).toContainText("Sent: asked Ana Silva");
+        expect(fake.confirmed).toEqual([{ id: "preview-1" }, { id: "preview-2" }]);
+      });
+    });
+
+    test("Ask for approval… says that it sends, and takes no second Send meanwhile", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await routeApprovalAsk(page);
+        let answer;
+        fake.sends = new Promise((resolve) => { answer = resolve; });
+        fake.outcome = pullCards().sent;
+        await askFromSettings(page);
+        await askSend(page);
+        const send = page.locator("#approval-ask-send");
+        await expect(send).toHaveText("Sending…");
+        await expect(send).toBeFocused();
+        await expect(page.locator("#approval-ask-links")).toHaveAttribute("readonly", "");
+        await page.keyboard.press("Enter");
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, sending", { root: ASK_DIALOG, measure: inboxRepoLayout });
+        answer();
+        await expect(page.locator("#approval-ask-said")).toContainText("Sent: asked Ana Silva");
+        expect(fake.confirmed).toEqual([{ id: "preview-1" }]);
+      });
+    });
+
+    test("Ask for approval… says why it sent nothing: refused, or none left to ask for", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await routeApprovalAsk(page);
+        const layout = { root: ASK_DIALOG, measure: inboxRepoLayout };
+        const show = page.locator("#approval-ask-show");
+        const send = page.locator("#approval-ask-send");
+        fake.sendRefusal = `nothing was sent: ${WEB} has all of today's messages, 20: ask again tomorrow`;
+        await askFromSettings(page);
+        await askSend(page);
+        await expect(page.locator("#approval-ask-error")).toHaveText(fake.sendRefusal);
+        await expect(show).toHaveText("Look again");
+        await expect(show).toBeFocused();
+        await expect(send).toBeHidden();
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, Send refused", layout);
+
+        fake.sendRefusal = null;
+        fake.outcome = {
+          state: "changed", text: "Nothing was sent: none of its pull requests can be asked for any more.", preview: askNothingReady(),
+        };
+        await page.keyboard.press("Enter");
+        await askSend(page);
+        await expect(page.locator("#approval-ask-said")).toHaveText(fake.outcome.text);
+        await expect(page.locator("#approval-ask-error")).toHaveText("");
+        await expect(page.locator("#approval-ask-shown-h")).toHaveText("Nothing to send yet");
+        await expect(page.locator("#approval-ask-shown-h")).toBeFocused();
+        await expect(show).toHaveText("Look again");
+        await expect(send).toBeHidden();
+        expect(fake.confirmed).toEqual([{ id: "preview-1" }, { id: "preview-1" }]);
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, none left to ask for", layout);
+      });
+    });
+
+    for (const { name, outcome, says, focus, link = false, warns = false } of ASK_ENDS) {
+      test(`Ask for approval… says how sending ended: ${name}`, async ({ signedIn: page }, testInfo) => {
+        await heldToTheCheck(testInfo, async (found) => {
+          const fake = await routeApprovalAsk(page);
+          fake.outcome = outcome;
+          await askFromSettings(page);
+          await askSend(page);
+          const said = page.locator("#approval-ask-said");
+          await expect(said.locator("span").first()).toHaveText(says);
+          await expect(said).toHaveClass(warns ? /warn-text/ : /^(?!.*warn-text)/);
+          await expect(said.locator("img, b")).toHaveCount(0);
+          await expect(said.getByRole("link")).toHaveCount(link ? 1 : 0);
+          await expect(page.locator(focus)).toBeFocused();
+          await expect(page.locator("#approval-ask-send")).toBeHidden();
+          expect(fake.confirmed).toEqual([{ id: "preview-1" }]);
+          await holdToTheCheck(page, testInfo, found, `Ask for approval, ${name}`, { root: ASK_DIALOG, measure: inboxRepoLayout });
+          await page.keyboard.press("Escape");
+          await expect(page.locator(ASK_DIALOG)).toBeHidden();
+          await expect(page.locator("#approval-ask-open")).toBeFocused();
+        });
+      });
+    }
+
+    test("Ask for approval… opens from the step's card with its pull request, with the keyboard alone", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await routeApprovalAsk(page);
+        await openApprovalStep(page, pullCards().none);
+        const more = page.locator(STEP_CARD).getByRole("button", { name: `More… for pull request #${PULL}`, exact: true });
+        await tabTo(page, more, { max: 200 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator(STEP_CARD).getByRole("menuitem", { name: /^Ask for approval…/ })).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "A step's More… menu", { root: STEP_CARD });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#approval-ask-links")).toHaveValue(ASK_LINK);
+        await expect(page.locator("#approval-ask-shown-h")).toBeFocused();
+        expect(fake.asked).toEqual([{ links: [ASK_LINK] }]);
+        expect(fake.confirmed).toEqual([]);
+        await page.keyboard.press("Escape");
+        await expect(page.locator(ASK_DIALOG)).toBeHidden();
+        await expect(more).toBeFocused();
       });
     });
 

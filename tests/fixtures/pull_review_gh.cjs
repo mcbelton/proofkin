@@ -1438,9 +1438,10 @@ switch (op) {
       commits: { nodes: [{ commit: { oid,
         author: { name: "Other Contributor", user: state.headAuthor ? user(state.headAuthor) : null },
         statusCheckRollup: rollup || checks.length ? { state: rollup ?? null, contexts } : null } }] },
-      // With `state.bossBranch`, the boss reads that #7 is from that branch (#4783).
+      // With `state.bossBranch`, the boss reads that #7 is from that branch, and with
+      // `state.bossFork`, that it is from a fork (#4783).
       headRefName: (boss && state.bossBranch) || state.branch, headRefOid: oid,
-      isCrossRepository: false } } });
+      isCrossRepository: Boolean(boss && state.bossFork) } } });
     // With `state.headMovesAfterRead`, someone pushes `to` right after the worker reads the
     // head `from`, so its next fetch finds a newer head than GitHub just named (#3959).
     if (!boss && state.headMovesAfterRead?.from === oid) {

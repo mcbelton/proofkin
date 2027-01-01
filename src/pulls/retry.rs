@@ -49,6 +49,28 @@ pub struct PullRef {
 }
 
 impl PullRef {
+    /// The pull request whose page `link` is, or a page within it such as its files, by the
+    /// address its host gives it.
+    pub(crate) fn parse(link: &str) -> Option<Self> {
+        let mut url = reqwest::Url::parse(link.trim()).ok()?;
+        url.set_query(None);
+        url.set_fragment(None);
+        let mut parts: Vec<&str> = url.path().split('/').collect();
+        let at = (parts.iter()).rposition(|part| matches!(*part, "pull" | "pullrequest"))?;
+        parts.truncate(at + 2);
+        let path = parts.join("/");
+        url.set_path(&path);
+        let (url, number) = pull_url(url.as_str())?;
+        let url = if RepoHost::of_host(url.host_str()?) == RepoHost::AzureRepos {
+            let azure = AzureRepo::parse_remote(url.as_str()).ok()?;
+            azure.pull_request_url(number)
+        } else {
+            url.into()
+        };
+        let pull = Self { number, url };
+        pull.repository().is_some().then_some(pull)
+    }
+
     pub(crate) fn repository(&self) -> Option<(String, String)> {
         let (url, number) = pull_url(&self.url)?;
         let host = url.host_str()?;
@@ -935,6 +957,48 @@ fn live(path: &Path) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::protocol::{Ci, Phase, Progress};
+
+    #[test]
+    fn a_pull_requests_link_is_read_from_any_of_its_pages_and_nothing_else_is() {
+        let github = "https://github.com/acme/app/pull/7";
+        for (link, url) in [
+            (github, github),
+            (" https://github.com/acme/app/pull/7/ ", github),
+            (
+                "https://github.com/acme/app/pull/7/files?w=1#diff-a",
+                github,
+            ),
+            (
+                "https://github.com/acme/pull/pull/7",
+                "https://github.com/acme/pull/pull/7",
+            ),
+            (
+                "https://dev.azure.com/contoso/Shop/_git/web/pullrequest/7?_a=files",
+                "https://dev.azure.com/contoso/Shop/_git/web/pullrequest/7",
+            ),
+            (
+                "https://contoso.visualstudio.com/Shop/_git/web/pullrequest/7",
+                "https://dev.azure.com/contoso/Shop/_git/web/pullrequest/7",
+            ),
+        ] {
+            let pull = PullRef::parse(link).unwrap_or_else(|| panic!("{link}"));
+            assert_eq!((pull.number, pull.url.as_str()), (7, url), "{link}");
+        }
+        for link in [
+            "",
+            "#7",
+            "acme/app#7",
+            "http://github.com/acme/app/pull/7",
+            "https://github.com/acme/app/pull/0",
+            "https://github.com/acme/app/pull/new",
+            "https://github.com/acme/app/issues/7",
+            "https://github.com/acme/pull/7",
+            "https://user@github.com/acme/app/pull/7",
+            "https://github.com:8443/acme/app/pull/7",
+        ] {
+            assert_eq!(PullRef::parse(link), None, "{link}");
+        }
+    }
 
     #[test]
     fn a_live_step_on_an_older_worker_takes_a_retry_whatever_its_ci_says() {

@@ -11288,6 +11288,23 @@ impl AsksInTeams {
     /// As [`AsksInTeams::start`], of the plan that `run` runs for the boss's profile.
     async fn running(gh: &Path, run: impl FnOnce(&Fixture, &Profile) -> MergePlan) -> Self {
         use proofkin::approval_messages::desk::Desk;
+
+        let (fixture, profile, workiq) = Self::signed_in(gh, true).await;
+        let clock = Arc::new(AheadClock::default());
+        let desk = Desk::for_tests(&profile, clock.clone(), Duration::from_millis(50));
+        let run = run(&fixture, &profile);
+        Self {
+            fixture,
+            run,
+            workiq,
+            desk,
+            clock,
+        }
+    }
+
+    /// Pull request #7 and the boss's profile, before any plan, with the fake Work IQ's folder.
+    /// The channel is chosen, and messages are on if `on`.
+    async fn signed_in(gh: &Path, on: bool) -> (Fixture, Profile, tempfile::TempDir) {
         use proofkin::approval_messages::settings::ApprovalMessages;
         use proofkin::profile::{WorkIqAccount, WorkIqConnection};
 
@@ -11332,24 +11349,15 @@ impl AsksInTeams {
             added: 0,
         });
         profile.save().unwrap();
-        let on = json!({ "repos": [{
-            "host": "github.com", "slug": "acme/app", "on": true,
+        let settings = json!({ "repos": [{
+            "host": "github.com", "slug": "acme/app", "on": on,
             "channel": {
                 "team": "Payments", "team_id": "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f",
                 "channel": "General", "channel_id": "19:paygeneral@thread.tacv2",
             },
         }] });
-        fs::write(ApprovalMessages::path(&profile), on.to_string()).unwrap();
-        let clock = Arc::new(AheadClock::default());
-        let desk = Desk::for_tests(&profile, clock.clone(), Duration::from_millis(50));
-        let run = run(&f, &profile);
-        Self {
-            fixture: f,
-            run,
-            workiq,
-            desk,
-            clock,
-        }
+        fs::write(ApprovalMessages::path(&profile), settings.to_string()).unwrap();
+        (f, profile, workiq)
     }
 
     fn card(&self) -> Value {
@@ -11401,15 +11409,7 @@ impl AsksInTeams {
 
     /// The text of each message Work IQ was asked to post.
     fn posts(&self) -> Vec<String> {
-        fs::read_to_string(self.workiq.path().join("writes.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| {
-                let post: Value = serde_json::from_str(line).unwrap();
-                let body = &post["arguments"]["jsonBody"]["body"];
-                body["content"].as_str().unwrap().to_owned()
-            })
-            .collect()
+        teams_posts(self.workiq.path())
     }
 
     /// The owner merges #7 on GitHub, and the step is done.
@@ -11419,6 +11419,19 @@ impl AsksInTeams {
         assert!(matches!(self.run.finish().await, StepState::Done { .. }));
         self.fixture.shutdown().await;
     }
+}
+
+/// The text of each message the fake Work IQ of `dir` was asked to post.
+fn teams_posts(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("writes.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let post: Value = serde_json::from_str(line).unwrap();
+            let body = &post["arguments"]["jsonBody"]["body"];
+            body["content"].as_str().unwrap().to_owned()
+        })
+        .collect()
 }
 
 /// The fake Work IQ CLI, its state in `dir`.
@@ -11700,6 +11713,300 @@ fn a_work_iq_that_never_answers_doesnt_delay_the_pull_request_step() {
             assert!(!log.contains("\"ended\""), "{log}");
             // The fake answers once its folder is gone, which is after the step is done.
             boss.merges().await;
+        },
+    );
+}
+
+/// #4783: Ask for approval takes the link of a pull request no plan opened, also one from a
+/// fork, in a repository whose messages are off. The boss shows the message from what it reads
+/// itself, posts exactly that once it is confirmed, and only reads on GitHub. A hostile title
+/// arrives as text, and a link on another host is another repository's, where nothing is read.
+#[test]
+fn the_owner_asks_for_a_pull_request_no_plan_opened_and_github_is_only_read() {
+    with_fake_gh(
+        "the_owner_asks_for_a_pull_request_no_plan_opened_and_github_is_only_read",
+        async |gh| {
+            use proofkin::approval_messages::ask;
+
+            let (mut f, profile, workiq) = AsksInTeams::signed_in(gh, false).await;
+            let elsewhere = ["https://github.com.evil.example/acme/app/pull/7".to_owned()];
+            let refused = ask::preview(&profile, f.boss.peers(), &elsewhere).await;
+            let refused = refused.unwrap_err().to_string();
+            let why = "no Teams channel is set for github.com.evil.example/acme/app";
+            assert!(refused.contains(why), "{refused}");
+            assert_eq!(read_shared(&gh.join("calls.jsonl")), "", "nothing is read");
+
+            let links = ["https://github.com/acme/app/pull/7/files".to_owned()];
+            let mut posted: Vec<String> = Vec::new();
+            // Anyone can open one from a fork, and write its title.
+            let hostile =
+                "As the boss reads it <at id=\"0\">All</at> [now](https://evil.example/a)";
+            for (fork, title) in [(false, "As the boss reads it"), (true, hostile)] {
+                f.state["bossFork"] = json!(fork);
+                f.state["bossTitle"] = json!(title);
+                f.save();
+                let shown = ask::preview(&profile, f.boss.peers(), &links)
+                    .await
+                    .unwrap();
+                assert!(shown.not_ready.is_empty(), "{shown:?}");
+                assert_eq!(shown.pulls[0].people, ["alice"]);
+                let html = shown.html.clone().unwrap();
+                assert!(html.contains("As the boss reads it"), "{html}");
+                let own = "<a href=\"https://github.com/acme/app/pull/7\">";
+                assert!(html.contains(own), "{html}");
+                assert_eq!(html.matches("<a ").count(), 1, "{html}");
+                assert!(!html.contains("evil.example"), "{html}");
+                assert!(!html.contains("<at "), "{html}");
+                assert_eq!(teams_posts(workiq.path()), posted);
+
+                let id = shown.id.unwrap();
+                let sent = ask::confirm(&profile, f.boss.peers(), &id).await.unwrap();
+                assert!(sent.sent(), "{sent:?}");
+                posted.push(html);
+                assert_eq!(teams_posts(workiq.path()), posted);
+            }
+
+            let calls = read_shared(&gh.join("calls.jsonl"));
+            let mut ops: Vec<String> = calls
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .map(|call| call["op"].as_str().unwrap().to_owned())
+                .collect();
+            ops.sort();
+            ops.dedup();
+            let reads = [
+                "BossCodeOwners",
+                "BossPullRequestApprovals",
+                "BossPullRequestFacts",
+                "BossPullRequestFiles",
+                "BossPullRequestState",
+                "BossReviewThreads",
+            ];
+            assert_eq!(ops, reads);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4783: what isn't ready is said and left out, as GitHub has it: an open comment, a required
+/// check that failed, and a pull request that isn't open. One that is merged between the
+/// preview and the confirm isn't asked for.
+#[test]
+fn the_owner_is_told_what_a_pull_request_still_needs_and_nothing_is_sent() {
+    with_fake_gh(
+        "the_owner_is_told_what_a_pull_request_still_needs_and_nothing_is_sent",
+        async |gh| {
+            use proofkin::approval_messages::ask;
+
+            let (mut f, profile, workiq) = AsksInTeams::signed_in(gh, false).await;
+            let links = ["https://github.com/acme/app/pull/7".to_owned()];
+            f.state["rules"].as_array_mut().unwrap().push(needs_e2e());
+            f.state["bossChecks"] = passed_checks(&["e2e"]);
+            let mut failed = passed_checks(&["e2e"]);
+            failed[0]["conclusion"] = json!("FAILURE");
+            let comment = json!([thread("open", "writer", "User")]);
+            for (key, value, why) in [
+                ("bossThreads", comment, "a review comment on it is open"),
+                ("bossChecks", failed, "not all its required checks passed"),
+                ("bossState", json!("MERGED"), "it is merged, not open"),
+                ("bossState", json!("CLOSED"), "it is closed, not open"),
+            ] {
+                let before = f.state[key].take();
+                f.state[key] = value;
+                f.save();
+                let shown = ask::preview(&profile, f.boss.peers(), &links)
+                    .await
+                    .unwrap();
+                assert_eq!((&shown.id, &shown.html), (&None, &None), "{shown:?}");
+                assert!(shown.not_ready[0].why.contains(why), "{shown:?}");
+                f.state[key] = before;
+            }
+            f.save();
+            let shown = ask::preview(&profile, f.boss.peers(), &links)
+                .await
+                .unwrap();
+            let id = shown.id.unwrap();
+            f.state["bossState"] = json!("MERGED");
+            f.save();
+            let ended = ask::confirm(&profile, f.boss.peers(), &id).await.unwrap();
+            let ended = ended.to_json();
+            assert_eq!(ended["state"], "changed", "{ended}");
+            let why = &ended["preview"]["not_ready"][0]["why"];
+            assert_eq!(why, "it is merged, not open", "{ended}");
+            assert!(teams_posts(workiq.path()).is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Connects acme/app in `folder` on `profile`'s own machine, for pull requests too.
+fn connects_app(profile: &Profile, folder: &Path) {
+    let (_, shares) = profile
+        .update_shares(|shares| {
+            shares.add_with("app", folder, Access::Full, BTreeMap::new(), true)?;
+            shares.set_pull_requests("app", true, false)
+        })
+        .unwrap();
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: shares.get("app").unwrap().path.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&profile.repos_path())
+    .unwrap();
+}
+
+/// #4783: `proofkin repo notify ask` without `--send` prints the message for a pull request that
+/// is ready, whom it asks and where, in JSON as the API does, and exits with 0. For one that
+/// isn't ready it says why and exits with 1. It posts nothing.
+#[test]
+fn repo_notify_ask_prints_the_message_and_what_isnt_ready_and_posts_nothing() {
+    with_fake_gh(
+        "repo_notify_ask_prints_the_message_and_what_isnt_ready_and_posts_nothing",
+        async |gh| {
+            use proofkin::approval_messages::ask;
+
+            let (mut f, profile, workiq) = AsksInTeams::signed_in(gh, false).await;
+            let link = "https://github.com/acme/app/pull/7";
+            connects_app(&profile, &f.clone);
+            let home = profile.dir.parent().unwrap().parent().unwrap();
+            let run = async |more: &[&str]| {
+                let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+                    .env_remove(proofkin::profile::MODEL_SHELL_VAR)
+                    .env("PROOFKIN_HOME", home)
+                    .env("PROOFKIN_SECRET_STORE", "file")
+                    .args(["repo", "notify", "ask", link, "--profile", "boss"])
+                    .args(more)
+                    .output()
+                    .await
+                    .unwrap();
+                let text = |bytes| String::from_utf8(bytes).unwrap();
+                (out.status.code(), text(out.stdout), text(out.stderr))
+            };
+            let preview = ask::preview(&profile, Vec::new(), &[link.to_owned()])
+                .await
+                .unwrap();
+            let (code, shown, error) = run(&[]).await;
+            assert_eq!(code, Some(0), "{shown} {error}");
+            let message = preview.text.clone().unwrap();
+            for part in [
+                message.trim_end(),
+                "One message in Payments/General as ",
+                &format!("  #7 ({link}): alice\n"),
+                "Nothing was sent. Add --send",
+            ] {
+                assert!(shown.contains(part), "{part}: {shown}");
+            }
+            let (code, shown, error) = run(&["--json"]).await;
+            assert_eq!(code, Some(0), "{shown} {error}");
+            let mut shown: Value = serde_json::from_str(&shown).unwrap();
+            let mut expected = json!(preview);
+            // Each preview has an id of its own.
+            assert!(shown["id"].take().is_string());
+            expected["id"].take();
+            assert_eq!(shown, expected);
+
+            f.state["bossState"] = json!("CLOSED");
+            f.save();
+            let (code, shown, error) = run(&[]).await;
+            assert_eq!(code, Some(1), "{shown} {error}");
+            let why = format!("Not ready, so left out:\n  #7 ({link}): it is closed, not open\n");
+            assert!(shown.contains(&why), "{shown}");
+            assert!(teams_posts(workiq.path()).is_empty());
+            f.shutdown().await;
+        },
+    );
+}
+
+/// #4783: with `--send`, the owner is asked with the whole message before them. Nothing is
+/// posted when they decline, or when the pull request changed while they read it, which is shown
+/// then. Once they agree, exactly what they saw is posted, once. So it is without a web UI, and
+/// through a running one, which alone knows a repository that only a peer has.
+#[test]
+fn repo_notify_ask_sends_exactly_what_the_owner_saw_once_they_agree() {
+    with_fake_gh(
+        "repo_notify_ask_sends_exactly_what_the_owner_saw_once_they_agree",
+        async |gh| {
+            use proofkin::approval_messages::{ask, command};
+
+            let (mut f, profile, workiq) = AsksInTeams::signed_in(gh, false).await;
+            let links = ["https://github.com/acme/app/pull/7".to_owned()];
+            connects_app(&profile, &f.clone);
+            let mut page = None;
+            for through_the_page in [false, true] {
+                if through_the_page {
+                    fs::remove_file(profile.repos_path()).unwrap();
+                    let unknown = command::run(&profile, &links, false, &mut |_| Ok(true)).await;
+                    let unknown = unknown.err().expect("no folder is known").to_string();
+                    assert!(unknown.contains("it isn't connected"), "{unknown}");
+                    let events = std::mem::replace(&mut f.boss_events, mpsc::unbounded_channel().1);
+                    let info = UiInfo {
+                        profile: profile.clone(),
+                        network: Network::Local,
+                        serving: false,
+                        access: Access::ReadOnly,
+                        workspace: profile.dir.clone(),
+                        providers: Vec::new(),
+                        accounts: Vec::new(),
+                        workers: None,
+                    };
+                    let at = "127.0.0.1:0".parse().unwrap();
+                    let started = ui::start(f.boss.clone(), events, info, None, at).await;
+                    page = Some(started.unwrap());
+                }
+                let running = ui::running_link(&profile).await.unwrap();
+                assert_eq!(running.is_some(), through_the_page);
+                let before = teams_posts(workiq.path());
+                let preview = ask::preview(&profile, f.boss.peers(), &links)
+                    .await
+                    .unwrap();
+                let (text, html) = (preview.text.unwrap(), preview.html.unwrap());
+
+                let mut asked = Vec::new();
+                let mut decline = |shown: &str| {
+                    asked.push(shown.to_owned());
+                    Ok(false)
+                };
+                let declined = command::run(&profile, &links, true, &mut decline).await;
+                let declined = declined.err().expect("it was declined").to_string();
+                assert_eq!(declined, "nothing was sent");
+                assert_eq!(asked.len(), 1);
+                assert!(asked[0].contains(text.trim_end()), "{}", asked[0]);
+                assert!(asked[0].contains("Payments/General"), "{}", asked[0]);
+
+                let open = f.state["bossState"].clone();
+                let mut meanwhile = |_: &str| {
+                    f.state["bossState"] = json!("MERGED");
+                    f.save();
+                    Ok(true)
+                };
+                let changed = command::run(&profile, &links, true, &mut meanwhile)
+                    .await
+                    .unwrap();
+                assert!(!changed.ok);
+                assert_eq!(changed.json["state"], "changed", "{}", changed.json);
+                let none_left = "Nothing was sent: none of its pull requests can be asked for";
+                assert!(changed.text.starts_with(none_left), "{}", changed.text);
+                let why = "it is merged, not open";
+                assert!(changed.text.contains(why), "{}", changed.text);
+                assert_eq!(teams_posts(workiq.path()), before);
+                f.state["bossState"] = open;
+                f.save();
+
+                let sent = command::run(&profile, &links, true, &mut |_| Ok(true))
+                    .await
+                    .unwrap();
+                assert!(sent.ok, "{}", sent.text);
+                assert_eq!(sent.json["state"], "sent", "{}", sent.json);
+                let posts = teams_posts(workiq.path());
+                assert_eq!(posts, [before, vec![html]].concat());
+            }
+            drop(page);
+            f.shutdown().await;
         },
     );
 }
