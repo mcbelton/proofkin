@@ -1363,11 +1363,16 @@ The rest follows these rules:
   in a path may be any name, so `C:\Users\$name\x` is refused if anything is in `C:\Users`. What
   a POSIX shell makes of a list in braces (`.{.,x}/y`), a variable's default (`${x:-..}/y`) or
   numbered characters (`$'\x2e\x2e/y'`) counts as the word it gives. A variable at a word's start
-  that the command doesn't set may be empty, so `$x/etc/passwd` counts as `/etc/passwd` too; one
-  that it sets from a command (`x=$(mktemp -d)`) counts as set. A
+  that the command doesn't surely set before it, in the same shell, may be empty, so
+  `$x/etc/passwd` counts as `/etc/passwd` too. An assignment that comes later, may be skipped
+  (`a && x=build; ...`), is in a branch, loop or subshell that has ended, or is only in a text
+  or a comment doesn't count; one from a command (`x=$(mktemp -d); ...`) does. In a POSIX shell
+  `$PWD` is set unless the command unsets it, and `$pwd` is a variable like any other. A
   file URL (`file:///etc/passwd`, `file:/etc/%70asswd`) counts as the path it names.
 - **A relative path counts from the folder the command is in.** After `cd`, `Push-Location` or
-  `Set-Location` to a plain folder of the workspace, `..` counts from there. Where Proofkin
+  `Set-Location` to a plain folder of the workspace, `..` counts from there. A POSIX shell has
+  only `cd`, `pushd` and `popd`, in lowercase, and its commands follow a link before a `..`
+  after it, so `link/../x` must stay in the workspace both by its text and that way. Where Proofkin
   can't follow the command, the path counts from the workspace's root and from each folder
   the command names, and must stay in the workspace from all of them. So it does after a
   command that may have moved the folder first (`mv ui u2; cd ui`) or changed what `cd` does

@@ -1114,5 +1114,143 @@
     "there": ["workspace/ui/x", "secret.txt"],
     "host": "any",
     "says": "is outside the workspace"
+  },
+  {
+    "why": "a POSIX shell's variable named like its working folder's, but not by case",
+    "command": "unset pwd; cat $pwd{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after the working folder's variable, which the command unsets",
+    "command": "unset PWD; cat $PWD{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd that a POSIX shell doesn't know by its case",
+    "command": "CD ui; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after PowerShell's name for cd in a POSIX shell",
+    "command": "sl ui; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "notes.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that the command sets only later",
+    "command": "cat $v{rooted}/outside/x; v=build",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable whose assignment may be skipped",
+    "command": "false && v=build; cat $v{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that one branch sets",
+    "command": "if false; then v=build; fi; cat $v{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable set for a loop that has ended",
+    "command": "for v in $(true); do :; done; cat $v{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that a subshell sets",
+    "command": "(v=build); v=build | true; v=build & cat $v{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable set only for the command that has it",
+    "command": "v=build cat $v{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that only a text, a comment and a here-document set",
+    "command": "echo \"$(echo \"; v=build; \")\" # ; v=build\ncat <<EOF\nv=build\nEOF\ncat $v{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that another shell sets",
+    "command": "v=build; bash -c 'cat $v{rooted}/outside/x'",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that PowerShell sets only later",
+    "command": "cat $v{rooted}\\outside\\x; $v = 'build'",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that a PowerShell block may set",
+    "command": "if ($false) { $v = 'build' }; cat $v{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that PowerShell sets in a text",
+    "command": "echo '; $v = 1'; cat $v{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a link, which a POSIX shell's command follows first",
+    "command": "cat link/../note.txt",
+    "shell": "bash",
+    "there": ["workspace/src/x", "outside/child/x", "outside/note.txt"],
+    "links": { "workspace/link": "outside/child" },
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a link that a wildcard finds",
+    "command": "cat l*/../note.txt",
+    "shell": "bash",
+    "there": ["workspace/src/x", "outside/child/x", "outside/note.txt"],
+    "links": { "workspace/link": "outside/child" },
+    "host": "any",
+    "says": "is outside the workspace"
   }
 ]

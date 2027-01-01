@@ -602,5 +602,55 @@
     "shell": "powershell",
     "there": ["workspace/ui/x", "workspace/notes.txt"],
     "host": "any"
+  },
+  {
+    "why": "a path after a variable set before it in a chain",
+    "command": "cd ui && d=build && ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["workspace/ui/x", "outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable set in the same branch",
+    "command": "if true; then\n  # the folder\n  export d=\"a b\"\n  ls \"$d{rooted}/outside\" 2>&1 | cat\nfi",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable set beside another",
+    "command": "a=1 d=${x:-build} > log.txt\nfor f in a b; do ls $d{rooted}/outside; done",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable that a script's shell sets",
+    "command": "bash -c 'd=build; ls $d{rooted}/outside'",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable of a PowerShell loop",
+    "command": "foreach ($d in 'a', 'b') {\n  ls $d{rooted}\\outside\n}",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a typed variable set in the same PowerShell block",
+    "command": "if ($true) { [string]$d = (git rev-parse HEAD) -replace 'x'; ls \"$d{rooted}\\outside\" }",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a link that stays in the workspace",
+    "command": "cat link/../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/src/deep/x", "workspace/src/notes.txt"],
+    "links": { "workspace/link": "workspace/src/deep" },
+    "host": "any"
   }
 ]

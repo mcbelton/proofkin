@@ -1413,6 +1413,14 @@ mod tests {
         assert_eq!(request("cd ui; cat ../notes.txt", "../notes.txt"), None);
         assert!(request("cat ../notes.txt", "../notes.txt").is_some());
         assert!(request("cd ui; cat ../../notes.txt", "../../notes.txt").is_some());
+        if cfg!(windows) {
+            // Slashes that a search looks for are no path, but the drive's root is one.
+            for slashes in ["//", "///"] {
+                let search = format!("Select-String '{slashes}' src\\main.rs");
+                assert_eq!(request(&search, slashes), None, "{search}");
+            }
+            assert!(request("Get-ChildItem /", "/").is_some());
+        }
 
         let mut url = cli_request(&hooks, tool, "echo https://example.com/x", &prefix, &[]);
         url["possibleUrls"] = json!([{ "url": "https://example.com/x" }]);
