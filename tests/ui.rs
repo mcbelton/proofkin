@@ -4505,6 +4505,7 @@ async fn indexed_evidence_runs(home: &std::path::Path, count: usize) -> (ChatPag
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             );
         }
@@ -4700,6 +4701,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         },
     )]
     .into_iter()
@@ -30484,6 +30486,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         pull: None,
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     };
     let states = std::collections::BTreeMap::from([("fix".to_owned(), state)]);
     let run = proofkin::runs::RunRecord::new("solo", "id", text, &plan, &states, 0);

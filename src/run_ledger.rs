@@ -2176,6 +2176,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 
@@ -2990,6 +2991,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         ledger.state("build", &built);
         // A pull request step's round, as its member posted it on the pull request.

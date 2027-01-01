@@ -896,9 +896,9 @@ fn findings_text(findings: &[&Finding]) -> String {
         .join("\n")
 }
 
-/// A review the boss recorded: one a peer it asked posted with the pull request author's own
-/// account (#4770). It tells that review's comments from the author's other ones, Proofkin's
-/// replies among them, which the login can't, nor a line in them that anyone can write.
+/// A review the boss recorded: one a peer it asked posted (#4770). It tells that review's comments
+/// from others by the same account, which may be the pull request author's: Proofkin's replies
+/// among them, which the login can't, nor a line in them that anyone can write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostedReview {
     /// The review's ID on GitHub.
@@ -1852,7 +1852,6 @@ impl ProfileReviewer {
                 peer,
                 name: String::new(),
                 offer: None,
-                by_author: false,
                 by_worker: false,
                 answer: answer.clone(),
             };
@@ -2162,7 +2161,6 @@ mod tests {
             peer: iroh::SecretKey::generate().public(),
             name: String::new(),
             offer: None,
-            by_author: false,
             by_worker: false,
             answer,
         }

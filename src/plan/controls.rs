@@ -2343,6 +2343,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         states.insert("lint".into(), done);
         states.insert("docs".into(), on("w3", attempt(1)));

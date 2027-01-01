@@ -357,6 +357,7 @@ fn answer_ends(alice: &Alice, web: &WebUi, n: usize, text: &str, files: &[&str],
         pull: None,
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     };
     plan_ends(alice, web, n, state);
 }
@@ -1392,6 +1393,7 @@ async fn a_status_question_on_a_fix_answers_its_checks_and_release_and_says_what
         }),
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     };
     let states = BTreeMap::from([
         ("fix".to_owned(), done(None)),

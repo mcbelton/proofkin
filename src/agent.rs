@@ -1381,14 +1381,13 @@ struct PullAsks {
     approval_sent: Mutex<crate::pulls::approval_need::ApprovalReport>,
     /// The events its requester's forward hears for it (#2803).
     relay: pull_requests::Relay,
-    /// The reviews its requester says a peer posted with the pull request author's account
-    /// (#4770).
+    /// The reviews its requester says the peers it asked posted (#4770).
     peer_reviews: Mutex<Vec<crate::pulls::peer_review::PostedReview>>,
     /// The peers its requester says check the fixes of their own findings (#4770).
     fix_checkers: Mutex<Vec<crate::pulls::peer_review::FixChecker>>,
 }
 
-/// The most reviews by peers with its author's account that a pull request step keeps.
+/// The most reviews by peers that a pull request step keeps.
 const MAX_PEER_REVIEWS: usize = 200;
 
 impl PullAsks {
@@ -3003,8 +3002,8 @@ impl Agent {
     }
 
     /// Tells the connected peer named `peer` which reviews of the pull request it follows as
-    /// task `task_id` were posted with its author's account by a peer this agent asked (#4770),
-    /// and which peers check the fixes of their findings. False if it isn't connected.
+    /// task `task_id` were posted by the peers this agent asked (#4770), and which of them check
+    /// the fixes of their findings. False if it isn't connected.
     pub(crate) fn say_peer_reviews(
         &self,
         peer: &str,

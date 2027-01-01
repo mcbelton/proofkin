@@ -177,7 +177,7 @@ pub(super) async fn carry_update(
     let records = ReviewRecords::of(profile);
     let carried = async {
         if records.went_on(&ready.url, &ready.head)?
-            && let Some(to) = creds.updated_head(slug, ready).await?
+            && let Some(to) = creds.updated_head(profile, slug, ready).await?
         {
             records.carry_went_on(&ready.url, &ready.head, &to, now_ms())?;
         }
@@ -340,7 +340,6 @@ pub(super) mod tests {
             peer: iroh::SecretKey::generate().public(),
             name: "ada".into(),
             offer: None,
-            by_author: false,
             by_worker: false,
             answer: ReviewAnswer {
                 url: Some(format!("{pull}#pullrequestreview-5")),

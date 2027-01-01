@@ -71,9 +71,10 @@ use super::upgrade_rounds::{
     unnoted, waited,
 };
 use super::{
-    AvailabilityStep, DEFAULT_CHANGE_ROUNDS, Fallback, KeptWork, Plan, Recipients, RunContext,
-    SentStep, SentWork, SquadStore, Step, StepRoute, StepState, Target, WorkLog, ancestors,
-    merge_queue, merges, notices, peer_approvals, peer_reviews, save_knowledge, work_context,
+    AvailabilityStep, DEFAULT_CHANGE_ROUNDS, Fallback, KeptWork, Maker, Plan, Recipients,
+    RunContext, SentStep, SentWork, SquadStore, Step, StepRoute, StepState, Target, WorkLog,
+    ancestors, merge_queue, merges, notices, peer_approvals, peer_reviews, save_knowledge,
+    work_context,
 };
 use crate::agent::{Agent, Delivered, PeerGone, PeerInfo, PeerPaused, RunSection};
 use crate::check_history::CheckHistory;
@@ -492,10 +493,25 @@ impl Handoff {
     }
 }
 
+/// `peer`, which did the work of `delivered`: by the endpoint ID that signed it, else by the one
+/// it has on the allowlist now.
+fn maker_of(agent: &Agent, peer: &str, delivered: &Delivered) -> Maker {
+    let mut maker = Maker::of(peer, delivered.evidence.as_ref(), delivered.verified);
+    if maker.id.is_none() {
+        maker.id = agent.trusted().get_by_name(peer).map(|known| known.id);
+    }
+    maker
+}
+
 /// What `step` did on a peer before its provider's sign-in failed there (#4476), for the member
 /// it goes to next: only signed work the next one can go on from. Files still in conflict
 /// aren't, and a step that merges its sources' work starts again from them.
-fn work_before_sign_out(step: &Step, result: &Result<Delivered>) -> Option<KeptWork> {
+fn work_before_sign_out(
+    agent: &Agent,
+    step: &Step,
+    peer: &str,
+    result: &Result<Delivered>,
+) -> Option<KeptWork> {
     let delivered = result
         .as_ref()
         .ok()
@@ -506,6 +522,7 @@ fn work_before_sign_out(step: &Step, result: &Result<Delivered>) -> Option<KeptW
     let in_conflict = merged.is_some_and(|merged| !merged.conflicts.is_empty())
         || patch.lines().any(|line| line.starts_with("+<<<<<<< "));
     (!in_conflict && !step.fans_in()).then(|| KeptWork {
+        by: maker_of(agent, peer, delivered),
         patch: Some(patch.clone()),
         labels: evidence_labels(evidence),
     })
@@ -1526,7 +1543,7 @@ pub(crate) async fn run_plan_reporting(
     let mut restarts: Box<Restarts> = Box::default();
     let mut merges = Box::<merges::Merges>::default();
     // Peers that review pull requests for this agent review the plan's (#1127).
-    let mut peer_reviewing = Box::<peer_reviews::PeerReviews>::default();
+    let mut peer_reviewing = Box::new(peer_reviews::PeerReviews::of(&ctx.resume));
     // Peers that approve pull requests for this agent approve the plan's (#1128).
     let mut peer_approving = Box::<peer_approvals::PeerApprovals>::default();
     // What its pull requests wait for someone else's approval for, for messages to code owners.
@@ -1987,6 +2004,7 @@ pub(crate) async fn run_plan_reporting(
                         reviewed_declines: BTreeMap::new(),
                         built_on: None,
                         repo: None,
+                        handed_on_by: peer_reviewing.handed_on_by(&id),
                         work: SentWork::PullWatch,
                     });
                     let watching = match &step.target {
@@ -2395,6 +2413,7 @@ pub(crate) async fn run_plan_reporting(
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
                                         repo: None,
+                                        handed_on_by: Vec::new(),
                                         work: SentWork::Approval {
                                             title: title.clone(),
                                             text: text.clone(),
@@ -2523,6 +2542,7 @@ pub(crate) async fn run_plan_reporting(
                                         reviewed_declines: BTreeMap::new(),
                                         built_on: None,
                                         repo: None,
+                                        handed_on_by: Vec::new(),
                                         work: SentWork::Changes,
                                     },
                                 );
@@ -3403,6 +3423,7 @@ pub(crate) async fn run_plan_reporting(
                             started_from = None;
                             patch_from = Some(step.id.clone());
                             goes_on = true;
+                            peer_reviewing.goes_on_from(&step.id, rework.made_by.clone());
                         }
                         task.patch = rework.patch.clone().or(task.patch.take());
                         task.prompt = format!("{}\n\n{}", task.prompt, rework_text(rework));
@@ -3420,6 +3441,8 @@ pub(crate) async fn run_plan_reporting(
                         patch_from = Some(step.id.clone());
                         goes_on = true;
                         again = Some(card);
+                        let makers = holder_waits.remakes.makers(&step.id);
+                        peer_reviewing.goes_on_from(&step.id, makers);
                     }
                     let route = routes.get(&step.id);
                     let handoff = route.and_then(|route| route.handoff.clone());
@@ -3437,6 +3460,7 @@ pub(crate) async fn run_plan_reporting(
                             started_from = None;
                             patch_from = Some(step.id.clone());
                             goes_on = true;
+                            peer_reviewing.goes_on_from(&step.id, vec![kept.by.clone()]);
                         }
                         task.patch = kept.patch.clone().or(task.patch.take());
                     }
@@ -3765,6 +3789,7 @@ pub(crate) async fn run_plan_reporting(
                             reviewed_declines: BTreeMap::new(),
                             built_on: built_on.get(&step.id).cloned(),
                             repo: worked_in,
+                            handed_on_by: peer_reviewing.handed_on_by(&step.id),
                             work: SentWork::Task {
                                 task: Box::new(task),
                                 origin: Some(origin),
@@ -4682,7 +4707,7 @@ pub(crate) async fn run_plan_reporting(
                     if refusal.sign_in {
                         let route = routes.entry(id.clone()).or_default();
                         route.signed_out.insert(peer.clone());
-                        if let Some(kept) = work_before_sign_out(step, &result) {
+                        if let Some(kept) = work_before_sign_out(agent, step, &peer, &result) {
                             route.kept = Some(kept);
                             if route.handoff.is_none() {
                                 route.signed_out_handoff = true;
@@ -4876,6 +4901,7 @@ pub(crate) async fn run_plan_reporting(
                     route.tried.insert(peer.clone());
                     if let StepMove::Stopped { result, .. } = &movement {
                         route.kept = Some(KeptWork {
+                            by: maker_of(agent, &peer, result),
                             patch: result.patch.clone(),
                             labels: result
                                 .evidence
@@ -5025,6 +5051,7 @@ pub(crate) async fn run_plan_reporting(
                                         previous_answer: answer,
                                         found: Vec::new(),
                                         built_on: states[step_id].built_on().cloned(),
+                                        made_by: states[step_id].makers(),
                                     };
                                     reworks.insert(step_id.clone(), rework);
                                 }
@@ -5158,6 +5185,8 @@ pub(crate) async fn run_plan_reporting(
                 let state = state.built_on_with(built_on.get(&id).cloned());
                 // And the repository it worked in, for a pull request's description (#4643).
                 let state = state.worked_in(step_repos.get(&id).cloned().flatten());
+                // And whose kept work it went on from, whose reviews open no merge of it (#4770).
+                let state = state.with_handed_on_by(peer_reviewing.handed_on_by(&id));
                 // Made again from its kept work, it ends as it did before unless it is done:
                 // its pull request step fails, saying why (#2176).
                 let (state, failed) = holder_waits.remakes.ended(&id, state);
@@ -6160,6 +6189,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let mut states = BTreeMap::from([
@@ -6228,6 +6258,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 

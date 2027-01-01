@@ -39,9 +39,6 @@ pub(crate) struct ReviewRecord {
     /// What the reviewer offered when it was asked. Only a boss keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<ReviewerInfo>,
-    /// Whether it signs in with the account that opened the pull request. Only a boss keeps it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub by_author: bool,
     /// Whether it did work of the pull request. Only a boss keeps it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_worker: bool,
@@ -488,7 +485,6 @@ mod tests {
             peer: iroh::SecretKey::from_bytes(&[7; 32]).public(),
             name: "ada".into(),
             offer: None,
-            by_author: false,
             by_worker: false,
             answer: ReviewAnswer {
                 outcome: ReviewOutcome::Commented,

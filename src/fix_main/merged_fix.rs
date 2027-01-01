@@ -351,6 +351,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         );
         assert_eq!(read(), Some(vec![(43, url.to_owned())]));
@@ -380,6 +381,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             let ship = match merged {
                 Some(n) => done(format!("Pull request #{n} was merged: {}", pull(n).1)),

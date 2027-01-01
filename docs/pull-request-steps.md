@@ -742,8 +742,10 @@ ship after ok pr @alice:shop
     Once its owner gives it another engine, the boss asks it about the same head again;
   - nor does a review posted with another account than the one the peer offered when it was asked;
   - nor does a review by an agent that did the work, in this step or an earlier one whose work
-    the pull request has, one of an earlier run that `base=` names included. It is posted, but the
-    merge waits as when no peer can review, and the card says `only the agent that did the work can
+    the pull request has, one of an earlier run that `base=` names included. An agent that
+    stopped, and whose kept work another went on from, did that work too, also when it stopped
+    before the pull request opened. The review is posted, but the merge waits as when no peer can
+    review, and the card says `only the agent that did the work can
     review it`. The boss's profile keeps those agents in its `peer-reviews.json` and never takes
     one out, so this holds after the step moved to another worker and after the boss restarts;
   - nor does a review that read only a part of a long diff. It names the first files it didn't
@@ -763,9 +765,10 @@ ship after ok pr @alice:shop
     peer doesn't use it up. While no peer can take the request, as when the one asked lost its
     connection before it took it, the limit counts from the ask. It starts again for each new
     head, except one that only merged the base branch into a head the boss went on with at the
-    limit: that one waits for no review either. This needs this release on the step's peer where
-    that one made the merge, and isn't so in Azure Repos. A head that comes back after another
-    one waits anew too;
+    limit: that one waits for no review either. Where GitHub made the merge, the boss makes it
+    again in its own clone, and a head that holds anything else waits. This needs this release on
+    the step's peer where that one made the merge, and isn't so in Azure Repos. A head that comes
+    back after another one waits anew too;
   - at the limit the boss goes on, and the card says so and why, e.g. `the boss went on without a
     worker's review of this head: ada took it and posted none in 60 minutes`;
   - the limit ends only the wait for the review. While a review thread from someone with write
@@ -814,6 +817,9 @@ ship after ok pr @alice:shop
   `lib::plan::merges::a_merge_held_for_a_change_without_a_thread_needs_a_person`,
   `lib::plan::merges::the_hosts_update_of_a_head_the_boss_went_on_with_starts_no_new_wait`,
   `lib::github::pull_requests::the_updated_head_is_only_a_merge_on_the_head_it_was_asked_at`,
+  `lib::github::git::only_a_clean_merge_of_the_base_branch_is_githubs_update`,
+  `lib::plan::peer_reviews::the_worker_is_told_of_a_review_by_an_account_that_isnt_the_authors`,
+  `lib::plan::peer_reviews::an_agent_whose_work_was_handed_on_before_the_pull_request_opened_did_work_of_it`,
   `lib::repo_settings::a_repositorys_file_an_older_version_wrote_leaves_the_review_setting_on`,
   `pull_reviews::without_the_setting_a_merge_doesnt_wait_for_a_review` and
   `ui::merging_after_a_review_round_trips_between_the_web_ui_and_the_cli`.

@@ -1080,6 +1080,7 @@ impl RunRecord {
                 pull: _,
                 built_on: _,
                 repo: _,
+                handed_on_by: _,
             } = &s.state
             else {
                 return None;
@@ -1976,6 +1977,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 
@@ -2294,6 +2296,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         }
 
@@ -2329,6 +2332,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         }
 
@@ -2985,6 +2989,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         states.insert("ask".to_owned(), answer);
         states.insert("notes".to_owned(), done("written", None, false));

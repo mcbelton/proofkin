@@ -31,6 +31,7 @@ use crate::github::{
     BatchBuild, BranchUpdate, CloneUpdate, GithubCredentials, JobRerun, LabeledChecks,
     PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
+use crate::profile::Profile;
 use crate::protocol::ReadyPullRequest;
 use crate::repo_account::{Cli, RepoHost};
 use crate::tracker::Api;
@@ -3642,9 +3643,15 @@ pub(crate) trait MergeHost: Send + Sync {
     ) -> Result<BranchUpdate>;
 
     /// The head that [`Self::update_branch`] just gave the pull request `ready` of repository
-    /// `slug`: only the base branch merged into the ready head. None where the host doesn't say,
-    /// or the pull request has another head.
-    async fn updated_head(&self, _slug: &str, _ready: &ReadyPullRequest) -> Result<Option<String>> {
+    /// `slug`: only the base branch merged into the ready head, as git's own merge in the clone
+    /// that `profile` links confirms. None where the host doesn't say, no clone is linked, or the
+    /// pull request has another head.
+    async fn updated_head(
+        &self,
+        _profile: &Profile,
+        _slug: &str,
+        _ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
         Ok(None)
     }
 
@@ -3873,9 +3880,22 @@ impl MergeHost for GithubCredentials {
         self.update_plan_pull_branch(host, slug, ready).await
     }
 
-    async fn updated_head(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
+    async fn updated_head(
+        &self,
+        profile: &Profile,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
+        let Some(repo) = crate::repo_settings::linked(profile, &self.host, slug)? else {
+            return Ok(None);
+        };
         let api = crate::tracker::GhApi::new(self.clone());
-        crate::github::updated_head(&api, slug, ready.number, &ready.head).await
+        let updated = crate::github::updated_head(&api, slug, ready.number, &ready.head).await?;
+        let Some(updated) = updated else {
+            return Ok(None);
+        };
+        let only_base = self.only_merged_base(&repo, &ready.head, &updated).await?;
+        Ok(only_base.then_some(updated.head))
     }
 
     async fn check_unattended(

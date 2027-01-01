@@ -725,6 +725,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         (id.to_owned(), state)
     }
@@ -1461,6 +1462,7 @@ mod tests {
                     pull,
                     built_on,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
                 other => panic!("not done: {other:?}"),
             }
@@ -1570,6 +1572,7 @@ mod tests {
             previous_answer: None,
             found: Vec::new(),
             built_on: states["docs"].built_on().cloned(),
+            made_by: Vec::new(),
         };
         let resumed = Resume {
             finished: ["core", "tests"]

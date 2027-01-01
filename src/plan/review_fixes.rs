@@ -532,6 +532,7 @@ pub(super) fn fix_round<'a>(
                 previous_answer: None,
                 found: vec![found.clone()],
                 built_on: done.built_on().cloned(),
+                made_by: done.makers(),
             };
             Some((fixer.id.clone(), rework))
         })
@@ -633,6 +634,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 

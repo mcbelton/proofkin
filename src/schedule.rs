@@ -1337,6 +1337,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let skipped = StepState::Skipped {
             reason: "not needed".into(),
@@ -1453,6 +1454,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let mut old = Schedule::new("smoke", "every 1h", "check @worker Check", "").unwrap();
         let ran_unix = old.created_unix;

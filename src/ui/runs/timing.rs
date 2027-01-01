@@ -163,6 +163,7 @@ fn signed_step(boss: &Agent, peer: &crate::test_peers::TestPeer, n: usize) -> St
         pull: None,
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     }
 }
 

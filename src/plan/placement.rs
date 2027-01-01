@@ -1515,6 +1515,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         )]);
         let history = CheckHistory::default();
@@ -1742,6 +1743,7 @@ mod tests {
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
@@ -2497,6 +2499,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states = BTreeMap::from([
             ("docs".to_owned(), done()),
@@ -3222,6 +3225,7 @@ mod tests {
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),

@@ -1618,6 +1618,7 @@ mod tests {
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             ),
             (
@@ -2007,6 +2008,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states = BTreeMap::from([
             (build.id.clone(), done("RAW-BUILD-OUTPUT", Some(model))),
@@ -2098,6 +2100,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states = BTreeMap::from([
             ("build".to_owned(), done("RAW-BUILD-OUTPUT")),

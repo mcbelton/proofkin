@@ -440,11 +440,11 @@ pub enum Message {
         /// The failure it is about, as [`RoundSignIn::at`] says: a later one still waits.
         at: u64,
     },
-    /// The reviews that peers the boss asked posted with the account that opened this pull
-    /// request step's pull request (#4770), as the boss recorded them: the step's rounds act on
-    /// their comments as on another reviewer's. Also the peers that check the fixes of their own
-    /// findings, whose threads its rounds leave to them. Sent again now and then, each time all
-    /// of them. Older peers ignore it.
+    /// The reviews that peers the boss asked posted on this pull request step's pull request
+    /// (#4770), as the boss recorded them: the step's rounds act on their comments as on another
+    /// reviewer's. Also the peers that check the fixes of their own findings, whose threads its
+    /// rounds leave to them. Sent again now and then, each time all of them. Older peers ignore
+    /// it.
     PullPeerReviews {
         task_id: u64,
         reviews: Vec<crate::pulls::peer_review::PostedReview>,

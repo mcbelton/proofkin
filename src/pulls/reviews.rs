@@ -202,12 +202,12 @@ impl ReviewThreads {
         signed_grants(&self.grants, pull, workers)
     }
 
-    /// Takes the comments of the reviews in `posted` as a reviewer's, though the pull request's
-    /// author wrote them (#4770): the boss asked a peer that signs in with that account for each,
-    /// and recorded it. Nothing else tells them from the author's other comments, Proofkin's own
-    /// replies among them: anyone can write the line that names the agent. So a thread that one of
-    /// these reviews opened counts though its account can't write to the repository. Call it
-    /// before [`Self::hold_others`], which then holds none of them.
+    /// Takes the comments of the reviews in `posted` as a reviewer's (#4770): the boss asked a peer
+    /// for each, and recorded it. Where the peer signs in with the account of the pull request's
+    /// author, nothing else tells them from the author's other comments, Proofkin's own replies
+    /// among them: anyone can write the line that names the agent. A thread that one of these
+    /// reviews opened counts though its account can't write to the repository. Call it before
+    /// [`Self::hold_others`], which then holds none of them.
     pub(crate) fn note_peer_reviews(&mut self, posted: &[PostedReview]) {
         if posted.is_empty() {
             return;
@@ -1182,8 +1182,8 @@ pub(crate) struct ReviewComment {
     /// The review it came with, when read. Not part of what it is either.
     #[serde(default, skip_serializing)]
     pull_request_review: Option<ReviewLink>,
-    /// Whether the boss recorded that review as a peer's that uses the pull request author's
-    /// account (see [`ReviewThreads::note_peer_reviews`]).
+    /// Whether the boss recorded that review as a peer's (see
+    /// [`ReviewThreads::note_peer_reviews`]).
     #[serde(skip)]
     by_peer: bool,
 }

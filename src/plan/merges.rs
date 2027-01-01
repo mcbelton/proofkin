@@ -6769,6 +6769,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let plan = Plan::parse(text).unwrap();
         let states = BTreeMap::from([("ship".to_owned(), ship)]);
@@ -6904,6 +6905,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let mut states: BTreeMap<String, StepState> = plan
@@ -6993,6 +6995,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         states.insert("along".into(), approval);
         send_approved(&approvals, &plan, &states);
@@ -7030,6 +7033,7 @@ mod tests {
                 reviewed_declines: BTreeMap::new(),
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
                 work: SentWork::PullWatch,
             };
             let pull = Pull {
@@ -7676,6 +7680,7 @@ mod tests {
 
         async fn updated_head(
             &self,
+            _profile: &Profile,
             _slug: &str,
             ready: &ReadyPullRequest,
         ) -> Result<Option<String>> {

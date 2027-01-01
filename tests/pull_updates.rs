@@ -1662,6 +1662,7 @@ impl StoppedPull<'_> {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         );
         let mut approval = Evidence::new(
@@ -1686,6 +1687,7 @@ impl StoppedPull<'_> {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         );
         (text, plan, ctx)
@@ -2304,6 +2306,7 @@ impl StoppedPull<'_> {
                 },
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         );
         let moves = ctx.moves.clone();
@@ -3241,6 +3244,7 @@ impl StoppedPull<'_> {
                     pull,
                     built_on: _,
                     repo: _,
+                    handed_on_by: _,
                 } = ship
                 else {
                     panic!("expected a merge; got {ship:?}");
@@ -5751,6 +5755,7 @@ async fn run_case(gh: &Path, case: Case) {
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             ),
             (
@@ -6686,6 +6691,7 @@ if (fs.readFileSync('README.md', 'utf8').startsWith('ours')
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             let verdict = |opening| {
                 let states = std::collections::BTreeMap::from([

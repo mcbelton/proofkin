@@ -1050,6 +1050,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         // A worker's memory put labeled knowledge in its task: its signed evidence says so.
         let mut labeled = evidence(None);
@@ -1439,6 +1440,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         resumed.update("api", &work());
         resumed.update("ui", &running("worker"));
@@ -1702,6 +1704,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             resumed.update("api", &work);
             resumed.update("ship", &pull);
@@ -1757,6 +1760,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let held = HashSet::new();
         let holds = |id: &str| {

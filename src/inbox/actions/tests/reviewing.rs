@@ -159,6 +159,7 @@ fn review_ends(alice: &Alice, web: &WebUi, n: usize, output: &str) {
         pull: None,
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     };
     plan_ends(alice, web, n, state);
 }

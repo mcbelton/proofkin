@@ -2438,6 +2438,7 @@ impl Fixture {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 
@@ -2529,6 +2530,7 @@ fn no_claims_runs_report_passing_merged_pr_checks_or_warn() {
                         pull: None,
                         built_on: None,
                         repo: None,
+                        handed_on_by: Vec::new(),
                     },
                 )]);
                 let mut earlier = RunRecord::new(
@@ -7391,6 +7393,7 @@ fn the_owners_resume_keeps_a_merge_hold_until_released_from_the_new_runs_card() 
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             )]);
             let mut earlier = RunRecord::new(
@@ -7565,6 +7568,7 @@ fn a_hold_released_in_a_resumed_run_stays_released_when_it_is_resumed_again() {
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             )]);
             let mut earlier = RunRecord::new(

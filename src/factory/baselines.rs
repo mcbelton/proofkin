@@ -630,6 +630,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states = BTreeMap::from([
             ("a".to_owned(), done.clone()),
@@ -745,6 +746,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states = BTreeMap::from([("a".to_owned(), done)]);
         let mut record = RunRecord::new("me", "id", text, &plan, &states, T / 1000);
@@ -812,6 +814,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let failed = StepState::Failed {
             peer: Some("x".into()),

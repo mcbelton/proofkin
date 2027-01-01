@@ -1159,6 +1159,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let w = |name: &str| Target::Peer(name.into());
         let mut states = BTreeMap::new();
@@ -1287,6 +1288,7 @@ mod tests {
         assert_eq!(pick(own, &plain, None).unwrap().peer.name, "w1");
         let kept = |patch: Option<&str>| StepRoute {
             kept: Some(KeptWork {
+                by: crate::plan::Maker::of("w1", None, false),
                 patch: patch.map(Into::into),
                 labels: Vec::new(),
             }),

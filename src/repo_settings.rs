@@ -512,14 +512,22 @@ pub const UNREADABLE: &str = "merges and sign-offs: owner, as the repositories' 
 /// the head, and how long they wait for it (#4770). One that isn't linked to `profile` has no
 /// setting: its merges don't wait.
 pub fn merge_after_review(profile: &Profile, host: &str, slug: &str) -> Result<MergeAfterReview> {
+    linked(profile, host, slug)?.map_or_else(
+        || Ok(MergeAfterReview::default()),
+        |repo| MergeAfterReview::read(profile, &repo),
+    )
+}
+
+/// Repository `slug` on `host` as `profile` links it, the first of its folders.
+pub(crate) fn linked(
+    profile: &Profile,
+    host: &str,
+    slug: &str,
+) -> Result<Option<crate::github::Repo>> {
     let linked = crate::github::RepoStore::load(&profile.repos_path())?.repos;
-    linked
-        .iter()
-        .find(|l| l.host.eq_ignore_ascii_case(host) && l.slug.eq_ignore_ascii_case(slug))
-        .map_or_else(
-            || Ok(MergeAfterReview::default()),
-            |repo| MergeAfterReview::read(profile, repo),
-        )
+    Ok(linked
+        .into_iter()
+        .find(|l| l.host.eq_ignore_ascii_case(host) && l.slug.eq_ignore_ascii_case(slug)))
 }
 
 #[cfg(test)]

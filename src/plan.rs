@@ -1728,6 +1728,10 @@ pub enum StepState {
         /// None where it isn't known, as in runs from before it was kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<crate::project::StepRepo>,
+        /// The agents whose kept work it went on from, `peer` not among them unless it came back
+        /// (#4770): its work holds theirs. Empty in runs from before it was kept.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        handed_on_by: Vec<Maker>,
     },
     Failed {
         peer: Option<String>,
@@ -1759,6 +1763,25 @@ pub enum StepState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
     },
+}
+
+/// An agent that did work of a step: its name then, and its endpoint ID if known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Maker {
+    pub peer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<EndpointId>,
+}
+
+impl Maker {
+    /// `peer`, by the endpoint ID that signed `evidence` where that is `verified`.
+    fn of(peer: &str, evidence: Option<&Evidence>, verified: bool) -> Self {
+        let signed = evidence.filter(|_| verified);
+        Self {
+            peer: peer.to_owned(),
+            id: signed.and_then(|evidence| evidence.signer_id.parse().ok()),
+        }
+    }
 }
 
 /// The pull request a pull request step ended with, as the boss followed it (#2468): kept in
@@ -1910,6 +1933,33 @@ impl StepState {
         self
     }
 
+    /// The agents whose work a done step's result holds: the one that finished it, and those
+    /// whose kept work it went on from (see [`StepState::Done::handed_on_by`]).
+    pub(crate) fn makers(&self) -> Vec<Maker> {
+        let StepState::Done {
+            peer,
+            evidence,
+            verified,
+            handed_on_by,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut makers = handed_on_by.clone();
+        makers.push(Maker::of(peer, evidence.as_ref(), *verified));
+        makers
+    }
+
+    /// The state with `makers` as the agents whose kept work its step went on from: only a done
+    /// step keeps them.
+    fn with_handed_on_by(mut self, makers: Vec<Maker>) -> Self {
+        if let StepState::Done { handed_on_by, .. } = &mut self {
+            *handed_on_by = makers;
+        }
+        self
+    }
+
     /// The step's state from what `peer` sent back. Evidence that isn't signed by
     /// `peer`, or a result that says it succeeded without the evidence its requested
     /// checks or sign-off need, fails the step.
@@ -1933,6 +1983,7 @@ impl StepState {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
         }
         let machine_stop = if problem.is_none()
@@ -2189,6 +2240,10 @@ pub struct SentStep {
     /// after a restart keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<crate::project::StepRepo>,
+    /// The agents whose kept work it goes on from (see [`StepState::Done::handed_on_by`]): a
+    /// step that goes on after a restart keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_on_by: Vec<Maker>,
     #[serde(flatten)]
     pub work: SentWork,
 }
@@ -2371,6 +2426,8 @@ pub fn notices(profile: &crate::profile::Profile, plan: &Plan) -> Option<Arc<Not
 }
 
 struct KeptWork {
+    /// Who did it.
+    by: Maker,
     patch: Option<String>,
     labels: Vec<String>,
 }
@@ -2455,6 +2512,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states: BTreeMap<String, StepState> = [
             ("design".to_owned(), done(true)),
@@ -2909,6 +2967,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states: BTreeMap<String, StepState> = [
             ("a".to_owned(), done("Bands are fixed.")),
@@ -2957,6 +3016,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         )]
         .into();

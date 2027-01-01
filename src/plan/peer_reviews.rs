@@ -5,8 +5,8 @@
 //! review rounds' limit.
 //!
 //! A peer whose account opened the pull request (#4770) is only asked itself: GitHub takes no
-//! review request for the author. The boss records each review such a peer posts, and tells the
-//! step's worker, whose rounds then act on its comments as on another reviewer's.
+//! review request for the author. The boss records each review a peer posts, whatever its account,
+//! and tells the step's worker, whose rounds then act on its comments as on another reviewer's.
 //!
 //! A peer that reviewed the pull request checks the fixes of its own findings (#4770): it is
 //! asked about each new head once, for what changed since the head it reviewed, and resolves its
@@ -29,8 +29,8 @@ use iroh::EndpointId;
 use tokio::task::JoinSet;
 
 use super::boss_hub::{BossHub, boss_hub};
-use super::finished_runs::{base_makers, maker};
-use super::{Plan, RunContext, SquadStore, Step, StepState, ancestors};
+use super::finished_runs::base_makers;
+use super::{Maker, Plan, Resume, RunContext, SquadStore, Step, StepState, ancestors};
 use crate::agent::{Agent, JudgedOffers};
 use crate::github::{Repeat, retry_transient};
 use crate::profile::Profile;
@@ -229,8 +229,6 @@ pub(super) struct Prepared {
     ask: Option<ReviewAsk>,
     reviewers: Vec<Chosen>,
     skipped: Vec<(String, String)>,
-    /// The login that opened the pull request, where GitHub says it.
-    author: Option<String>,
 }
 
 /// Whether `login` is the pull request's `author`.
@@ -370,10 +368,9 @@ impl StepReviews {
         !self.is_over(check) && !self.waited_for.contains(&check.peer)
     }
 
-    /// The reviews posted with the pull request author's account.
-    fn by_author(&self) -> Vec<PostedReview> {
+    /// The reviews its peers posted on GitHub, whatever their accounts may do there.
+    fn posted(&self) -> Vec<PostedReview> {
         (self.records.iter())
-            .filter(|record| record.by_author)
             .filter_map(ReviewRecord::posted)
             .collect()
     }
@@ -450,7 +447,7 @@ impl StepReviews {
     /// before.
     fn worked(&mut self, agent: &Agent, profile: &Profile, makers: Vec<Maker>) {
         let trust = agent.trusted();
-        for (name, id) in makers {
+        for Maker { peer: name, id } in makers {
             let id = id.or_else(|| trust.get_by_name(&name).map(|peer| peer.id));
             if let Some(id) = id.filter(|id| !self.worker_ids.contains(id)) {
                 self.worker_ids.push(id);
@@ -599,10 +596,8 @@ impl StepReviews {
 
     /// Remembers `answer` to `chosen`'s ask, if it posted a review.
     fn remember(&mut self, profile: &Profile, chosen: Chosen, answer: ReviewAnswer) {
-        let author = self.prepared.as_ref().and_then(|p| p.author.as_deref());
         let record = ReviewRecord {
             pull: self.pull.url.clone(),
-            by_author: is_author(author, &chosen.info.login),
             by_worker: self.worker_ids.contains(&chosen.id) || self.is_worker(&chosen.name),
             peer: chosen.id,
             name: chosen.name,
@@ -682,17 +677,47 @@ pub(super) struct PeerReviews {
     /// When it last looked at the reviews its merges wait for, and whether one still does.
     looked: Option<Instant>,
     waits: bool,
+    /// The agents whose kept work each step of the run went on from, by step: one that stopped
+    /// before the pull request opened did work of it too.
+    handed_on_by: HashMap<String, Vec<Maker>>,
 }
 
 impl PeerReviews {
-    /// Tells `worker`, which runs step `step` as task `task`, which reviews were posted with
-    /// its pull request author's account, and which peers check the fixes of their findings:
-    /// once that changes or it is a new worker, and again after a while.
+    /// Those of a run that goes on as `resume` says.
+    pub(super) fn of(resume: &Resume) -> Self {
+        let sent = resume.sent.iter();
+        Self {
+            handed_on_by: sent
+                .map(|(step, sent)| (step.clone(), sent.handed_on_by.clone()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Step `step` goes on from kept work that `makers` did. They stay its makers however it
+    /// runs again.
+    pub(super) fn goes_on_from(&mut self, step: &str, makers: Vec<Maker>) {
+        let known = self.handed_on_by.entry(step.to_owned()).or_default();
+        for maker in makers {
+            if !known.contains(&maker) {
+                known.push(maker);
+            }
+        }
+    }
+
+    /// The agents whose kept work step `step` went on from.
+    pub(super) fn handed_on_by(&self, step: &str) -> Vec<Maker> {
+        self.handed_on_by.get(step).cloned().unwrap_or_default()
+    }
+
+    /// Tells `worker`, which runs step `step` as task `task`, which reviews its peers posted, and
+    /// which of them check the fixes of their findings: once that changes or it is a new worker,
+    /// and again after a while.
     pub(super) fn tell(&mut self, agent: &Agent, step: &str, worker: &str, task: u64) {
         let Some(reviews) = self.steps.get_mut(step) else {
             return;
         };
-        let (posted, checkers) = (reviews.by_author(), reviews.checkers());
+        let (posted, checkers) = (reviews.posted(), reviews.checkers());
         // Once its reviewers are picked it is told of none too: it may still know of a review that
         // ran and failed, also from before the boss restarted.
         if posted.is_empty() && checkers.is_empty() && reviews.preparing {
@@ -752,8 +777,10 @@ impl PeerReviews {
         let Some(profile) = ctx.owner_profile.clone() else {
             return;
         };
+        let mut makers = workers_of(plan, states, &step.id);
+        makers.extend(self.handed_on_by(&step.id));
         if let Some(reviews) = self.steps.get_mut(&step.id) {
-            reviews.worked(agent, &profile, workers_of(plan, states, &step.id));
+            reviews.worked(agent, &profile, makers);
             let pushed = progress.pull_round.as_ref().is_some_and(|round| {
                 round.pushed && !matches!(round.kind, RoundKind::Conflict | RoundKind::Update)
             });
@@ -779,7 +806,6 @@ impl PeerReviews {
         } else if let Some(pull) = (progress.pull.clone()).filter(|p| p.repository().is_some()) {
             let records = known_reviews(agent, &profile, &pull);
             let mut reviews = StepReviews::new(pull, records);
-            let mut makers = workers_of(plan, states, &step.id);
             makers.extend(earlier_makers(ctx, &profile, plan, &step.id));
             reviews.worked(agent, &profile, makers);
             if pick(
@@ -941,7 +967,6 @@ impl PeerReviews {
                             before.reviewers.extend(new.iter().cloned());
                             prepared.reviewers = before.reviewers;
                             prepared.ask = prepared.ask.or(before.ask);
-                            prepared.author = prepared.author.or(before.author);
                         }
                         reviews.prepared = Some(prepared);
                         for chosen in new {
@@ -1173,18 +1198,16 @@ impl PeerReviews {
     }
 }
 
-/// An agent that did work of a pull request: its name then, and its endpoint ID if known.
-type Maker = (String, Option<EndpointId>);
-
-/// The agents whose work the pull request of step `id` holds: those of the steps before it, and
-/// its own.
+/// The agents whose work the pull request of step `id` holds: those of the steps before it, with
+/// those whose kept work they went on from, and the one that runs it.
 fn workers_of(plan: &Plan, states: &BTreeMap<String, StepState>, id: &str) -> Vec<Maker> {
     let mut workers: Vec<Maker> = ancestors(plan, id)
         .iter()
-        .filter_map(|id| maker(states.get(id)?))
+        .filter_map(|id| states.get(id))
+        .flat_map(StepState::makers)
         .collect();
     if let Some(StepState::Running { peer, .. }) = states.get(id) {
-        workers.push((peer.clone(), None));
+        workers.push(Maker::of(peer, None, false));
     }
     workers
 }
@@ -1788,7 +1811,6 @@ impl PrepareJob {
             }),
             reviewers,
             skipped,
-            author,
         })
     }
 
@@ -1801,7 +1823,6 @@ impl PrepareJob {
             ask: None,
             reviewers: Vec::new(),
             skipped,
-            author: None,
         })
     }
 
@@ -2095,7 +2116,6 @@ mod tests {
                 .map(chosen)
                 .collect(),
             skipped: Vec::new(),
-            author: None,
         });
         reviews
     }
@@ -2206,7 +2226,6 @@ mod tests {
             peer: agent.id(),
             name: name.into(),
             offer: None,
-            by_author: false,
             by_worker: false,
             answer: ReviewAnswer {
                 outcome: ReviewOutcome::Commented,
@@ -2286,12 +2305,24 @@ mod tests {
     /// The boss hears from `worker`, which runs the pull request step `ship` of `plan`. It asks
     /// GitHub nothing: a test says whom the boss picked.
     fn hears(all: &mut PeerReviews, boss: &Agent, ctx: &RunContext, plan: &Plan, worker: &str) {
+        hears_after(all, boss, ctx, plan, worker, BTreeMap::new());
+    }
+
+    /// [`hears`], once the steps before it ended as `states` says.
+    fn hears_after(
+        all: &mut PeerReviews,
+        boss: &Agent,
+        ctx: &RunContext,
+        plan: &Plan,
+        worker: &str,
+        mut states: BTreeMap<String, StepState>,
+    ) {
         let step = plan.steps.iter().find(|step| step.id == "ship").unwrap();
         let running = StepState::Running {
             peer: worker.into(),
             progress: None,
         };
-        let states = BTreeMap::from([("ship".to_owned(), running)]);
+        states.insert("ship".to_owned(), running);
         let mut progress = Progress {
             pull: Some(PullRef {
                 number: 7,
@@ -2473,9 +2504,75 @@ mod tests {
         }
     }
 
+    /// Issue #4770: ada stopped before there was a pull request, and bob went on from her kept
+    /// work: on the pull request step itself, also after the boss restarted, or on the step
+    /// before it. Her review opens no merge.
+    #[tokio::test]
+    async fn an_agent_whose_work_was_handed_on_before_the_pull_request_opened_did_work_of_it() {
+        fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+            serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+        }
+        let plan = Plan::parse("work #any:app Do it\nship after work pr #any:app").unwrap();
+        for handed_on in ["ship", "ship, restarted", "work"] {
+            let dir = tempfile::tempdir().unwrap();
+            let profile = Profile::open_in(dir.path(), "boss").unwrap();
+            let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+            let ctx = RunContext {
+                owner_profile: Some(profile),
+                ..RunContext::default()
+            };
+            let by_ada = vec![Maker {
+                peer: "ada".into(),
+                id: Some(ada.id()),
+            }];
+            let mut all = PeerReviews::default();
+            let mut before = Vec::new();
+            if handed_on == "work" {
+                before = by_ada;
+            } else {
+                all.goes_on_from("ship", by_ada);
+            }
+            if handed_on == "ship, restarted" {
+                let sent = crate::plan::SentStep {
+                    handed_on_by: all.handed_on_by("ship"),
+                    ..serde_json::from_str(r#"{"peer":"bob","task_id":1,"kind":"changes"}"#)
+                        .unwrap()
+                };
+                all = PeerReviews::of(&Resume {
+                    sent: BTreeMap::from([("ship".to_owned(), kept(&sent))]),
+                    ..Resume::default()
+                });
+            }
+            let done = StepState::Done {
+                peer: "dan".into(),
+                output: "did it".into(),
+                evidence: None,
+                verified: false,
+                patch: None,
+                model: None,
+                note: None,
+                pull: None,
+                built_on: None,
+                repo: None,
+                handed_on_by: before,
+            };
+            let states = BTreeMap::from([("work".to_owned(), kept(&done))]);
+            hears_after(&mut all, &boss, &ctx, &plan, "bob", states);
+            let reviews = &all.steps["ship"];
+            assert!(reviews.is_worker("ada"), "{handed_on}");
+            assert!(reviews.worker_ids.contains(&ada.id()), "{handed_on}");
+            assert!(!reviews.is_worker("carol"), "{handed_on}");
+            all.finish().await;
+            for agent in [ada, carol, boss] {
+                agent.shutdown().await;
+            }
+        }
+    }
+
     /// Issue #4770: the pull request starts from an earlier run's work (`base=`), which starts
     /// from that of another: whoever did a part of either that it holds did work of it too, known
-    /// by the endpoint ID that signed the record. A step of that run it doesn't hold isn't.
+    /// by the endpoint ID that signed the record, also where another finished it from its kept
+    /// work. A step of that run it doesn't hold isn't.
     #[tokio::test]
     async fn the_agents_of_the_earlier_runs_it_starts_from_did_work_of_it() {
         use crate::evidence::{Evidence, EvidenceKind, GitCommit, sha256_hex};
@@ -2483,6 +2580,10 @@ mod tests {
         let profile = Profile::open_in(dir.path(), "boss").unwrap();
         let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
         let keys = ["dan", "eve", "fay", "gus"].map(|name| (name, SecretKey::generate()));
+        let hal = Maker {
+            peer: "hal".into(),
+            id: Some(SecretKey::generate().public()),
+        };
         let patch = "diff --git a/x b/x\n";
         let keep = |id: &str, text: &str, made: &[(&str, usize)]| {
             let states: BTreeMap<String, StepState> = (made.iter())
@@ -2511,6 +2612,7 @@ mod tests {
                         pull: None,
                         built_on: None,
                         repo: None,
+                        handed_on_by: (*step == "impl").then(|| hal.clone()).into_iter().collect(),
                     };
                     ((*step).to_owned(), done)
                 })
@@ -2541,7 +2643,8 @@ mod tests {
         let mut all = PeerReviews::default();
         hears(&mut all, &boss, &ctx, &plan, "w");
         let workers: HashSet<EndpointId> = all.steps["ship"].worker_ids.iter().copied().collect();
-        let held: HashSet<EndpointId> = keys[..3].iter().map(|(_, key)| key.public()).collect();
+        let held = keys[..3].iter().map(|(_, key)| key.public());
+        let held: HashSet<EndpointId> = held.chain(hal.id).collect();
         assert_eq!(workers, held);
         all.finish().await;
         for agent in [ada, carol, boss] {
@@ -2645,6 +2748,40 @@ mod tests {
         all.complete(&boss, &ctx, &mut BTreeMap::new(), failed);
         assert_eq!(told(&mut all), Vec::new());
         all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4770: ada's account didn't open the pull request, and may not be able to write to
+    /// the repository. The step's worker is told of her review all the same: without it, no round
+    /// would act on its threads, which hold the merge.
+    #[tokio::test]
+    async fn the_worker_is_told_of_a_review_by_an_account_that_isnt_the_authors() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        connect(&boss, &[&ada, &carol]).await;
+        let mut all = PeerReviews::default();
+        let mut reviews = picked([&ada, &carol], Vec::new());
+        let chosen = reviews.prepared.as_ref().unwrap().reviewers[0].clone();
+        let answer = ReviewAnswer {
+            outcome: ReviewOutcome::Commented,
+            url: Some(format!("{}#pullrequestreview-5", reviews.pull.url)),
+            head: Some("first".into()),
+            findings: 1,
+            unthreaded: Some(0),
+            ..ReviewAnswer::default()
+        };
+        reviews.remember(&profile, chosen, answer);
+        all.steps.insert("ship".into(), reviews);
+        all.tell(&boss, "ship", "carol", 1);
+        let posted = PostedReview {
+            id: 5,
+            login: "octocat".into(),
+        };
+        let told = all.steps["ship"].told.as_ref().unwrap();
+        assert_eq!(told.reviews, [posted]);
         for agent in [ada, carol, boss] {
             agent.shutdown().await;
         }

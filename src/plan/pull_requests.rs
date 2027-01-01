@@ -1382,6 +1382,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let mut states: BTreeMap<String, StepState> = [
@@ -1445,6 +1446,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: Some(app()),
+            handed_on_by: Vec::new(),
         };
         let wrote = |text: &str| done(&format!("Did it.\n\n## Pull request description\n\n{text}"));
         let described = |plan: &str, states: &[(&str, StepState)]| {
@@ -1552,6 +1554,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: repo.cloned(),
+            handed_on_by: Vec::new(),
         };
         (id.to_owned(), state)
     }
@@ -2037,6 +2040,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let ship = &plan.steps[3];

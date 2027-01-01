@@ -3678,6 +3678,7 @@ ship after build pr #any:app",
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         BTreeMap::from([("review".to_owned(), state)])
     }

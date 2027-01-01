@@ -1590,14 +1590,26 @@ pub(crate) async fn update_pull_branch(
 /// How often, and how many times, the boss looks for the merge GitHub's update-branch API makes.
 const UPDATED_HEAD_LOOKS: (Duration, u32) = (Duration::from_secs(2), 5);
 
+/// A merge commit that a pull request is at after GitHub was asked to merge its base branch in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdatedHead {
+    pub head: String,
+    /// The commit it merged into the earlier head.
+    pub merged: String,
+    /// The pull request's own branch, and the one it merges into.
+    pub branch: String,
+    pub base: String,
+}
+
 /// The head GitHub's update-branch API gave pull request `number` of `slug`, which was at `from`:
 /// a merge commit on `from`. None when it has another head, or still none after a few looks.
+/// Someone can push such a commit too: [`GithubCredentials::only_merged_base`] tells.
 pub(crate) async fn updated_head(
     api: &dyn crate::release_publish::GitHub,
     slug: &str,
     number: u64,
     from: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<UpdatedHead>> {
     let (every, looks) = UPDATED_HEAD_LOOKS;
     for look in 0..looks {
         if look > 0 {
@@ -1616,11 +1628,27 @@ pub(crate) async fn updated_head(
         let commit = api
             .rest("GET", &format!("repos/{slug}/commits/{head}"), None)
             .await?;
-        let merges = commit["parents"].as_array().is_some_and(|parents| {
-            let first = parents.first().and_then(|parent| parent["sha"].as_str());
-            parents.len() == 2 && first.is_some_and(|first| first.eq_ignore_ascii_case(from))
-        });
-        return Ok(merges.then(|| head.to_owned()));
+        let parents: Vec<&str> = (commit["parents"].as_array().into_iter().flatten())
+            .map(|parent| parent["sha"].as_str().unwrap_or_default())
+            .collect();
+        let [first, merged] = parents[..] else {
+            return Ok(None);
+        };
+        if !first.eq_ignore_ascii_case(from) || !full_commit_id(merged) {
+            return Ok(None);
+        }
+        let branch = |side: &str| {
+            (pull[side]["ref"].as_str())
+                .filter(|branch| safe_branch(branch))
+                .map(str::to_owned)
+                .context("GitHub didn't report the pull request's branches")
+        };
+        return Ok(Some(UpdatedHead {
+            head: head.to_owned(),
+            merged: merged.to_owned(),
+            branch: branch("head")?,
+            base: branch("base")?,
+        }));
     }
     Ok(None)
 }
@@ -2094,7 +2122,10 @@ mod tests {
                     1 => heads[0].clone(),
                     _ => heads.pop_front().unwrap(),
                 };
-                return Ok(serde_json::json!({ "head": { "sha": head } }));
+                return Ok(serde_json::json!({
+                    "head": { "sha": head, "ref": "p2p/boss/1" },
+                    "base": { "ref": "main" },
+                }));
             }
             assert!(endpoint.starts_with("repos/acme/app/commits/"));
             let parents = self.parents.iter();
@@ -2122,7 +2153,13 @@ mod tests {
             updated_head(&api, "acme/app", 7, &from).await.unwrap()
         };
         let moved = [&from, &from, &new];
-        assert_eq!(updated(&moved, &[&from, &main]).await, Some(new.clone()));
+        let merge = UpdatedHead {
+            head: new.clone(),
+            merged: main.clone(),
+            branch: "p2p/boss/1".into(),
+            base: "main".into(),
+        };
+        assert_eq!(updated(&moved, &[&from, &main]).await, Some(merge));
         assert_eq!(updated(&moved, &[&from]).await, None, "a push");
         assert_eq!(updated(&moved, &[&main, &from]).await, None);
         assert_eq!(updated(&[&from], &[&from, &main]).await, None, "none yet");

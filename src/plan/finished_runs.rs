@@ -9,7 +9,7 @@ use iroh::EndpointId;
 use serde::Serialize;
 
 use super::pull_requests::{applies, chain_ends, pr_sources, reviewers_for};
-use super::{Plan, Recipients, Step, StepState, ancestors};
+use super::{Maker, Plan, Recipients, Step, StepState, ancestors};
 
 /// The patch of the work `base=RUN:STEP` names, as evidence run RUN in `runs_dir` keeps
 /// it: the commit step STEP made, whose signed record (and the patch's hash in it) must
@@ -92,12 +92,8 @@ fn base_work_after(runs_dir: &Path, base: &str, on: &[&str]) -> Result<super::fa
 }
 
 /// The agents that did the work `base=RUN:STEP` names, as evidence run RUN in `runs_dir` keeps
-/// it: that of step STEP, of the steps before it, and of the earlier work those start from. Each
-/// by its name then, and by its endpoint ID where its signed record checks out.
-pub(super) fn base_makers(
-    runs_dir: &Path,
-    base: &str,
-) -> Result<Vec<(String, Option<EndpointId>)>> {
+/// it: that of step STEP, of the steps before it, and of the earlier work those start from.
+pub(super) fn base_makers(runs_dir: &Path, base: &str) -> Result<Vec<Maker>> {
     let (mut makers, mut seen) = (Vec::new(), HashSet::new());
     let mut left = vec![base.to_owned()];
     while let Some(base) = left.pop() {
@@ -113,28 +109,11 @@ pub(super) fn base_makers(
         let mut held = ancestors(&plan_of(&run), step);
         held.insert(step.to_owned());
         for record in run.steps.iter().filter(|s| held.contains(&s.step.id)) {
-            makers.extend(maker(&record.state));
+            makers.extend(record.state.makers());
             left.extend(record.step.base.clone());
         }
     }
     Ok(makers)
-}
-
-/// The agent that did a step in state `state`, once it is done: its name, and its endpoint ID
-/// where its signed record checks out.
-pub(super) fn maker(state: &StepState) -> Option<(String, Option<EndpointId>)> {
-    let StepState::Done {
-        peer,
-        evidence,
-        verified,
-        ..
-    } = state
-    else {
-        return None;
-    };
-    let signed = evidence.as_ref().filter(|_| *verified);
-    let id = signed.and_then(|e| e.signer_id.parse().ok());
-    Some((peer.clone(), id))
 }
 
 /// The patch of the commit step `id` of `run` (checked again, [`RunRecord::reverified`]) made,
@@ -452,6 +431,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         )]
         .into_iter()
@@ -515,6 +495,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let approved = |by: &iroh::SecretKey, name: &str| {
@@ -532,6 +513,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let states: BTreeMap<String, StepState> = [
@@ -646,6 +628,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             },
         );
         let run = crate::runs::RunRecord::new(
@@ -700,6 +683,7 @@ mod tests {
                         pull: None,
                         built_on: None,
                         repo: None,
+                        handed_on_by: Vec::new(),
                     };
                     ("s".to_owned(), state)
                 })
@@ -775,6 +759,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             (id.to_owned(), state)
         };
