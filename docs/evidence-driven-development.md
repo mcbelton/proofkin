@@ -609,7 +609,10 @@ review @alice:app verify=test Check the change:
   the model made by itself are folded into that one. Finished or not, a task's work goes on
   its own branch, also when the model switched to another one, which stays where the model left
   it. A merge, cherry-pick or rebase the model left under way is ended with its files kept as
-  they are, conflict markers included.
+  they are, conflict markers included. Work those files lack is merged into them first, before
+  the checks run: commits the model switched away from, commits a stopped rebase has yet to
+  replay, and changes git put aside (`--autostash`). Changes put aside that conflict are also
+  kept in the repository's stash list.
 - **Checks while it works**: a step's model (Copilot or Claude) can run the step's checks
   itself while it works, with the `run_check` tool its worker gives it (MCP server
   `proofkin-checks`). The tool runs one in the task's workspace, as the runtime will
