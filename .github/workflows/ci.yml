@@ -222,6 +222,7 @@ jobs:
         with:
           name: linux-test-build
           path: ${{ runner.temp }}/linux-tests/
+          overwrite: true
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
@@ -251,6 +252,7 @@ jobs:
           path: |
             target/evidence/machine.*
             target/evidence/tests.json
+          overwrite: true
 
   fmt-clippy:
     needs: changes
@@ -377,6 +379,9 @@ jobs:
         with:
           name: linux-test-build
           path: ${{ runner.temp }}/linux-tests
+      - name: When the tests start
+        timeout-minutes: 1
+        run: echo "TESTS_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       # Extract into the checkout: tests use Cargo's build-time paths to target/debug/proofkin
       # and the fixtures. Keep evidence.py's isolated home and resource settings.
       - name: Tests (part ${{ matrix.part }} of 3)
@@ -398,6 +403,18 @@ jobs:
           cargo nextest run --archive-file "$build/tests.tar.zst" --extract-to "$GITHUB_WORKSPACE" \
             --no-fail-fast --profile evidence --color never "${split[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"
           test -s target/nextest/evidence/junit.xml
+      # As windows.yml's parts: how long the step above took, with its timeout-minutes, and the
+      # attempt, which tells the test job whether these are the part's latest results (#4950).
+      - name: The part's time
+        if: always() && env.TESTS_STARTED != ''
+        timeout-minutes: 1
+        env:
+          TIMEOUT_MINUTES: 50
+        run: |
+          mkdir -p target/nextest/evidence
+          printf '{"seconds": %d, "timeout_minutes": %d, "attempt": %d}\n' \
+            "$(($(date +%s) - TESTS_STARTED))" "$TIMEOUT_MINUTES" "$GITHUB_RUN_ATTEMPT" \
+            | tee target/nextest/evidence/part-time.json
       - name: Keep the part's log with its JUnit file
         if: always()
         timeout-minutes: 1
@@ -411,6 +428,7 @@ jobs:
         with:
           name: linux-results-${{ matrix.part }}
           path: target/nextest/evidence/
+          overwrite: true
           if-no-files-found: error
 
   # As on Windows, keep a check running across both job handoffs. A merge that sees only
@@ -454,7 +472,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # actions: read, for the attempt that last ran each part (PART_JOB).
     permissions:
+      actions: read
       contents: read
     env:
       SKILLS_ONLY: >-
@@ -516,6 +536,7 @@ jobs:
           if [ -f target/results/linux-results-build/machine.md ]; then
             cp target/results/linux-results-build/machine.* target/evidence/
           fi
+      # A part's results from an attempt before its latest are refused, not reported (#4950).
       - name: Evidence (gates, tests, claims)
         if: always() && env.SKILLS_ONLY != 'true' && env.VERSION_BUMP != 'true'
         timeout-minutes: 50
@@ -526,6 +547,8 @@ jobs:
           GATES: ${{ needs.fmt-clippy.result }}
           BUILD: ${{ needs.test-build.result }}
           PARTS: ${{ needs.test-part.result }}
+          PART_JOB: "test (part {part})"
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/evidence.py --no-gates --gate "fmt=$FMT" --gate "clippy=$CLIPPY" \
             --gate "fmt-clippy=$GATES" --gate "test-build=$BUILD" --gate "test-part=$PARTS" \
@@ -533,6 +556,9 @@ jobs:
             --test-output target/results/linux-results-1/junit.xml \
             --test-output target/results/linux-results-2/junit.xml \
             --test-output target/results/linux-results-3/junit.xml \
+            --part-time target/results/linux-results-1/part-time.json \
+            --part-time target/results/linux-results-2/part-time.json \
+            --part-time target/results/linux-results-3/part-time.json \
             --save-times target/test-times/linux.json
       - name: Save Linux test times for the next split
         if: >-
@@ -551,6 +577,7 @@ jobs:
         with:
           name: evidence-report
           path: target/evidence/
+          overwrite: true
       # summary.md, not the whole report.md (the artifact): GitHub refuses a step summary over
       # 1024 KB, so it is cut at 1000 KB with a note, keeping a code block closed.
       - name: Evidence summary

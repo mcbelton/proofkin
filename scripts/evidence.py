@@ -66,8 +66,12 @@ JUnit files read to FILE, for --times; it writes nothing when one can't be read.
 FILE, with --test-output, once for each part in order, reads how long that part's test step took
 and its timeout ({"seconds": S, "timeout_minutes": M}, as CI's parts write it), and lists every
 part's time in the report, the summary and --save-times's file (#4336). With --ref
-refs/heads/main, a line says so when the slowest part took over 80% of its timeout. --gate
-NAME=RESULT reports a gate that ran elsewhere, as fmt and clippy in a CI job of their own: it
+refs/heads/main, a line says so when the slowest part took over 80% of its timeout. With the
+variable PART_JOB, the name of the job that makes each part's results ("test (part {part})"), it
+refuses a part's results unless the "attempt" in its --part-time file is the one that last ran that job in
+this workflow run (#4950): a part that was re-run and failed before its upload leaves the results
+of an earlier attempt. It asks GitHub as --what-failed does, and refuses what it can't verify.
+--gate NAME=RESULT reports a gate that ran elsewhere, as fmt and clippy in a CI job of their own: it
 passed only when RESULT is `success`.
 
 --what-failed runs and matches nothing: it prints what the report-failure jobs of CI's workflows
@@ -100,6 +104,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ElementTree
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -380,10 +385,11 @@ def junit_times(text):
 
 def read_part_times(paths):
     """[{part, of, seconds, timeout_minutes}] from --part-time's files, one for each part in
-    order. Both times are None for a file that is missing or can't be read, as when the part's
-    tests never started."""
+    order, with the attempt of the run that wrote it where the file has one. Both times are None
+    for a file that is missing or can't be read, as when the part's tests never started."""
     parts = []
     for number, path in enumerate(paths, 1):
+        saved = None
         try:
             with open(path, encoding="utf-8") as f:
                 saved = json.load(f)
@@ -392,8 +398,82 @@ def read_part_times(paths):
                 raise ValueError("not a time and a timeout")
         except (OSError, ValueError, KeyError, TypeError):
             seconds = timeout = None
-        parts.append({"part": number, "of": len(paths), "seconds": seconds, "timeout_minutes": timeout})
+        part = {"part": number, "of": len(paths), "seconds": seconds, "timeout_minutes": timeout}
+        attempt = saved.get("attempt") if isinstance(saved, dict) else None
+        if type(attempt) is int and attempt > 0:
+            part["attempt"] = attempt
+        parts.append(part)
     return parts
+
+
+def latest_attempts(names):
+    """{name: attempt} for each of this workflow run's jobs `names`: the attempt that last ran
+    it. In a called workflow GitHub names a job `<calling job> / <name>`. A job that a partial
+    re-run didn't run again keeps its start time, so when it is listed for later attempts too,
+    the first attempt with its latest start is the one that ran it."""
+    # Only here, as in timed_out_steps.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ci_cancelled
+
+    path = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}/jobs"
+    jobs, page = [], 1
+    while True:
+        answer = ci_cancelled.read(path, "filter=all", "per_page=100", f"page={page}")
+        jobs += answer["jobs"]
+        if len(jobs) >= answer["total_count"]:
+            break
+        if not answer["jobs"]:
+            raise ValueError(f"GitHub listed {len(jobs)} of this run's {answer['total_count']} jobs")
+        page += 1
+    latest = {}
+    for name in names:
+        runs = [(job["started_at"], job["run_attempt"]) for job in jobs
+                if job["name"] == name or job["name"].endswith(f" / {name}")]
+        if runs:
+            started = max(start for start, _ in runs)
+            latest[name] = min(attempt for start, attempt in runs if start == started)
+    return latest
+
+
+def stale_parts(parts, outputs, part_job):
+    """[{file, why}] for each part's results in `outputs` that don't come from the latest
+    attempt of the job that makes them (`part_job`, with the part's number for {part}), or can't
+    be shown to: a part that failed before its upload leaves an earlier attempt's (#4950). Takes
+    their times out of `parts` (read_part_times), and their logs out of the report's, in which
+    --what-failed would find that attempt's failures. Results that are only missing are left to
+    read_saved_results."""
+    names = [part_job.replace("{part}", str(part["part"])) for part in parts]
+    latest, error = {}, None
+    for tried in range(1, 4):
+        try:
+            latest, error = latest_attempts(names), None
+            break
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
+            error = f"can't read this run's jobs: {type(e).__name__}: {' '.join(str(e).split())}"
+            if tried < 3:
+                time.sleep(tried)
+    problems = []
+    for part, output, name in zip(parts, outputs, names):
+        recorded, expected = part.get("attempt"), latest.get(name)
+        if recorded is None and not os.path.exists(output):
+            continue
+        if expected is None:
+            why = (f"can't verify the results of part {part['part']}, recorded attempt "
+                   f"{recorded or 'none'}: {error or f'this run has no job {name}'}")
+        elif recorded is None:
+            why = (f"can't verify the results of part {part['part']}: recorded attempt none, "
+                   f"expected attempt {expected}, the latest of {name}")
+        elif recorded != expected:
+            why = (f"stale results of part {part['part']}: recorded attempt {recorded}, "
+                   f"expected attempt {expected}, the latest of {name}")
+        else:
+            continue
+        part["seconds"] = part["timeout_minutes"] = None
+        log = os.path.join(LOGS, f"test-{part['part']}.log")
+        if os.path.exists(log):
+            os.remove(log)
+        problems.append({"file": output, "why": why})
+    return problems
 
 
 def margin_line(parts, ref):
@@ -895,6 +975,10 @@ def main():
         parser.error("--save-times goes with --test-output")
     if args.part_time and not args.test_output:
         parser.error("--part-time goes with --test-output")
+    part_job = os.environ.get("PART_JOB")
+    if part_job is not None and ("{part}" not in part_job
+                                 or len(args.part_time) != len(args.test_output or [])):
+        parser.error("PART_JOB, a name with {part} in it, goes with a --part-time for each --test-output")
     if args.ref is not None and not args.part_time:
         parser.error("--ref goes with --part-time")
     if args.test_list and not args.test_output:
@@ -952,9 +1036,16 @@ def main():
     seconds, runner, unread, test_out = {}, "cargo test", [], ""
     part_times = read_part_times(args.part_time)
     if args.test_output:
-        (tests, sections, seconds), runner, unread = read_saved_results(args.test_output, args.test_list)
+        # Before any result is read: an earlier attempt's failures aren't this run's (#4950).
+        stale = stale_parts(part_times, args.test_output, part_job) if part_job else []
+        for problem in stale:
+            print(f"::error::{problem['why']}", flush=True)
+        rejected = {problem["file"] for problem in stale}
+        current = [path for path in args.test_output if path not in rejected]
+        (tests, sections, seconds), runner, unread = read_saved_results(current, args.test_list)
+        unread = stale + unread
         tests_ok = not unread and not sections and all(s != "FAILED" for s in tests.values())
-        if args.save_times and not (args.test_list and unread):
+        if args.save_times and not stale and not (args.test_list and unread):
             save_times(args.test_output, args.save_times, part_times)
     else:
         nextest = None if args.cargo_test else nextest_version()
