@@ -3,10 +3,12 @@
     {
       "id": "WORK-DRIVE-VOLUME-5056",
       "area": "setup",
-      "claim": "Once proofkin setup work-drive has made its Dev Drive or repaired its mount task, it records the drive's volume by the name Windows gives it, which doesn't change with its letter. Another volume on that letter, also an ReFS one, is then a drive that isn't mounted, for proofkin doctor and for the setup, which moves nothing to it. A record without that name, as an earlier release's, tells only a volume that isn't ReFS (issue #5056).",
+      "claim": "Once proofkin setup work-drive has made its Dev Drive or repaired its mount task, it records the drive's volume by the name Windows gives it, which doesn't change with its letter. Another volume on that letter, also an ReFS one, is then a drive that isn't mounted, for proofkin doctor and for the setup, which moves nothing to it. While the record has no such name, as an earlier release's or when Windows didn't tell it, doctor says it couldn't verify the drive, and the setup has its elevated try check the letter against the drive's file before it moves anything there (issue #5056).",
       "tests": [
         "lib::work_drive::missing::a_folder_missing_on_a_drive_that_is_there_is_no_missing_drive",
-        "lib::work_drive::the_setup_moves_nothing_to_another_dev_drive_on_its_drives_letter"
+        "lib::work_drive::the_setup_moves_nothing_to_another_dev_drive_on_its_drives_letter",
+        "lib::work_drive::the_setup_verifies_a_drive_whose_volume_isnt_recorded_before_it_moves_anything",
+        "lib::work_drive::mount_task::doctor_says_it_couldnt_verify_a_drive_whose_volume_isnt_recorded"
       ]
     },
     {
@@ -28,7 +30,7 @@
     {
       "id": "WORK-DRIVE-TASK-EXACT-5056",
       "area": "setup",
-      "claim": "Proofkin doctor and proofkin setup work-drive take a mount task for the setup's only when its one action is Windows' own PowerShell with exactly the setup's arguments, spaces in paths included, and its triggers are the setup's, with the 30-second delay after Windows starts. What Windows leaves out as its default, settings it adds, and letters outside ASCII that the console's code page prints as others don't count as a change (issue #5056).",
+      "claim": "Proofkin doctor and proofkin setup work-drive take a mount task for the setup's only when its one action is Windows' own PowerShell with exactly the setup's arguments, spaces in paths included, and its triggers are the setup's, with the 30-second delay after Windows starts, and its time limit is the setup's 10 minutes. What Windows leaves out as its default, settings it adds, and letters outside ASCII that the console's code page prints as others don't count as a change (issue #5056).",
       "tests": [
         "lib::work_drive::mount_task::a_task_that_runs_or_starts_otherwise_than_the_setups_was_changed"
       ]

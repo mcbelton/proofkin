@@ -10,18 +10,20 @@ use crate::llm::policy::tools::{GIT, NODE, RUST};
 use crate::profile::Profile;
 use crate::work_folders::{Os, OsFacts, joined, plain};
 
-/// A drive that isn't mounted, and what that takes away. It displays as the one line its owner
-/// reads.
+/// A drive that isn't mounted, with any others that aren't either, and what they take away
+/// together. It displays as the one line its owner reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingDrive {
     pub letter: char,
+    /// The other drives of the work folder and the caches that aren't mounted.
+    others: Vec<char>,
     /// The profile whose setup mounts it.
     pub profile: String,
-    /// CARGO_HOME or RUSTUP_HOME is on it.
+    /// CARGO_HOME or RUSTUP_HOME is on one of them.
     rust: bool,
-    /// RUSTUP_HOME is on it.
+    /// RUSTUP_HOME is on one of them.
     toolchains: bool,
-    /// What the folders `PATH` has on it, besides Cargo's, are named for (see [`named_for`]).
+    /// What the folders `PATH` has on them, besides Cargo's, are named for (see [`named_for`]).
     on_path: Vec<String>,
 }
 
@@ -34,7 +36,16 @@ impl fmt::Display for MissingDrive {
             f,
             "The work drive {letter}: isn't mounted: restart Windows, or run `proofkin setup \
              work-drive --profile {profile}`"
-        )
+        )?;
+        if !self.others.is_empty() {
+            let others: Vec<String> = self
+                .others
+                .iter()
+                .map(|other| format!("{other}:"))
+                .collect();
+            write!(f, ". Not mounted either: {}", others.join(", "))?;
+        }
+        Ok(())
     }
 }
 
@@ -122,8 +133,8 @@ fn named_for(parts: &[String]) -> Option<String> {
 }
 
 /// The drive of `profile`'s work folder, else of a toolchain cache that a variable moved, when
-/// Windows has no such drive now. `home` is the Proofkin home, whose record tells the setup's
-/// own drive from another volume on its letter. None when each drive is there, even without the
+/// Windows has no such drive now, with the others of these drives that it doesn't have. `home` is
+/// the Proofkin home, whose record tells the setup's own drive from another volume on its letter. None when each drive is there, even without the
 /// folder on it, and on other systems.
 pub fn missing_drive(profile: &Profile, facts: &dyn OsFacts, home: &Path) -> Option<MissingDrive> {
     if facts.os() != Os::Windows {
@@ -141,11 +152,18 @@ pub fn missing_drive(profile: &Profile, facts: &dyn OsFacts, home: &Path) -> Opt
     let env = profile.work_dir_env();
     let work_folder = profile.work_dir_setting_with(env.as_deref());
     let variable = |name: &str| letter_of(Path::new(&facts.var(name)?));
-    let letter = work_folder
+    let letters = work_folder
         .and_then(|set| letter_of(&set.path))
         .into_iter()
-        .chain(CACHES.iter().filter_map(|(_, name, _)| variable(name)))
-        .find(gone)?;
+        .chain(CACHES.iter().filter_map(|(_, name, _)| variable(name)));
+    let mut lost: Vec<char> = Vec::new();
+    for letter in letters {
+        if !lost.contains(&letter) && gone(&letter) {
+            lost.push(letter);
+        }
+    }
+    let (&letter, others) = lost.split_first()?;
+    let is_lost = |letter: Option<char>| letter.is_some_and(|letter| lost.contains(&letter));
     let cargo = facts
         .var("CARGO_HOME")
         .map(|home| parts(&joined(Os::Windows, Path::new(&home), &["bin"])));
@@ -154,18 +172,19 @@ pub fn missing_drive(profile: &Profile, facts: &dyn OsFacts, home: &Path) -> Opt
         .split(';')
         .map(|folder| folder.trim().trim_matches('"'))
         .map(Path::new)
-        .filter(|folder| letter_of(folder) == Some(letter))
+        .filter(|folder| is_lost(letter_of(folder)))
         .map(parts)
         .filter(|folder| cargo.as_ref() != Some(folder))
         .filter_map(|folder| named_for(&folder))
         .collect();
     Some(MissingDrive {
         letter,
+        others: others.to_vec(),
         profile: profile.name.clone(),
         rust: ["CARGO_HOME", "RUSTUP_HOME"]
             .iter()
-            .any(|name| variable(name) == Some(letter)),
-        toolchains: variable("RUSTUP_HOME") == Some(letter),
+            .any(|name| is_lost(variable(name))),
+        toolchains: is_lost(variable("RUSTUP_HOME")),
         on_path,
     })
 }
@@ -248,6 +267,34 @@ pub(crate) mod tests {
             let missing = missing_drive(&profile, &rust_on_w(path), home.path()).unwrap();
             assert_eq!(!missing.on_path.is_empty(), other, "{path}");
         }
+    }
+
+    /// #5056: with the work folder on one missing drive and the caches on others, each explains
+    /// its tools, and the one line names them all.
+    #[test]
+    fn each_missing_drive_explains_its_tools_though_the_work_folders_is_named_first() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile_in(home.path(), "p", Some(r"W:\work"));
+        let facts = || {
+            Fake::new(Os::Windows)
+                .var("CARGO_HOME", r"X:\cargo")
+                .var("RUSTUP_HOME", r"Y:\rustup")
+                .var("GOCACHE", r"D:\go")
+                .var("PATH", r"X:\cargo\bin;X:\node;D:\Git\cmd")
+        };
+        let only_d = facts().exists(&[r"D:\"]);
+        let missing = missing_drive(&profile, &only_d, home.path()).unwrap();
+        assert_eq!(missing.letter, 'W');
+        let said = missing.to_string();
+        assert!(said.ends_with("`. Not mounted either: X:, Y:"), "{said}");
+        assert!(missing.explains(RUST.name) && missing.has_toolchains());
+        assert!(missing.explains(NODE.name) && !missing.explains(GIT.name));
+
+        let all_but_w = facts().exists(&[r"D:\", r"X:\", r"Y:\"]);
+        let missing = missing_drive(&profile, &all_but_w, home.path()).unwrap();
+        assert!(!missing.to_string().contains("either"), "{missing}");
+        assert!(!missing.explains(RUST.name) && !missing.has_toolchains());
+        assert!(!missing.explains(NODE.name));
     }
 
     /// #5056: a folder of `PATH` on the drive explains only the programs it is named for.

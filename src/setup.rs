@@ -137,6 +137,26 @@ fn tool_version(program: &Path, arg: &str) -> Option<String> {
         .filter(|l| !l.is_empty())
 }
 
+/// Whether the drive that isn't mounted explains why there is no Rust to check: `rustc` isn't
+/// on `PATH`, or it is rustup's, which starts and says it has no toolchain. One that can't
+/// start, or fails otherwise, has another cause.
+fn rust_on_drive(missing: &MissingDrive, rustc: Option<&Path>, rust: &dyn RustTools) -> bool {
+    let Some(rustc) = rustc else {
+        return missing.explains(crate::llm::policy::tools::RUST.name);
+    };
+    // The first when RUSTUP_HOME's drive is gone, the others when another drive has its letter.
+    let no_toolchain = |line: &str| {
+        line.contains("could not create home directory")
+            || line.contains("no default is configured")
+            || (line.contains("error: toolchain '") && line.contains("' is not installed"))
+    };
+    missing.has_toolchains()
+        && matches!(
+            rust.run(Path::new("."), &rustc.to_string_lossy(), &["--version"]),
+            Err(ToolError::Failed(said)) if said.lines().any(no_toolchain)
+        )
+}
+
 fn on_path(name: &str) -> Option<PathBuf> {
     let exts: &[&str] = if cfg!(windows) {
         &[".exe", ".cmd"]
@@ -610,10 +630,12 @@ fn presets_of(profile: &Profile) -> Vec<(String, McpPreset)> {
 /// sign-in it and Microsoft Dev Box's run with, as the Dev Box waker does (`account`, which keeps
 /// only the user's and the subscription's names, never a token), and Dev Box's installs
 /// ([`devbox_lines`]). Each is optional unless one of the servers `offered`
-/// ([`offered_presets`]) needs it.
+/// ([`offered_presets`]) needs it. With `node_on_drive`, Node.js is gone with a work drive that
+/// isn't mounted: what only its absence causes is left out.
 async fn built_in_mcp_lines(
     offered: &[(String, McpPreset)],
     node: Option<&str>,
+    node_on_drive: bool,
     npx: Option<&str>,
     account: &AzAccount,
     install: impl Fn(&str) -> Result<Install>,
@@ -629,22 +651,23 @@ async fn built_in_mcp_lines(
         };
         report_line(ok, what, &detail)
     };
-    let mut lines = vec![
-        line(
+    let mut lines = Vec::new();
+    if !node_on_drive {
+        lines.push(line(
             "npx (Data Explorer)",
             adx,
             "--azure-data-explorer",
             crate::mcp_preset::npx_ready(node, npx),
-        ),
-        // Both built-in servers sign in with it, and so does the Dev Box waker.
-        line(
-            "Azure sign-in",
-            !offered.is_empty(),
-            "--azure-data-explorer or --devbox",
-            account.report(),
-        ),
-    ];
-    lines.extend(devbox_lines(offered, install, node).await);
+        ));
+    }
+    // Both built-in servers sign in with it, and so does the Dev Box waker.
+    lines.push(line(
+        "Azure sign-in",
+        !offered.is_empty(),
+        "--azure-data-explorer or --devbox",
+        account.report(),
+    ));
+    lines.extend(devbox_lines(offered, install, node, node_on_drive).await);
     lines
 }
 
@@ -654,10 +677,12 @@ async fn built_in_mcp_lines(
 /// runs it, it is installed in Proofkin's own folder, and its server answers and lists the
 /// tools of the tested version (`tools/list`). `install` gives a version's install. With none
 /// offered, optional: whether `node` (what `node --version` says; none: not found) can run one.
+/// With `node_on_drive`, what only Node.js's absence causes is left out.
 async fn devbox_lines(
     offered: &[(String, McpPreset)],
     install: impl Fn(&str) -> Result<Install>,
     node: Option<&str>,
+    node_on_drive: bool,
 ) -> Vec<String> {
     const WHAT: &str = "Dev Box MCP server";
     let mut versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -667,6 +692,9 @@ async fn devbox_lines(
         }
     }
     if versions.is_empty() {
+        if node_on_drive {
+            return Vec::new();
+        }
         let line = match crate::mcp_preset::devbox::node_ready(node) {
             Ok(node) => report_line(true, WHAT, &format!("none offered; node {node} can run it")),
             Err(why) => report_line(false, WHAT, &format!("optional; for --devbox: {why}")),
@@ -683,6 +711,10 @@ async fn devbox_lines(
         lines.push(match install(version) {
             Ok(install) => {
                 let found = install.check().await;
+                let no_node = matches!(found, Err(crate::mcp_preset::devbox::Problem::Node(_)));
+                if node_on_drive && no_node {
+                    continue;
+                }
                 let status = install.status(&found);
                 report_line(found.is_ok(), WHAT, &format!("{what}: {status}"))
             }
@@ -1884,15 +1916,13 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let built_in = built_in_mcp_lines(
         &offered,
         node.as_deref(),
+        node_on_drive,
         npx.as_deref(),
         &account,
         Install::of,
     );
     for line in built_in.await {
-        // The others say that Node.js is missing.
-        if !node_on_drive || line.contains("Azure sign-in") {
-            println!("{line}");
-        }
+        println!("{line}");
     }
     if !node_on_drive {
         ready &= e2e_ready(profile.as_ref());
@@ -2023,11 +2053,9 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     if let Some(profile) = &profile {
         let mut toolchains = BTreeMap::new();
         let rustc = on_path("rustc");
-        let rust_on_drive = missing.is_some_and(|missing| match &rustc {
-            None => missing.explains(crate::llm::policy::tools::RUST.name),
-            Some(rustc) => missing.has_toolchains() && tool_version(rustc, "--version").is_none(),
-        });
-        if !rust_on_drive {
+        let on_drive =
+            missing.is_some_and(|missing| rust_on_drive(missing, rustc.as_deref(), &SystemRust));
+        if !on_drive {
             println!(
                 "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
                 profile.name
@@ -2838,7 +2866,7 @@ mod tests {
         ];
         let doctor = async |offered: &[(String, McpPreset)], node: Option<&str>| {
             let install = |version: &str| Install::in_home(&home, version);
-            built_in_mcp_lines(offered, node, None, &AzAccount::SignedOut, install).await
+            built_in_mcp_lines(offered, node, false, None, &AzAccount::SignedOut, install).await
         };
         let what = "Dev Box MCP server";
         let tested_line = |ok: bool, status: &str| {
@@ -2934,7 +2962,8 @@ mod tests {
         // Without Node.js 18 or later, it isn't checked: it says what to do.
         let no_node = dir.path().join("no-node");
         let install = |version: &str| Ok(Install::in_home(&home, version)?.with_node(&no_node));
-        let lines = built_in_mcp_lines(one, None, None, &AzAccount::SignedOut, install).await;
+        let lines =
+            built_in_mcp_lines(one, None, false, None, &AzAccount::SignedOut, install).await;
         assert_eq!(
             lines[2],
             tested_line(
@@ -2988,7 +3017,7 @@ mod tests {
         let home = dir.path().join("home");
         let install = |version: &str| Install::in_home(&home, version);
         let account = AzAccount::SignedOut;
-        let lines = built_in_mcp_lines(&[waker], None, None, &account, install).await;
+        let lines = built_in_mcp_lines(&[waker], None, false, None, &account, install).await;
         let installs = Install::in_home(&home, DEVBOX_VERSION).unwrap();
         assert_eq!(
             lines[1..],
@@ -3257,6 +3286,76 @@ mod tests {
             took_hook_tool(&drive, &text)
         });
         assert_eq!(took, [true, false, false]);
+    }
+
+    /// #5056: while Node.js is gone with the missing work drive, doctor leaves out only what its
+    /// absence causes of the built-in MCP servers, never a server's own error.
+    #[tokio::test]
+    async fn doctor_keeps_a_dev_box_servers_own_error_while_node_is_on_the_missing_drive() {
+        use crate::mcp_preset::DEVBOX_VERSION;
+        let home = tempfile::tempdir().unwrap();
+        let no_node = home.path().join("no-node");
+        let install = |version: &str| {
+            Install::in_home(home.path(), version).map(|install| install.with_node(&no_node))
+        };
+        let server = |name: &str, version: &str| {
+            let version = version.to_owned();
+            (name.to_owned(), McpPreset::DevBox { version })
+        };
+        let offered = [
+            server("alice's app/devbox", DEVBOX_VERSION),
+            server("bob's ops/boxes", "latest"),
+        ];
+        let account = AzAccount::SignedOut;
+        let lines = built_in_mcp_lines(&offered, None, true, None, &account, install).await;
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("Azure sign-in"), "{lines:#?}");
+        let error = format!("{:#}", install("latest").unwrap_err());
+        for want in ["bob's ops/boxes", &error] {
+            assert!(lines[1].contains(want), "{want} in {lines:#?}");
+        }
+
+        let lines = built_in_mcp_lines(&[], None, true, None, &account, install).await;
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("Azure sign-in"), "{lines:#?}");
+    }
+
+    /// #5056: with RUSTUP_HOME on the missing work drive, doctor leaves out the folders' Rust
+    /// checks only when rustup says it has no toolchain, never when the `rustc` on PATH can't
+    /// start or fails otherwise.
+    #[test]
+    fn doctor_checks_rust_when_rustc_cant_start_though_the_work_drive_is_missing() {
+        let missing = crate::work_drive::missing::tests::missing_w(false);
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("rustc.exe");
+        std::fs::write(&broken, "not a program").unwrap();
+        assert!(!rust_on_drive(&missing, Some(&broken), &SystemRust));
+        assert!(rust_on_drive(&missing, None, &SystemRust));
+
+        for (said, explained) in [
+            (
+                "error: could not create home directory: 'W:\\rustup': The system cannot find \
+                 the path specified. (os error 3)",
+                true,
+            ),
+            (
+                "error: rustup could not choose a version of rustc to run, because one wasn't \
+                 specified explicitly, and no default is configured.",
+                true,
+            ),
+            ("error: toolchain 'stable' is not installed", true),
+            (
+                "error: 'rustc.exe' is not installed for the toolchain 'stable'",
+                false,
+            ),
+            ("exit code: 0xc0000135", false),
+        ] {
+            let rust = fake(|_, _| Err(ToolError::Failed(said.to_owned())));
+            let found = rust_on_drive(&missing, Some(Path::new("rustc")), &rust);
+            assert_eq!(found, explained, "{said}");
+        }
+        let works = fake(|_, _| Ok("rustc 1.101.0".to_owned()));
+        assert!(!rust_on_drive(&missing, Some(Path::new("rustc")), &works));
     }
 
     /// A fake rustup and rustc: answers each command (`rustup show active-toolchain`) by folder.

@@ -179,15 +179,20 @@ request, it detaches the drive and runs the task as SYSTEM, then checks that the
 there with its letter. A machine where SYSTEM can't mount (storage that isn't ready, a
 privilege SYSTEM lacks, an image that comes up without its letter) is found then, not at the
 next start: the setup says so, with the reason from `mount.log`, attaches the drive again and
-stops. It never detaches a drive in use, or while another profile's agent, a task or a check
-runs on the machine: the task then finds the drive in place, and the setup says that SYSTEM's
-own mount of it is untried.
+stops. A drive file that is attached by another letter is detached by that letter. The setup never
+detaches a drive in use, or while another profile's agent, a task or a check runs on the machine,
+nor one it can't lock since it has no letter: when the drive stayed attached, or Windows doesn't
+say whether it was, the setup says that SYSTEM's own mount of it is untried.
 
 **Doctor** (`proofkin doctor --profile <profile>`) checks the task: that its triggers with their
-delay, its account and its battery settings are the ones above, that it runs Windows' own
-PowerShell with exactly the setup's script and nothing else, and the last failure in `mount.log`
-with its time. It says when the task was changed or, on an English Windows, isn't there. The setup
-records which volume the drive is, so another Dev Drive that got its letter isn't taken for it.
+delay, its account, its time limit (10 minutes) and its battery settings are the setup's, that it
+runs Windows' own PowerShell with exactly the setup's script and nothing else, and the last
+failure in `mount.log` with its time. It says when the task was changed or, on an English Windows,
+isn't there. The setup records which volume the drive is, so another Dev Drive that got its letter
+isn't taken for it.
+While the record doesn't say (an earlier release's, or when Windows didn't tell), doctor says it
+couldn't verify the drive, and the setup checks the letter against the drive's file, elevated,
+before it moves anything there.
 A setup of an earlier release made the task with `/SC ONSTART` alone. Doctor names it: *the
 start-up task is an earlier release's: it tries once, only when Windows starts, never on
 battery, and logs nothing*. To repair any of these, stop the profile's agent and run:

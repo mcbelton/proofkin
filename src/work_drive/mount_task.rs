@@ -20,6 +20,8 @@ pub(super) const MOUNT_VERSION: u32 = 1;
 /// How often the task tries to mount the drive, and the seconds between two tries.
 const TRIES: u32 = 20;
 const PAUSE_SECONDS: u32 = 15;
+/// How long the task may run: its tries' pauses take 5 minutes of it.
+const TIME_LIMIT: &str = "PT10M";
 /// The log of the tries that failed, beside the drive's file.
 const LOG: &str = "mount.log";
 /// What a data partition is, as GPT names it: not the reserved one Windows adds.
@@ -130,7 +132,7 @@ pub(super) fn definition(drive: &Drive, powershell: &Path) -> String {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <StartWhenAvailable>true</StartWhenAvailable>
     <Enabled>true</Enabled>
-    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>{TIME_LIMIT}</ExecutionTimeLimit>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -232,6 +234,7 @@ fn outdated(drive: &Drive, powershell: &Path, xml: &str) -> Option<&'static str>
         ("Task/Settings/DisallowStartIfOnBatteries", "false"),
         ("Task/Settings/StopIfGoingOnBatteries", "false"),
         ("Task/Settings/StartWhenAvailable", "true"),
+        ("Task/Settings/ExecutionTimeLimit", TIME_LIMIT),
     ];
     // All that is in `part`, but that it is enabled: Windows may leave that out.
     let within = |all: &[(String, String)], part: &str| {
@@ -265,7 +268,7 @@ pub(super) fn there(facts: &dyn OsFacts, root: &Path) -> bool {
 
 /// Whether `drive` is mounted at `root`, which is `there`, as far as an unelevated process can
 /// tell: not when the volume there isn't the one the setup recorded, or isn't ReFS, as a Dev
-/// Drive is.
+/// Drive is. Without a recorded volume, a ReFS one may still be another: [`problems`] says so.
 pub(super) fn mounted(facts: &dyn OsFacts, drive: &Drive, root: &Path, there: bool) -> bool {
     let (system, id) = facts
         .volume(root)
@@ -277,8 +280,9 @@ pub(super) fn mounted(facts: &dyn OsFacts, drive: &Drive, root: &Path, there: bo
 }
 
 /// What the setup repairs of `drive`, which is `mounted` or not, and its task: nothing when the
-/// drive is mounted and its task is this release's, as its definition says or, when this account
-/// can't read it, the setup's record.
+/// drive is mounted, its volume is recorded and its task is this release's, as its definition
+/// says or, when this account can't read it, the setup's record. The repair's try checks that
+/// the letter is a partition of the drive's file, before the setup moves anything there.
 pub(super) fn problems(facts: &dyn OsFacts, drive: &Drive, mounted: bool) -> Vec<String> {
     let mut problems = Vec::new();
     if !mounted {
@@ -286,6 +290,12 @@ pub(super) fn problems(facts: &dyn OsFacts, drive: &Drive, mounted: bool) -> Vec
             "the drive isn't mounted as {}: (its file is {})",
             drive.letter,
             drive.vhdx.display()
+        ));
+    } else if drive.volume.is_none() {
+        problems.push(format!(
+            "couldn't verify that {}: is the setup's drive: its record doesn't say which volume \
+             that is",
+            drive.letter
         ));
     }
     let asked = facts.run("schtasks", &["/Query", "/TN", &drive.task, "/XML"]);
@@ -404,28 +414,71 @@ fn state(said: &str) -> Option<(u32, i64, i64)> {
     ))
 }
 
+/// What a drive's disk image is, by any letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Image {
+    Detached,
+    /// With its data partition's letter, when it has just one such partition, with a letter.
+    Attached(Option<char>),
+}
+
+/// The PowerShell that prints whether the disk image `vhdx` is attached, with the code of each
+/// data partition's letter: 0 for one without.
+fn image_script(vhdx: &Path) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; $image = Get-DiskImage -ImagePath {}; \
+         if (-not $image.Attached) {{ 'detached' }} else {{ 'attached'; \
+         Get-Partition -DiskNumber $image.Number | \
+         Where-Object {{ $_.GptType -eq '{DATA_PARTITION}' }} | \
+         ForEach-Object {{ [int]$_.DriveLetter }} }}",
+        single_quoted(&vhdx.to_string_lossy())
+    )
+}
+
+/// What [`image_script`] `said`.
+fn image(said: &str) -> Option<Image> {
+    let mut words = said.split_whitespace();
+    match words.next()? {
+        "detached" => Some(Image::Detached),
+        "attached" => {
+            let codes: Vec<u8> = words.map(str::parse).collect::<Result<_, _>>().ok()?;
+            Some(Image::Attached(match codes[..] {
+                [code] if code.is_ascii_alphabetic() => Some(code.into()),
+                _ => None,
+            }))
+        }
+        _ => None,
+    }
+}
+
 /// Runs `drive`'s task once, as Windows does, and waits for what it came to: done only when the
 /// task said so and `drive`'s letter is a partition of its own file. With `detach`, the drive is
-/// detached first, for SYSTEM to mount it, but never while anything uses it. Why it failed is
-/// what this run logged, never an earlier one.
+/// detached first, whatever letter it has, for SYSTEM to mount it, but never while anything uses
+/// it: one that stayed attached, or may have, is said to be untried. Why it failed is what this
+/// run logged, never an earlier one.
 pub(super) fn try_task(machine: &dyn Trial, drive: &Drive, detach: bool) -> Result<String, String> {
     let (letter, task) = (drive.letter, drive.task.as_str());
-    let image = single_quoted(&drive.vhdx.to_string_lossy());
+    let file = single_quoted(&drive.vhdx.to_string_lossy());
     let schtasks = |does: &str| machine.run(&OsCommand::new("schtasks", &[does, "/TN", task]));
     let ours = || machine.run(&powershell(&check_drive_script(&drive.vhdx, letter)));
     let on_image = |does: &str| {
         machine.run(&powershell(&format!(
-            "$ErrorActionPreference = 'Stop'; $null = {does} -ImagePath {image}"
+            "$ErrorActionPreference = 'Stop'; $null = {does} -ImagePath {file}"
         )))
+    };
+    let image_now = || {
+        let said = machine.run(&powershell(&image_script(&drive.vhdx)));
+        said.ok().and_then(|said| image(&said))
     };
     // One that still runs would make Windows drop this run.
     let _ = schtasks("/End");
-    let attached = ours().is_ok();
-    let detached = attached
-        && detach
-        && machine
-            .hold(letter)
-            .is_some_and(|_held| on_image("Dismount-DiskImage").is_ok());
+    let before = image_now();
+    let detached = match before {
+        Some(Image::Attached(Some(at))) if detach => machine
+            .hold(at)
+            .is_some_and(|_held| on_image("Dismount-DiskImage").is_ok()),
+        _ => false,
+    };
     let asked = || {
         let said = machine.run(&powershell(&state_script(task)))?;
         state(&said).ok_or_else(|| format!("couldn't read the task's state: {said:?}"))
@@ -450,11 +503,17 @@ pub(super) fn try_task(machine: &dyn Trial, drive: &Drive, detach: bool) -> Resu
         Err(last)
     };
     match run() {
-        Ok(()) if attached && !detached => Ok(format!(
+        Ok(()) if detached || before == Some(Image::Detached) => {
+            Ok(format!("SYSTEM mounted it as {letter}:"))
+        }
+        Ok(()) if before == Some(Image::Attached(Some(letter))) => Ok(format!(
             "the task ran and found the drive in place: {letter}: is in use, so it stayed \
              attached, and SYSTEM's own mount of it is untried until Windows starts again"
         )),
-        Ok(()) => Ok(format!("SYSTEM mounted it as {letter}:")),
+        Ok(()) => Ok(format!(
+            "the task ran, and {letter}: is the drive's, but the drive wasn't detached first, so \
+             SYSTEM's own mount of it is untried until Windows starts again"
+        )),
         Err(why) => {
             let logged = machine.log(&log);
             // Shorter than before: the task emptied it, as it does past 1 MB.
@@ -463,7 +522,7 @@ pub(super) fn try_task(machine: &dyn Trial, drive: &Drive, detach: bool) -> Resu
                 Some(last) => format!("{last} ({why}; see {})", log.display()),
                 None => format!("{why}; it logged no failure in {}", log.display()),
             };
-            let back = detached && ours().is_err();
+            let back = detached && !matches!(image_now(), Some(Image::Attached(_)));
             if back && let Err(error) = on_image("Mount-DiskImage -StorageType VHDX") {
                 return Err(format!("{reason}; attaching it again failed too: {error}"));
             }
@@ -502,12 +561,14 @@ function Start-Sleep($Seconds) { Say ('sleep ' + $Seconds) };
 function icacls { };
 ";
 
-    /// Runs the task's own script with [`STAND_INS`]: its exit status, what the stand-ins were
-    /// asked and what it logged, without the times. None where there is no PowerShell.
-    fn run_script(attached: bool, letter: &str, fails: u32) -> Option<(i32, Vec<String>, String)> {
-        let dir = tempfile::tempdir().unwrap();
-        let drive = made_drive(&dir.path().join("it's a drive.vhdx"));
-        let script = script_lines(&drive).join(" ");
+    /// Runs `script` with [`STAND_INS`], the disk image as `attached`, `letter` and `fails` say.
+    /// None where there is no PowerShell.
+    fn with_stand_ins(
+        attached: bool,
+        letter: &str,
+        fails: u32,
+        script: &str,
+    ) -> Option<std::process::Output> {
         let prelude = format!(
             "$global:attached = ${attached}; $global:letter = {letter}; $global:fails = {fails};"
         );
@@ -516,13 +577,22 @@ function icacls { };
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg(format!("{prelude}{STAND_INS}{script}"))
             .output();
-        let ran = match ran {
+        match ran {
             Err(error) if !cfg!(windows) && std::env::var_os("CI").is_none() => {
                 eprintln!("skipped: {program}: {error}");
-                return None;
+                None
             }
-            ran => ran.unwrap(),
-        };
+            ran => Some(ran.unwrap()),
+        }
+    }
+
+    /// Runs the task's own script with [`STAND_INS`]: its exit status, what the stand-ins were
+    /// asked and what it logged, without the times. None where there is no PowerShell.
+    fn run_script(attached: bool, letter: &str, fails: u32) -> Option<(i32, Vec<String>, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = made_drive(&dir.path().join("it's a drive.vhdx"));
+        let script = script_lines(&drive).join(" ");
+        let ran = with_stand_ins(attached, letter, fails, &script)?;
         let said = String::from_utf8_lossy(&ran.stdout);
         let asked = said.lines().map(|line| line.trim().to_owned()).collect();
         let log = std::fs::read_to_string(log_path(&drive)).unwrap_or_default();
@@ -655,6 +725,8 @@ function icacls { };
             replaced("<LogonTrigger>", "<LogonTrigger><UserId>me</UserId>"),
             replaced("<UserId>S-1-5-18<", "<UserId>S-1-5-19<"),
             replaced("<Enabled>true<", "<Enabled>false<"),
+            replaced("PT10M", "PT1S"),
+            replaced("    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>\n", ""),
         ] {
             let found = outdated(&drive, &powershell, &changed);
             assert!(
@@ -690,6 +762,12 @@ function icacls { };
     /// `logs`: what it was asked, by the program or cmdlet.
     struct FakeTrial {
         attached: Cell<bool>,
+        /// The letter of the disk image's partition.
+        letter: Cell<Option<char>>,
+        /// Windows doesn't say what the disk image is.
+        unread: bool,
+        /// The letter of the volume that was locked.
+        held: Cell<Option<char>>,
         used: bool,
         /// Another volume has the letter once the task ran.
         other_volume: bool,
@@ -705,6 +783,9 @@ function icacls { };
         fn new(status: u32, logs: &'static str) -> Self {
             Self {
                 attached: Cell::new(true),
+                letter: Cell::new(Some('W')),
+                unread: false,
+                held: Cell::new(None),
                 used: false,
                 other_volume: false,
                 status,
@@ -728,11 +809,21 @@ function icacls { };
                     let state = if running { 4 } else { 3 };
                     return Ok(format!("{state} {} {}", self.ran.get(), self.status));
                 }
+                if text.contains("'detached'") {
+                    let code = self.letter.get().map_or(0, u32::from);
+                    return match (self.unread, self.attached.get()) {
+                        (true, _) => Err("The storage service is busy.".into()),
+                        (_, true) => Ok(format!("attached\r\n{code}\r\n")),
+                        (_, false) => Ok("detached\r\n".into()),
+                    };
+                }
                 assert!(
                     text.contains("is not a partition of the disk image"),
                     "{text}"
                 );
-                let ours = self.attached.get() && !(self.other_volume && self.ran.get() > 0);
+                let ours = self.attached.get()
+                    && self.letter.get() == Some('W')
+                    && !(self.other_volume && self.ran.get() > 0);
                 return ours
                     .then(String::new)
                     .ok_or_else(|| "W: is another volume".into());
@@ -741,7 +832,10 @@ function icacls { };
             match asked {
                 "/Run" => {
                     self.ran.set(self.ran.get() + 1);
-                    self.attached.set(self.attached.get() || self.status == 0);
+                    if self.status == 0 {
+                        self.attached.set(true);
+                        self.letter.set(Some('W'));
+                    }
                     self.log.borrow_mut().push_str(self.logs);
                 }
                 "Dismount-DiskImage" => self.attached.set(false),
@@ -751,7 +845,8 @@ function icacls { };
             Ok(String::new())
         }
 
-        fn hold(&self, _letter: char) -> Option<Box<dyn Any>> {
+        fn hold(&self, letter: char) -> Option<Box<dyn Any>> {
+            self.held.set(Some(letter));
             (!self.used).then(|| Box::new(()) as Box<dyn Any>)
         }
 
@@ -787,6 +882,76 @@ function icacls { };
         }
     }
 
+    /// #5056: a disk image attached by another letter is detached by that one, once nothing uses
+    /// it, for SYSTEM to mount it. One that stayed attached, or may have, isn't said to be
+    /// SYSTEM's mount.
+    #[test]
+    fn the_try_of_the_task_detaches_the_image_by_its_own_letter_or_says_it_is_untried() {
+        let drive = made_drive(Path::new(r"C:\D\w.vhdx"));
+        let at = |letter: Option<char>, status: u32| FakeTrial {
+            letter: Cell::new(letter),
+            ..FakeTrial::new(status, "")
+        };
+        let detached = FakeTrial {
+            attached: Cell::new(false),
+            ..FakeTrial::new(0, "")
+        };
+        let used = FakeTrial {
+            used: true,
+            ..at(Some('E'), 0)
+        };
+        let unread = FakeTrial {
+            unread: true,
+            ..at(Some('W'), 0)
+        };
+        let tried = &["/End", "Dismount-DiskImage", "/Run"][..];
+        let only_ran = &["/End", "/Run"][..];
+        for (what, machine, held, asked, mounted) in [
+            ("another letter", at(Some('E'), 0), Some('E'), tried, true),
+            ("not attached", detached, None, only_ran, true),
+            ("in use by another letter", used, Some('E'), only_ran, false),
+            ("no letter", at(None, 0), None, only_ran, false),
+            ("Windows didn't say", unread, None, only_ran, false),
+        ] {
+            let said = try_task(&machine, &drive, true).unwrap();
+            assert_eq!(machine.held.get(), held, "{what}");
+            assert_eq!(*machine.asked.borrow(), asked, "{what}");
+            assert_eq!(said == "SYSTEM mounted it as W:", mounted, "{what}: {said}");
+            assert_eq!(
+                said.contains("is untried until"),
+                !mounted,
+                "{what}: {said}"
+            );
+        }
+
+        let fails = at(Some('E'), 1);
+        try_task(&fails, &drive, true).unwrap_err();
+        assert!(fails.attached.get(), "attached again");
+    }
+
+    /// #5056: what PowerShell prints of the disk image is read as what it is, with its data
+    /// partition's letter and not the reserved one's.
+    #[test]
+    fn the_disk_image_is_read_with_its_data_partitions_letter() {
+        let script = image_script(Path::new(r"C:\it's a drive.vhdx"));
+        for (attached, letter, want) in [
+            (false, "'W'", Image::Detached),
+            (true, "[char]'E'", Image::Attached(Some('E'))),
+            (true, "[char]0", Image::Attached(None)),
+        ] {
+            let Some(ran) = with_stand_ins(attached, letter, 0, &script) else {
+                return;
+            };
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert_eq!(image(&said), Some(want), "{ran:?}");
+        }
+        let two = image("attached\n69\n70\n");
+        assert_eq!(two, Some(Image::Attached(None)), "no one letter to lock");
+        for unclear in ["", "attached E", "busy"] {
+            assert_eq!(image(unclear), None, "{unclear}");
+        }
+    }
+
     /// #5056: a task that started isn't one that worked: the try fails with the reason this run
     /// logged, never an earlier run's, and attaches the drive again; and it fails when the task
     /// says it is done but the letter is another volume's.
@@ -815,6 +980,31 @@ function icacls { };
         assert!(why.contains("W: is another volume"), "{why}");
     }
 
+    /// #5056: a ReFS volume on the drive's letter isn't called the setup's drive while the
+    /// record doesn't say which volume that is: doctor says it couldn't verify it.
+    #[test]
+    fn doctor_says_it_couldnt_verify_a_drive_whose_volume_isnt_recorded() {
+        let home = tempfile::tempdir().unwrap();
+        let drive = made_drive(Path::new(r"C:\D\w.vhdx"));
+        save_record(home.path(), &recorded(&drive, Path::new(r"W:\proofkin"))).unwrap();
+        let xml = definition(&drive, &powershell_path(Path::new(r"C:\Windows")));
+        let facts = Fake::new(Os::Windows)
+            .var("SystemRoot", r"C:\Windows")
+            .answer_prefix("schtasks /Query", Ok(&xml))
+            .exists(&[r"W:\"])
+            .volume(r"W:\", r"W:\", "ReFS")
+            .volume_id(r"\\?\Volume{2}\");
+        let no_log = |_: &Path| Err(std::io::ErrorKind::NotFound.into());
+        let found = finding(home.path(), "p", &facts, &no_log).unwrap();
+        assert_eq!(found.status, Status::Miss, "{}", found.detail);
+        for want in [
+            "couldn't verify that W: is the setup's drive",
+            "Fix: proofkin setup work-drive --profile p",
+        ] {
+            assert!(found.detail.contains(want), "{want} in {}", found.detail);
+        }
+    }
+
     /// #5056: doctor names an earlier release's task though the drive is mounted, by its
     /// definition or, when it can't be read, the setup's record; one that was changed or is
     /// gone; a drive that isn't mounted; and the last failure in the log, with the command that
@@ -823,6 +1013,8 @@ function icacls { };
     fn doctor_names_an_earlier_releases_mount_task_and_the_last_failure() {
         let home = tempfile::tempdir().unwrap();
         let mut drive = made_drive(Path::new(r"C:\D\w.vhdx"));
+        let id = r"\\?\Volume{1}\";
+        drive.volume = Some(id.to_owned());
         let xml = definition(&drive, &powershell_path(Path::new(r"C:\Windows")));
         let boot_only = xml.replace("LogonTrigger", "OtherTrigger");
         let on_mains = xml.replace("OnBatteries>false", "OnBatteries>true");
@@ -857,7 +1049,8 @@ function icacls { };
                 .var("SystemRoot", r"C:\Windows")
                 .answer_prefix("schtasks /Query", answer);
             if there {
-                facts = facts.exists(&[r"W:\"]).volume(r"W:\", r"W:\", "ReFS");
+                let mounted = facts.exists(&[r"W:\"]).volume(r"W:\", r"W:\", "ReFS");
+                facts = mounted.volume_id(id);
             }
             let found = finding(home.path(), "p", &facts, &|path| {
                 assert_eq!(path, Path::new(r"C:\D\mount.log"));

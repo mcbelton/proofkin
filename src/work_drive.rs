@@ -3029,6 +3029,7 @@ pub(crate) mod tests {
             ])
             .volume(&text(root.path()), r"C:\", "NTFS")
             .volume(&text(&drive), r"W:\", "ReFS")
+            .volume_id(r"\\?\Volume{1}\")
             .answer("fsutil devdrv query", Ok(ALLOWED))
             .answer("fsutil devdrv query C:", Ok(NOT_DEV_DRIVE))
             .answer("fsutil devdrv query W:", Ok(TRUSTED))
@@ -3398,7 +3399,9 @@ pub(crate) mod tests {
         let cargo = work.join("caches").join("cargo");
         fs::create_dir_all(cargo.join("bin")).unwrap();
         fs::write(cargo.join("bin").join("cargo.exe"), "cargo").unwrap();
-        let made = made_drive(Path::new(r"C:\ProgramData\Proofkin\work-drive.vhdx"));
+        let id = r"\\?\Volume{1}\";
+        let mut made = made_drive(Path::new(r"C:\ProgramData\Proofkin\work-drive.vhdx"));
+        made.volume = Some(id.to_owned());
         save_record(&home, &recorded(&made, &work)).unwrap();
         let facts = Fake::new(Os::Windows)
             .var("CARGO_HOME", &text(&cargo))
@@ -3406,6 +3409,7 @@ pub(crate) mod tests {
             .exists(&[text(root.path()).as_str(), text(&cargo).as_str()])
             .volume(&text(root.path()), r"C:\", "NTFS")
             .volume(&text(&drive), r"W:\", "ReFS")
+            .volume_id(id)
             .answer("fsutil devdrv query", Ok(ALLOWED))
             .answer("fsutil devdrv query C:", denied())
             .answer("fsutil devdrv query W:", denied())
@@ -3448,10 +3452,12 @@ pub(crate) mod tests {
             let mut old = made_drive(Path::new(r"C:\ProgramData\Proofkin\work-drive.vhdx"));
             old.task_version = 0;
             save_record(&home, &recorded(&old, &work)).unwrap();
+            let id = r"\\?\Volume{1}\";
             let facts = Fake::new(Os::Windows)
                 .exists(&[text(root.path()).as_str()])
                 .volume(&text(root.path()), r"C:\", "NTFS")
                 .volume(&text(&drive), r"W:\", "ReFS")
+                .volume_id(id)
                 .answer("fsutil devdrv query", Ok(ALLOWED))
                 .answer_prefix("fsutil devdrv query ", denied())
                 .answer_prefix("schtasks /Query", denied());
@@ -3501,12 +3507,13 @@ pub(crate) mod tests {
             let (outcome, said) = repair(&machine);
             assert_eq!(outcome.unwrap(), Outcome::Done, "{said}");
             drop(running);
-            let made = made_drive(&old.vhdx);
+            let mut made = made_drive(&old.vhdx);
             assert_eq!(
                 *machine.elevated.borrow(),
                 [true, false].map(|detach| task_batch(&made, detach).unwrap()),
                 "one elevation each, and the drive stays attached while another agent runs"
             );
+            made.volume = Some(id.to_owned());
             assert_eq!(load_record(&home).unwrap().unwrap().drive, Some(made));
 
             let (outcome, said) = repair(&machine);
@@ -3564,6 +3571,57 @@ pub(crate) mod tests {
             assert_eq!(missing, !mounted, "{said}");
             assert_eq!(said.contains("Copy "), mounted, "{said}");
         }
+    }
+
+    /// #5056: while the record doesn't say which volume the drive is, as when Windows didn't
+    /// tell, the setup doesn't trust a Dev Drive on its letter: it has the elevated try check
+    /// the letter against the drive's file first, and moves nothing when that fails.
+    #[test]
+    fn the_setup_verifies_a_drive_whose_volume_isnt_recorded_before_it_moves_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let profile = profile_in(&home);
+        let notes = profile.worktrees_dir().join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        let drive = root.path().join("W");
+        let work = drive.join("proofkin");
+        fs::create_dir_all(&work).unwrap();
+        let made = made_drive(Path::new(r"C:\ProgramData\Proofkin\work-drive.vhdx"));
+        save_record(&home, &recorded(&made, &work)).unwrap();
+        // Windows tells the volume's file system, never its name.
+        let facts = Fake::new(Os::Windows)
+            .exists(&[text(root.path()).as_str(), text(&work).as_str()])
+            .volume(&text(root.path()), r"C:\", "NTFS")
+            .volume(&text(&drive), r"W:\", "ReFS")
+            .answer("fsutil devdrv query", Ok(ALLOWED))
+            .answer_prefix("fsutil devdrv query ", denied())
+            .answer_prefix("schtasks /Query", denied());
+        let mut machine = FakeMachine::new(facts);
+        machine.roots = vec![('W', drive)];
+        let unverified = "couldn't verify that W: is the setup's drive";
+        let run = |machine: &FakeMachine| {
+            let yes = Answers::new(&["y"]);
+            run_setup(&profile, &Options::default(), machine, &yes)
+        };
+
+        machine.try_fails = Some("W: is not a partition of the disk image".to_owned());
+        let (outcome, said) = run(&machine);
+        let error = format!("{:#}", outcome.unwrap_err());
+        assert!(
+            error.contains("not a partition of the disk image"),
+            "{error}"
+        );
+        assert_says(&said, &[unverified]);
+        assert!(notes.is_dir(), "moved to an unverified drive: {said}");
+
+        machine.try_fails = None;
+        let (outcome, said) = run(&machine);
+        assert_eq!(outcome.unwrap(), Outcome::Done, "{said}");
+        assert!(!notes.exists(), "{said}");
+        let kept = load_record(&home).unwrap().unwrap().drive.unwrap();
+        assert_eq!(kept.volume, None);
+        let (_, said) = run_setup(&profile, &dry_run(), &machine, &Answers::default());
+        assert_says(&said, &[unverified]);
     }
 
     /// #2268: when two of the profile's places hold a folder of one name (its own work folder's
