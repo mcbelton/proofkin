@@ -654,6 +654,8 @@ pub struct WorkIq {
     /// The channels where the policy refused the account's last check or message, whatever
     /// `policy` says.
     pub refused: Vec<Refusal>,
+    /// Why `refused` can't be read, if it can't: any channel may be one of them.
+    pub unread: Option<String>,
     /// The IDs of the channels where the last message to code owners was posted.
     pub posted: Vec<String>,
     pub budgets: Vec<Budget>,
@@ -678,12 +680,17 @@ impl WorkIq {
         }
         let (no_account, refused) = match profile.workiq_account() {
             Ok((holder, account)) => (None, channel_refusals::of(&holder, &account)),
-            Err(e) => (Some(format!("{e:#}")), Vec::new()),
+            Err(e) => (Some(format!("{e:#}")), Ok(Vec::new())),
+        };
+        let (refused, unread) = match refused {
+            Ok(refused) => (refused, None),
+            Err(e) => (Vec::new(), Some(format!("{e:#}"))),
         };
         Self {
             no_account,
             policy: Policy::NotKnown,
             refused,
+            unread,
             posted: outbox::posted_in(&profile.dir),
             budgets,
         }
@@ -708,8 +715,11 @@ impl WorkIq {
         }
     }
 
-    /// What stops messages in `channel` when the policy refused the last one there.
+    /// What stops messages in `channel` when the policy refused the last one there, or may have.
     pub(super) fn denied_in(&self, channel: Option<&ChannelRef>) -> Option<Limit> {
+        if let Some(why) = &self.unread {
+            return Some(Limit::RefusalsUnread(why.clone()));
+        }
         (self.policy_in(channel) == Policy::Denied).then(|| {
             let refusal = self.refusal_in(channel);
             let words = refusal.map(|refusal| (refusal.why.clone(), refusal.fix.clone()));
@@ -739,6 +749,8 @@ pub enum Limit {
         why: String,
         fix: String,
     },
+    /// Whether the policy refused the last message in the channel can't be read, and why.
+    RefusalsUnread(String),
     Budget(Budget),
 }
 
@@ -768,6 +780,10 @@ impl Limit {
                      --channel`): its refusal holds until a check posts there"
                 )
             }
+            Self::RefusalsUnread(why) => format!(
+                "whether Work IQ's policy refused the last message in this channel can't be \
+                 read: {why}"
+            ),
             Self::Budget(budget) => budget.describe(),
         }
     }
@@ -911,6 +927,7 @@ mod tests {
             no_account: None,
             policy,
             refused: Vec::new(),
+            unread: None,
             posted: Vec::new(),
             budgets: vec![budget(Per::Day, 200, day), budget(Per::Run, 25, run)],
         }

@@ -1068,8 +1068,8 @@ happens on the pull request's host, and nothing here changes who may approve.
   wasn't posted is tried again an hour later: Work IQ couldn't be reached or didn't start in 2
   minutes, had too many requests, or needs a new sign-in, consent or billing, or the profile's
   budget is used up. The settings are read again just before the post, so turning messages off,
-  changing the channel, or turning the mention of the whole channel on or off stops a message
-  that is still on its way.
+  changing the channel or the Work IQ account, or turning the mention of the whole channel on or
+  off stops a message that is still on its way.
   A new head sends a new message only once its checks pass, and at most every 4 hours for a pull
   request. A message that fails never fails or delays the step.
 - **What is kept of each message.** The pull requests, the people it named, the time and the
@@ -1086,7 +1086,9 @@ happens on the pull request's host, and nothing here changes who may approve.
   budgets.
 - **The tenant's policy still applies.** Work IQ's policy allows no changes by default; a
   refusal is a decision, and is told as such. One of a channel check or of a message stops the
-  messages in that channel until a check posts there.
+  messages in that channel until a check posts there. While the file that keeps these refusals
+  can't be read or saved, no message is posted. If saving one fails only after the post, that
+  pull request isn't asked for again at the same commit in that channel.
 
 ## Known limits
 

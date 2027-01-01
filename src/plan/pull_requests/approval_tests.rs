@@ -740,6 +740,110 @@ async fn a_setting_changed_while_work_iq_starts_stops_the_message_on_its_way() {
     }
 }
 
+/// A Work IQ account the owner changes while Work IQ is still starting stops the message on its
+/// way, which would go out as the one before. It goes an hour later with the account used then.
+#[tokio::test]
+async fn an_account_changed_while_work_iq_starts_stops_the_message_on_its_way() {
+    let boss = Boss::on(&json!({}));
+    boss.mark("hang-start");
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    boss.shows(1, "sending").await;
+    let mut profile = boss.profile.clone();
+    let account = profile.config.workiq.as_mut().unwrap();
+    account.connection = WorkIqConnection::Cli {
+        account: Some("grace@contoso.example".into()),
+        program: Some(fake_cli(boss.dir.path())),
+    };
+    account.upn = "grace@contoso.example".into();
+    account.display_name = "Grace Example".into();
+    profile.save().unwrap();
+    boss.unmark("hang-start");
+    boss.says(1, "the Work IQ account was changed").await;
+    assert!(boss.posts().is_empty(), "{:?}", boss.posts());
+
+    boss.wait(60);
+    tokio::time::sleep(PACE * 10).await;
+    boss.wait(5);
+    boss.shows(1, "sent").await;
+    let posts = boss.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let html = posts[0]["jsonBody"]["body"]["content"].as_str().unwrap();
+    assert!(
+        html.contains("Sent by Proofkin for Grace Example"),
+        "{html}"
+    );
+}
+
+/// While the channels the policy refused can't be read, or a refusal couldn't be saved, nothing
+/// is posted, and the card says why. It goes once they can be.
+#[tokio::test]
+async fn nothing_is_posted_while_a_refusal_cant_be_read_or_saved() {
+    let boss = Boss::on(&json!({}));
+    let refusals = crate::workiq::channel_refusals::path(&boss.profile);
+    std::fs::write(&refusals, "not JSON").unwrap();
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    let card = boss
+        .says(
+            1,
+            "policy refused the last message in this channel can't be read",
+        )
+        .await;
+    assert_eq!(card["state"], "cant-send", "{card}");
+
+    std::fs::remove_file(&refusals).unwrap();
+    // A folder in the lock's place: the file can be read, but not changed.
+    let lock = refusals.with_file_name("workiq-channel-refusals.json.lock");
+    std::fs::create_dir(&lock).unwrap();
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    boss.says(1, "a refusal of Work IQ's policy couldn't be saved")
+        .await;
+    assert!(boss.posts().is_empty(), "{:?}", boss.posts());
+
+    std::fs::remove_dir(&lock).unwrap();
+    boss.wait(60);
+    tokio::time::sleep(PACE * 10).await;
+    boss.wait(5);
+    boss.shows(1, "sent").await;
+    assert_eq!(boss.posts().len(), 1);
+}
+
+/// A policy's refusal that couldn't be saved after the post still keeps the same head from being
+/// asked for again, also once the file can be read.
+#[tokio::test]
+async fn a_head_whose_refusal_couldnt_be_saved_isnt_asked_for_again() {
+    let boss = Boss::on(&json!({}));
+    let refusals = crate::workiq::channel_refusals::path(&boss.profile);
+    boss.mark("refuse");
+    boss.mark("hang");
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    for _ in 0..3_000 {
+        if !boss.posts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(PACE).await;
+    }
+    assert_eq!(boss.posts().len(), 1);
+    std::fs::write(&refusals, "not JSON").unwrap();
+    boss.unmark("hang");
+    boss.says(1, "Who can change it").await;
+
+    std::fs::remove_file(&refusals).unwrap();
+    for _ in 0..2 {
+        boss.wait(65);
+        tokio::time::sleep(PACE * 10).await;
+    }
+    assert_eq!(boss.card(1)["state"], "cant-send", "{}", boss.card(1));
+    assert_eq!(boss.posts().len(), 1);
+}
+
 /// Once a check posts in a channel whose policy refused a message, that message's pull request
 /// is asked for again, at the same head. Until then its refusal is told in Work IQ's words.
 #[tokio::test]

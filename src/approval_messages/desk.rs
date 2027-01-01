@@ -553,15 +553,43 @@ impl Sender for Desk {
     }
 
     async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer {
+        let connect = || {
+            let profile = self.profile.reload()?;
+            let (holder, account) = profile.workiq_account()?;
+            anyhow::Ok((client_for_profile(&profile)?, holder, account))
+        };
+        let (client, holder, account) = match connect() {
+            Ok(connected) => connected,
+            Err(error) => {
+                return Answer::NotSent {
+                    why: said_of(&error),
+                    fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
+                };
+            }
+        };
+        // The client posts as the account it was made for, whatever the owner chose since.
+        let same_account = |setup: &Setup| {
+            let (now_holder, now) = setup.profile.workiq_account()?;
+            anyhow::Ok(
+                now_holder.dir == holder.dir
+                    && (&now.connection, &now.upn, &now.tenant_id)
+                        == (&account.connection, &account.upn, &account.tenant_id),
+            )
+        };
         let still = || {
             let now = (self.setup())
                 .map_err(|error| said_of(&error))
                 .and_then(|setup| {
                     let channel = setup.channel(repo)?;
-                    Ok((channel, setup.of(repo).0.mention_channel()))
+                    let same = same_account(&setup).map_err(|error| said_of(&error))?;
+                    Ok((channel, setup.of(repo).0.mention_channel(), same))
                 });
             let (why, fix) = match now {
-                Ok((now, mentions))
+                Ok((_, _, false)) => (
+                    "the Work IQ account was changed before the post".to_owned(),
+                    "wait for the next try, which posts with the account used then",
+                ),
+                Ok((now, mentions, true))
                     if (&now.team_id, &now.channel_id) == (&to.team_id, &to.channel_id) =>
                 {
                     if mentions == message.mentions_channel() {
@@ -573,7 +601,7 @@ impl Sender for Desk {
                         "wait for the next try, which goes by the setting then",
                     )
                 }
-                Ok((now, _)) => (
+                Ok((now, _, true)) => (
                     format!(
                         "the channel was changed to {} before the post",
                         now.describe()
@@ -590,21 +618,8 @@ impl Sender for Desk {
                 fix: fix.to_owned(),
             })
         };
-        let connect = || {
-            let profile = self.profile.reload()?;
-            let (holder, account) = profile.workiq_account()?;
-            anyhow::Ok((client_for_profile(&profile)?, holder, account))
-        };
-        match connect() {
-            Ok((client, holder, account)) => {
-                let body = message.teams_body();
-                notice::send_approval(&client, &holder, &account, to, body, still).await
-            }
-            Err(error) => Answer::NotSent {
-                why: said_of(&error),
-                fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
-            },
-        }
+        let body = message.teams_body();
+        notice::send_approval(&client, &holder, &account, to, body, still).await
     }
 }
 

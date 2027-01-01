@@ -221,7 +221,9 @@ pub(crate) async fn send_approval_test(
 /// Reaching Work IQ can take minutes, so `still` is asked just before the post: when it gives an
 /// answer, that is the answer, and nothing is posted.
 /// When the tenant's policy refuses it, that is kept for the channel (see
-/// [`channel_refusals`]), so that no other message is tried there.
+/// [`channel_refusals`]), so that no other message is tried there. Nothing is posted while that
+/// couldn't be kept. If keeping it fails after the post all the same, the answer isn't told as
+/// the policy's, so that the outbox's own log keeps the same head from being asked for again.
 pub(crate) async fn send_approval(
     client: &Client,
     holder: &Profile,
@@ -256,17 +258,34 @@ pub(crate) async fn send_approval(
             fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
         };
     }
+    if let Err(error) = channel_refusals::check_saves(holder) {
+        return Answer::NotSent {
+            why: format!("a refusal of Work IQ's policy couldn't be saved: {error:#}"),
+            fix: format!(
+                "make sure that Proofkin can read and write {}",
+                channel_refusals::path(holder).display()
+            ),
+        };
+    }
     if let Err(changed) = still() {
         return changed;
     }
     let context = CallContext::local(Purpose::ApprovalMessage);
     let (answer, failure) = write_check::post_in_channel(client, &context, &change).await;
+    let mut unkept = false;
     if answer.denied()
         && let Err(error) = channel_refusals::note(holder, account, channel_id, &answer)
     {
         eprintln!("couldn't keep that Work IQ's policy refused a message: {error:#}");
+        unkept = true;
     }
     match answer {
+        Answer::Refused { why, who, fix, .. } if unkept => Answer::Refused {
+            why,
+            who,
+            fix,
+            policy: false,
+        },
         Answer::Refused { why, fix, .. } if failure.as_ref().is_some_and(write_check::passes) => {
             Answer::NotSent { why, fix }
         }

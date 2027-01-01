@@ -46,14 +46,23 @@ pub fn path(holder: &Profile) -> PathBuf {
     holder.dir.join(FILE)
 }
 
-/// The refusals of `holder`'s `account`, one for a channel. While the file can't be read, none is
-/// known.
-pub fn of(holder: &Profile, account: &WorkIqAccount) -> Vec<Refusal> {
-    let kept: Refusals = crate::inbox::read(&path(holder)).unwrap_or_default();
-    kept.refused
+/// The refusals of `holder`'s `account`, one for a channel. An error says that they can't be
+/// read: any channel may have one then.
+pub fn of(holder: &Profile, account: &WorkIqAccount) -> Result<Vec<Refusal>> {
+    let kept: Refusals = crate::inbox::read(&path(holder))?;
+    Ok(kept
+        .refused
         .into_iter()
         .filter(|refusal| refusal.is_of(account))
-        .collect()
+        .collect())
+}
+
+/// Checks that a refusal could be kept for `holder` now, by saving those it has again.
+pub(super) fn check_saves(holder: &Profile) -> Result<()> {
+    let path = path(holder);
+    let _lock = FileLock::acquire(&path)?;
+    let kept: Refusals = crate::inbox::read(&path)?;
+    crate::inbox::write(&path, &kept)
 }
 
 /// Keeps what `report`, of a check with `holder`'s `account`, says of its channel.

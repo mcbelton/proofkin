@@ -17,7 +17,8 @@
 //!   outcome follows it there, as after a crash, it may have been sent, and it counts as sent.
 //!   One that was certainly not posted ([`Outcome::NotSent`]) is tried again, an hour later. A
 //!   refusal is a decision: that head isn't asked for again while the same channel is chosen,
-//!   or, when the tenant's policy refused it, while that refusal is on record.
+//!   or, when the tenant's policy refused it, while that refusal is on record. A policy's
+//!   refusal that couldn't be put on record counts as any other.
 //! - **What is left out stays out**: an approval, a merge or a close drops a pull request that
 //!   isn't sent yet, as does the owner ([`Outbox::leave_out`]). A message on its way can't be
 //!   taken back. One that lacks a detail waits until its step reports other facts, or an hour.
@@ -136,8 +137,8 @@ pub enum Outcome {
         why: String,
         who: String,
         fix: String,
-        /// The tenant's policy refused it: it holds while that is on record (see
-        /// [`crate::workiq::channel_refusals`]).
+        /// The tenant's policy refused it, and that was put on record: it holds while it is there
+        /// (see [`crate::workiq::channel_refusals`]).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         policy: bool,
     },
