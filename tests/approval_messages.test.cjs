@@ -1136,6 +1136,17 @@ async function askCases() {
   assert.ok($("#approval-ask-shown").hidden);
   assert.equal(askSaid(), "");
 
+  // An answer cut short, which reads as {}, or without all of the preview is said, and shows none.
+  for (const incomplete of [{}, asked({ warnings: undefined }), asked({ pulls: [{ number: 7, url: LINK }] }), asked({ text: null })]) {
+    answers.set(ASK, incomplete);
+    await askShow();
+    assert.equal(askError(), "Proofkin's answer was incomplete, so there is no message to show. Nothing was sent: try again.");
+    assert.equal(askSaid(), "");
+    assert.ok($("#approval-ask-shown").hidden && $("#approval-ask-send").hidden);
+    assert.equal(words($("#approval-ask-show")), "Show the message");
+    assert.equal(document.activeElement, $("#approval-ask-show"));
+  }
+
   // The preview: each link once sent, and everything in it as text.
   requests.length = 0;
   const teams = "https://teams.microsoft.com/l/message/1";

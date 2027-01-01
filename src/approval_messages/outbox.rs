@@ -22,7 +22,8 @@
 //! - **The owner may ask at any time** ([`Outbox::send_by_hand`], for [`super::ask`]), also within
 //!   those 4 hours and for a head that was asked for. All else here holds for that message too: it
 //!   is saved before the call, counts as one of the day's, and keeps the queue from asking for the
-//!   same head again, also when it wasn't posted: only the owner asks again then.
+//!   same head again, also when it wasn't posted or was refused, whatever is changed after that:
+//!   only the owner asks again then.
 //! - **What is left out stays out**: an approval, a merge or a close drops a pull request that
 //!   isn't sent yet, as does the owner ([`Outbox::leave_out`]). A message on its way can't be
 //!   taken back. One that lacks a detail waits until its step reports other facts, or an hour.
@@ -243,8 +244,9 @@ impl Asked {
     /// desk reports nothing while a policy's refusal is on record, so one never counts here.
     fn settles(&self, to: &ChannelRef) -> bool {
         match &self.outcome {
-            // The owner was told that theirs isn't tried again.
-            Outcome::NotSent { .. } => self.by_hand,
+            // Only the owner asks again after theirs, also once what refused it is gone.
+            Outcome::NotSent { .. } | Outcome::Refused { .. } if self.by_hand => true,
+            Outcome::NotSent { .. } => false,
             Outcome::Refused { policy, .. } => !policy && self.went_to(to),
             Outcome::Sent { .. } | Outcome::MayHaveBeenSent { .. } => true,
         }
@@ -1638,6 +1640,56 @@ mod tests {
         boss.wait(4 * 60 + 5);
         assert_eq!(boss.send(&teams).await, 1);
         assert_eq!(teams.asked(), [[101]]);
+    }
+
+    /// One the owner sent that was refused isn't asked for again by the queue once its cause is
+    /// gone, as the queue's own are: a policy's refusal that is off the record, so that its step
+    /// is reported again, or another channel. A new head is asked for.
+    #[tokio::test]
+    async fn the_owners_refused_message_is_only_sent_again_by_the_owner() {
+        for policy in [false, true] {
+            let boss = Boss::new();
+            let teams = Fake::default();
+            let (repo, to) = (shop(), channel("Reviews"));
+            let rendered = render(&sample()).unwrap();
+            let message = ByHand {
+                repo: &repo,
+                to: &to,
+                rendered: &rendered,
+                heads: &[(101, "a".to_owned()), (102, "b".to_owned())],
+                before: &[],
+            };
+            let call = async {
+                Answer::Refused {
+                    why: "no".into(),
+                    who: "you".into(),
+                    fix: "allow it".into(),
+                    policy,
+                }
+            };
+            let turn = boss.outbox.turn().await;
+            let sent = boss.outbox.send_by_hand(&turn, message, call).await;
+            let outcome = sent.unwrap().unwrap().outcome;
+            assert!(matches!(outcome, Outcome::Refused { .. }), "{outcome:?}");
+            drop(turn);
+
+            let mut fixed = report(&shop(), 101, "a");
+            if !policy {
+                fixed.to = channel("Approvals");
+            }
+            for _ in 0..2 {
+                boss.outbox.report(fixed.clone()).unwrap();
+                boss.wait(65);
+                assert_eq!(boss.send(&teams).await, 0, "{policy}");
+            }
+            assert!(matches!(boss.outcome(101), Outcome::Refused { .. }));
+
+            fixed.head = "c".into();
+            boss.outbox.report(fixed).unwrap();
+            boss.wait(5);
+            assert_eq!(boss.send(&teams).await, 1, "{policy}");
+            assert_eq!(teams.asked(), [[101]]);
+        }
     }
 
     #[tokio::test(start_paused = true)]

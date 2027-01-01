@@ -934,6 +934,13 @@ function approvalAskParts(preview) {
   ];
 }
 
+/// Whether `preview` has all that approvalAskParts shows: an answer cut short reads as {}.
+function approvalAskWhole(preview) {
+  const lists = [preview?.warnings, preview?.not_ready, preview?.earlier, preview?.pulls];
+  return lists.every(Array.isArray) && preview.pulls.every((pull) => Array.isArray(pull?.people))
+    && (!preview.id || [preview.to, preview.posts_as, preview.text].every((said) => typeof said === "string"));
+}
+
 /// Looks the links up and shows the message they would make. It sends nothing.
 async function approvalAskLook(open) {
   const button = $("#approval-ask-show");
@@ -952,6 +959,7 @@ async function approvalAskLook(open) {
     preview = await busyButton(button, "Looking…", () => api("/api/approval-messages/ask", {
       method: "POST", body: JSON.stringify({ links: links() }), signal: looking.signal,
     }));
+    if (!approvalAskWhole(preview)) throw new Error("Proofkin's answer was incomplete, so there is no message to show. Nothing was sent: try again.");
   } catch (err) {
     error = err;
   }

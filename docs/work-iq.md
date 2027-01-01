@@ -1616,7 +1616,8 @@ It is posted as a pull request step's message is, through the same audited clien
 same purpose and budget, and a refusal by the tenant's policy is told in the same words. These
 messages are in the same log as the others, count toward the same 20 a day for a repository, and
 keep the boss from asking by itself for the same commit again. One that wasn't posted isn't tried
-again by itself. The pull requests are only read: nothing follows, fixes or merges them.
+again by itself, also once what refused it is fixed or you choose another channel: ask again then.
+The pull requests are only read: nothing follows, fixes or merges them.
 
 ## Design notes
 
