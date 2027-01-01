@@ -2496,9 +2496,19 @@ pub(crate) struct MaintenanceRounds {
     previous_head: Option<String>,
     /// The head each review round pushed, with the one it started on.
     based_on: HashMap<String, String>,
-    /// The head whose CI fix goes before another review round, with the tests the last review
-    /// round left failing there (#4940).
-    ci_first: Option<(String, Vec<String>)>,
+    /// The tests whose CI fix goes before another review round (#4940).
+    ci_first: Option<LeftFailing>,
+}
+
+/// The tests the last review round left failing (#4940).
+#[derive(Clone, Debug)]
+pub(crate) struct LeftFailing {
+    /// The head they were left on, or a later one the step looks at now.
+    at: String,
+    pub(crate) tests: Vec<String>,
+    /// The heads before it, whose checks may have said they failed: until `at` has a result of
+    /// those checks, nothing says the tests are fixed.
+    pub(crate) before: Vec<String>,
 }
 
 type RoundLock = tokio::sync::Mutex<MaintenanceRounds>;
@@ -2705,8 +2715,13 @@ impl MaintenanceRounds {
                 if let Some(base) = &round.based_on {
                     self.based_on.insert(head.clone(), base.clone());
                 }
-                self.ci_first =
-                    (!round.failing.is_empty()).then(|| (head.clone(), round.failing.clone()));
+                let based_on = round.based_on.as_ref();
+                let earlier = based_on.and_then(|base| self.based_on.get(base));
+                self.ci_first = (!round.failing.is_empty()).then(|| LeftFailing {
+                    at: head.clone(),
+                    tests: round.failing.clone(),
+                    before: earlier.into_iter().chain(based_on).cloned().collect(),
+                });
             }
             // A lessons repair round whose change was refused answered none of its threads,
             // though its comment lists them (#3188): the next round tries them again.
@@ -2724,8 +2739,15 @@ impl MaintenanceRounds {
             return;
         }
         let before = self.head.replace(head.to_owned());
-        self.ci_first = self.ci_first.take().and_then(|(at, tests)| {
-            (at == head || before.as_ref() == Some(&at)).then(|| (head.to_owned(), tests))
+        self.ci_first = self.ci_first.take().and_then(|mut left| {
+            if left.at != head {
+                if before.as_ref() != Some(&left.at) {
+                    return None;
+                }
+                left.before
+                    .push(std::mem::replace(&mut left.at, head.to_owned()));
+            }
+            Some(left)
         });
         // After a restart, only its comments say which head came before.
         self.previous_head = before.or_else(|| self.based_on.get(head).cloned());
@@ -2736,22 +2758,43 @@ impl MaintenanceRounds {
         self.previous_head.as_deref()
     }
 
-    /// `round` pushed while `tests` that CI said failed still fail: a CI fix of them goes
-    /// before another review round (#4940).
-    pub(crate) fn leave_failing(&mut self, round: &mut ReviewRound, tests: Vec<String>) {
+    /// `round` pushed its work on the head `based_on` while `tests` that CI said failed still
+    /// fail: a CI fix of them goes before another review round (#4940).
+    pub(crate) fn leave_failing(
+        &mut self,
+        round: &mut ReviewRound,
+        based_on: &str,
+        tests: Vec<String>,
+    ) {
         if let Some(head) = round.pushed.as_ref().filter(|_| !tests.is_empty()) {
-            self.ci_first = Some((head.clone(), tests.clone()));
+            let mut before: Vec<String> = Vec::new();
+            let heads = [self.previous_head.as_deref(), self.head.as_deref()];
+            for earlier in heads.into_iter().flatten().chain([based_on]) {
+                if earlier != head && !before.iter().any(|known| known == earlier) {
+                    before.push(earlier.to_owned());
+                }
+            }
+            self.ci_first = Some(LeftFailing {
+                at: head.clone(),
+                tests: tests.clone(),
+                before,
+            });
             round.failing = tests;
         }
     }
 
+    /// The tests the last review round left failing, if `head` came from its push, until they
+    /// are fixed or had their CI fix.
+    pub(crate) fn left_failing(&self, head: &str) -> Option<&LeftFailing> {
+        self.ci_first.as_ref().filter(|left| left.at == head)
+    }
+
     /// The tests whose CI fix goes before another review round on `head`, while the step can
     /// run one by itself: a head that waits for main or for a person doesn't hold reviews up.
-    pub(crate) fn ci_goes_first(&self, head: &str) -> Option<&[String]> {
-        let (at, tests) = self.ci_first.as_ref()?;
+    pub(crate) fn ci_goes_first(&self, head: &str) -> Option<&LeftFailing> {
         let waits = self.ci_retries.get(head).is_some_and(|r| r.main.waiting());
-        (at == head && !waits && !self.ci_needs_person(head) && self.can_fix_ci(head))
-            .then_some(tests.as_slice())
+        self.left_failing(head)
+            .filter(|_| !waits && !self.ci_needs_person(head) && self.can_fix_ci(head))
     }
 
     /// The failed tests the last review round left are fixed, or their CI fix had its turn.
@@ -4525,7 +4568,7 @@ mod tests {
         assert_eq!(live.next_review(), "1 of 3");
         let mut round = live.start(&[&thread], Some(head.clone()), false);
         let budgets = live.budgets();
-        live.leave_failing(&mut round, tests.to_vec());
+        live.leave_failing(&mut round, &base, tests.to_vec());
         assert_eq!(live.budgets(), budgets);
         let body = format!(
             "Based on commit `{base}`. Pushed commit `{head}`.\n\n{}",
@@ -4540,13 +4583,17 @@ mod tests {
             rounds.see_head(&head);
             assert_eq!(rounds.previous_head(), Some(base.as_str()));
             assert_eq!(rounds.next_review(), "2 of 3");
-            assert_eq!(rounds.ci_goes_first(&head), Some(&tests[..]));
+            let left = rounds.ci_goes_first(&head).unwrap();
+            assert_eq!(left.tests, tests);
+            assert_eq!(left.before, std::slice::from_ref(&base));
             rounds.see_head(&later);
             assert_eq!(rounds.previous_head(), Some(head.as_str()));
-            assert_eq!(rounds.ci_goes_first(&head), None);
-            assert_eq!(rounds.ci_goes_first(&later), Some(&tests[..]));
+            assert!(rounds.ci_goes_first(&head).is_none());
+            let left = rounds.ci_goes_first(&later).unwrap();
+            assert_eq!(left.tests, tests);
+            assert_eq!(left.before, [base.clone(), head.clone()]);
             rounds.ci_pushed();
-            assert_eq!(rounds.ci_goes_first(&later), None);
+            assert!(rounds.ci_goes_first(&later).is_none());
         }
     }
 

@@ -3344,6 +3344,9 @@ impl Inner {
         let (Some(from), Some(tip)) = (&watch.ci, kept.tip().cloned()) else {
             return Ok(LateFailures::None);
         };
+        // The base merged in since may fix a failed test, or break one that passed.
+        let tree = wt.tree_of(&tip).await?;
+        let ran_before = review_ci.push_tree(&tree);
         let read = review_ci.refresh(
             watch.pulls,
             &share.name,
@@ -3393,7 +3396,7 @@ impl Inner {
             }
             left = still_failing(review_ci.tests(), &commands, &results)?;
         }
-        review_ci.note_run();
+        review_ci.note_run(&tree);
         let ran = |test: &&String| {
             let mut words = commands.iter().flat_map(|c| c.split_whitespace());
             words.any(|word| word == test.as_str())
@@ -3404,15 +3407,24 @@ impl Inner {
             .filter(|test| !left.contains(test))
             .cloned()
             .collect();
-        kept.report += &format!(
-            "\n\nFailed tests in CI since those checks: {}.",
-            conflicts_named(&new)
-        );
+        let since: Vec<String> = new
+            .iter()
+            .filter(|test| !ran_before.contains(test))
+            .cloned()
+            .collect();
+        let mut said = Vec::new();
+        if !since.is_empty() {
+            let since = conflicts_named(&since);
+            said.push(format!("Failed tests in CI since those checks: {since}."));
+        }
         if !passed.is_empty() {
-            kept.report += &format!(
-                " Run by name right before the push, {} passed.",
-                conflicts_named(&passed)
-            );
+            let passed = conflicts_named(&passed);
+            said.push(format!(
+                "Run by name right before the push, {passed} passed."
+            ));
+        }
+        if !said.is_empty() {
+            kept.report += &format!("\n\n{}", said.join(" "));
         }
         for test in left {
             if !review_ci.remaining.contains(&test) {
@@ -6231,7 +6243,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         Err(_) if !changed => retry.review_ci.tests().to_vec(),
                         left => left?,
                     };
-                    retry.review_ci.note_run();
+                    retry.review_ci.note_run(&tree);
                 }
                 let is_ci = matches!(work, PullTask::Ci(..));
                 let compares = is_ci || matches!(work, PullTask::Reviews(..)) || update.is_some();
@@ -6460,14 +6472,11 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     let tests = conflicts_named(retry.review_ci.tests());
                     details += &format!(" Failed tests in CI: {tests}.");
                 }
-                if !retry.review_ci.remaining.is_empty() {
-                    let remaining = &retry.review_ci.remaining;
-                    let note = if wt.changes_tree(&tree).await? {
-                        left_failing_note(remaining)
-                    } else {
-                        format!("The round has no fix for {}", conflicts_named(remaining))
-                    };
-                    details += &format!(" {note}.");
+                // A round with changes says so once it pushed them: until then, the base merged
+                // in or a later result in CI may change which tests still fail.
+                if !retry.review_ci.remaining.is_empty() && !wt.changes_tree(&tree).await? {
+                    let remaining = conflicts_named(&retry.review_ci.remaining);
+                    details += &format!(" The round has no fix for {remaining}.");
                 }
                 for (check, tests) in &waived {
                     details += &format!(" {}", passed_in_ci_warning(check, tests));
@@ -8027,7 +8036,7 @@ mod tests {
                 verified,
                 Access::Full,
                 &[],
-                None,
+                false,
             )
             .await
             .unwrap();

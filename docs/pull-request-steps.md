@@ -1374,10 +1374,14 @@ ship after ok pr @alice:shop
   round pushes nothing. A run that times out counts each of its tests as still failing, and the
   other tests still run. Right before its push, also one that waited for GitHub, the round reads
   CI once more and runs the tests that failed since its checks on the commit it pushes. One that
-  fails there doesn't go back to the model: it is left to a CI fix too. A review round goes first again once CI no longer fails the test, the CI
-  fix had its
-  turn, no automatic CI fix can run on the head, CI doesn't start on it in time, or you use
-  **Retry** or **Address review comments**. Fixing a
+  fails there doesn't go back to the model: it is left to a CI fix too. If the base was merged
+  into that commit after the round's checks, the tests that failed before run again there too,
+  and only that run counts. A test whose check passed in CI meanwhile no longer counts as
+  failing. If every comment the round fixed closed before its push, the round drops its edits,
+  and the failed tests are left to a CI fix. A review round goes first again once the test's own
+  check has a result on the head and no longer fails it (other green checks don't count), the
+  CI fix had its turn, no automatic CI fix can run on the head, CI or that check doesn't start
+  on it in time, or you use **Retry** or **Address review comments**. Fixing a
   failed test in a review round uses up no CI fix, and both limits stay as they are. With
   `ci=off` a review round fixes only the comments.
 - If a required CI check fails on the pull request's current head, and that head doesn't

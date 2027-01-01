@@ -585,8 +585,8 @@ pub(crate) struct KeptRound {
     pub(crate) late: Option<LateMerge>,
     /// Why the last push of the work failed, and what holds its commit since (#4604).
     pub(crate) unpushed: Option<Unpushed>,
-    /// For a review round that worked on tests CI said failed too (#4940): those that still
-    /// failed in its last try.
+    /// For a review round that pushed while tests CI said failed still fail (#4940): those its
+    /// report names.
     pub(crate) failing: Option<Vec<String>>,
 }
 

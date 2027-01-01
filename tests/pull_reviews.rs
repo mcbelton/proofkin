@@ -32436,6 +32436,143 @@ fn a_failed_test_a_review_round_leaves_stops_going_first_once_ci_passes() {
     );
 }
 
+/// Makes the head of [`left_a_test_failing`] green with only an unrelated check: `test` has its
+/// result on the head before it alone.
+fn pass_only_docs(f: &mut Fixture) {
+    let (before, head) = (f.signed.clone(), f.head());
+    f.state["commitChecks"] = json!({ before: f.state["checks"].clone() });
+    f.state["checkHead"] = json!(head);
+    f.state["checks"] = json!([actions_check("docs", 43, 718, true, Some("SUCCESS"))]);
+    f.state["ciRollup"] = json!("SUCCESS");
+    f.save();
+}
+
+/// Issue #4940: only an unrelated check has passed on the new head so far, which says nothing of
+/// the test the round left failing. Its CI fix still goes first, until its own check passes.
+#[test]
+fn a_green_head_whose_failed_test_hasnt_run_keeps_its_ci_fix_first() {
+    with_fake_gh(
+        "a_green_head_whose_failed_test_hasnt_run_keeps_its_ci_fix_first",
+        async |gh| {
+            let (mut f, run) = left_a_test_failing(gh).await;
+            pass_only_docs(&mut f);
+            f.wait_polls(4).await;
+            assert_eq!(f.reviewer.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(f.summaries().len(), 1);
+            let test = actions_check("test", 43, 719, true, Some("SUCCESS"));
+            f.state["checks"].as_array_mut().unwrap().push(test);
+            f.save();
+            let body = f.review_rounds(2).await;
+            assert!(!body.contains("Failed tests in CI"), "{body}");
+            assert!(f.ci_comments().is_empty());
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: the failed test's check never starts on the new head, as when a path filter
+/// leaves it out. Once it had its time to start, it holds up the open comment no longer.
+#[test]
+fn a_failed_test_whose_check_never_starts_stops_going_first_in_time() {
+    with_fake_gh(
+        "a_failed_test_whose_check_never_starts_stops_going_first_in_time",
+        async |gh| {
+            let (mut f, run) = left_a_test_failing(gh).await;
+            pass_only_docs(&mut f);
+            f.actions.start_wait_ms.store(1, Ordering::SeqCst);
+            f.review_rounds(2).await;
+            assert!(f.ci_comments().is_empty());
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// A review round whose checked work, with `round.test.cjs` left failing or fixed, waits for
+/// GitHub to take its push.
+async fn delayed_push_with_a_failed_test(gh: &Path, leaves_broken: bool) -> (Fixture, Run) {
+    let fix = vec![thread("fix", "writer", "User")];
+    let mut f = Fixture::new(gh, Mode::ReviewCi, fix).await;
+    f.reviewer
+        .leaves_broken
+        .store(leaves_broken, Ordering::SeqCst);
+    f.fail_node_tests(&["round.test.cjs"]);
+    f.push_fails(Some(PUSH_TLS_TIMEOUT));
+    let run = f.start();
+    f.says_after(0, "trying again at ").await;
+    (f, run)
+}
+
+/// Issue #4940: main fixes the test the round left failing while the round's push waits. The
+/// test runs again on the merge the round pushes, and passes there.
+#[test]
+fn a_failed_test_runs_again_on_the_merge_a_review_round_pushes() {
+    with_fake_github(
+        "a_failed_test_runs_again_on_the_merge_a_review_round_pushes",
+        true,
+        async |gh| {
+            let (mut f, run) = delayed_push_with_a_failed_test(gh, true).await;
+            f.advance_main("result.cjs", "module.exports = 'fixed';");
+            f.push_fails(None);
+            let body = f.review_rounds(1).await;
+            assert_eq!(f.file_at_head("result.cjs"), "module.exports = 'fixed';");
+            assert!(
+                body.contains("Run by name right before the push, `round.test.cjs` passed."),
+                "{body}"
+            );
+            assert!(!body.contains("in CI since those checks"), "{body}");
+            assert!(!body.contains("still fails"), "{body}");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: a person resolves the only comment the round fixed while its push waits. Its
+/// edits are dropped, and the failed test gets its CI fix.
+#[test]
+fn a_review_rounds_fix_of_a_thread_resolved_before_its_push_isnt_pushed_with_failed_tests() {
+    with_fake_github(
+        "a_review_rounds_fix_of_a_thread_resolved_before_its_push_isnt_pushed_with_failed_tests",
+        true,
+        async |gh| {
+            let (mut f, run) = delayed_push_with_a_failed_test(gh, false).await;
+            f.state["threads"][0]["isResolved"] = json!(true);
+            f.push_fails(None);
+            wait_for("the CI fix", || !f.ci_comments().is_empty()).await;
+            let (parent, readme) = f.parent_and_readme(&f.head());
+            assert_eq!(parent, f.signed);
+            assert!(!readme.contains("reviewed work"), "{readme}");
+            assert_eq!(f.file_at_head("result.cjs"), "module.exports = 'fixed';");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #4940: the failed check passes when it runs again, after the round ran its test by name
+/// and before its push. The round doesn't say that the test still fails.
+#[test]
+fn a_test_that_passes_in_ci_before_a_review_rounds_push_isnt_left_failing() {
+    with_fake_github(
+        "a_test_that_passes_in_ci_before_a_review_rounds_push_isnt_left_failing",
+        true,
+        async |gh| {
+            let (mut f, run) = delayed_push_with_a_failed_test(gh, true).await;
+            f.state["checks"] = json!([actions_check("test", 42, 720, true, Some("SUCCESS"))]);
+            f.state["ciRollup"] = json!("SUCCESS");
+            f.push_fails(None);
+            let body = f.review_rounds(1).await;
+            assert_ne!(f.head(), f.signed, "the comment's fix is pushed");
+            assert!(!body.contains("still fails"), "{body}");
+            assert!(review_marker(&body)["failing"].is_null(), "{body}");
+            f.finish(run, true).await;
+            f.shutdown().await;
+        },
+    );
+}
+
 /// Issue #4940: only a CI fix keeps to a writer's limits in the conversation (#3605), so a
 /// review round leaves it the failed tests while there is one.
 #[test]

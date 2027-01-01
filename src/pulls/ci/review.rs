@@ -18,8 +18,9 @@ pub(crate) struct ReviewChecks<'a> {
     pub(crate) reruns: Vec<(String, CiRerun)>,
     /// The head it was made for, whose jobs and earlier head these are.
     pub(crate) head: Option<String>,
-    /// The head the pull request had just before that one.
-    pub(crate) previous: Option<String>,
+    /// The heads before that one whose failed checks count too, while it has no result of them:
+    /// for a review round, the one just before it.
+    pub(crate) previous: Vec<String>,
     /// The linked repository, and whether the pull request is based on its default branch.
     pub(crate) repository: Option<(Repo, GithubCredentials, bool)>,
     /// Whether it leaves every failed test to a CI fix while a comment in the conversation
@@ -58,6 +59,8 @@ pub(crate) struct ReviewCi {
     tests: Vec<String>,
     /// Those that ran by name on the round's checked work, or that nothing here runs.
     ran: Vec<String>,
+    /// The tree they ran on: on another one, neither `ran` nor `remaining` says anything.
+    ran_on: Option<String>,
     /// Whether the round's edits come from a model told to fix failed tests.
     pub(crate) asked: bool,
     /// The tests that still fail in the round's last try, which pushes its fixes anyway.
@@ -87,6 +90,7 @@ impl ReviewCi {
             })
             .await?;
             let Some(failed) = failed else {
+                self.unread = true;
                 return Ok(false); // The head moved, which the round finds before it pushes.
             };
             checks.extend(failed.into_iter().filter(|check| {
@@ -99,11 +103,14 @@ impl ReviewCi {
         let own = checks.len();
         // A round carried onto a merge of its base has the head it started on before this one.
         let previous = match &from.head {
-            Some(started) if started != head => Some(started),
-            _ => from.previous.as_ref(),
+            Some(started) if started != head => std::slice::from_ref(started),
+            _ => &from.previous,
         };
         // On a green head too: the check that failed before may not have started there yet.
-        if let Some(previous) = previous.filter(|p| *p != head) {
+        for previous in previous {
+            if previous == head {
+                continue;
+            }
             let earlier = retry_transient(Repeat::Safe, || {
                 pulls.earlier_failed_checks(share, number, previous, head, from.labels)
             })
@@ -177,7 +184,19 @@ impl ReviewCi {
         self.main = main;
         self.flakes = flakes;
         self.tests = distinct(named(&self.fix_logs()));
+        self.forget_passed();
         Ok(limited)
+    }
+
+    /// Forgets the runs by name here of the tests that CI no longer says failed: one that fails
+    /// again later runs again. A failed check without a log may still name them.
+    fn forget_passed(&mut self) {
+        if self.unread {
+            return;
+        }
+        let tests = &self.tests;
+        self.ran.retain(|test| tests.contains(test));
+        self.remaining.retain(|test| tests.contains(test));
     }
 
     /// The failed tests, each once.
@@ -191,9 +210,21 @@ impl ReviewCi {
         self.tests.iter().filter(ran).cloned().collect()
     }
 
-    /// Notes that the round's checked work ran each failed test by name, as far as it can.
-    pub(crate) fn note_run(&mut self) {
+    /// Notes that the round's checked work, `tree`, ran each failed test by name, as far as it
+    /// can.
+    pub(crate) fn note_run(&mut self, tree: &str) {
         self.ran.clone_from(&self.tests);
+        self.ran_on = Some(tree.to_owned());
+    }
+
+    /// The round pushes `tree`: what the failed tests did on another one, such as the work
+    /// before its base was merged in, no longer counts. Returns those that ran there.
+    pub(crate) fn push_tree(&mut self, tree: &str) -> Vec<String> {
+        if self.ran_on.as_deref() == Some(tree) {
+            return Vec::new();
+        }
+        self.remaining.clear();
+        std::mem::take(&mut self.ran)
     }
 
     /// Whether it read the log of each failed check, as far as GitHub says which failed.
