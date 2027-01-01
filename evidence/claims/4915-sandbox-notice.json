@@ -3,7 +3,7 @@
     {
       "id": "SANDBOX-NOTICE-TEXT-4915",
       "area": "sandbox",
-      "claim": "The text that the Copilot runtime adds to a failed command's output when it guesses that the sandbox blocked it is recognized by its first words where they start a line, whatever follows them, and taken out, to its known last words or else to the end of its paragraph, with the rest of the output kept, the exit code among it. A command that succeeded, or that prints the words inside a line, is left as it is (issue #4915).",
+      "claim": "The text that the Copilot runtime adds to a failed command's output when it guesses that the sandbox blocked it is recognized by its first words where they start a line, whatever follows them, and taken out, to its known last words or else only its first line, with the rest of the output kept, the exit code among it. A command that succeeded, or that prints the words inside a line, is left as it is (issue #4915).",
       "tests": [
         "lib::llm::sandbox_notice::the_text_is_found_by_its_first_words_whatever_follows_them",
         "lib::llm::sandbox_notice::a_command_that_succeeded_or_only_prints_the_words_in_a_line_is_left_as_it_is"

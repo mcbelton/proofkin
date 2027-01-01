@@ -9,7 +9,7 @@ use regex::{Captures, Regex};
 
 /// How the text starts. What follows differs between the runtime's releases.
 pub(crate) const FIRST_WORDS: &str = "sandbox is active and blocked this command";
-/// How it ends in the releases known. Without these words it goes on to a blank line.
+/// How it ends in the releases known. Without these words only its first line is sure to be its.
 const LAST_WORDS: &str = "say so once and stop.";
 
 /// What the sandbox blocked, as a command's own output says.
@@ -41,31 +41,40 @@ pub fn recognize(output: &str, failed: bool, exit_code: Option<i64>) -> Option<R
     Some(Recognized { output, blocked })
 }
 
-/// `output` without the text, each time it is there: from a line that starts with it to its last
-/// words, or else to the end of its paragraph. None if it has none.
+/// `output` without the text, each time it is there. None if it has none.
 fn without_text(output: &str) -> Option<String> {
+    let blank = |line: &str| line.trim().is_empty();
+    let lines: Vec<&str> = output.split_inclusive('\n').collect();
     let mut kept = String::with_capacity(output.len());
-    let (mut found, mut inside, mut just_left) = (false, false, false);
-    let mut after_blank = true;
-    for line in output.split_inclusive('\n') {
-        let said = line.trim();
-        let blank = said.is_empty();
-        // The tool's own last line, such as `<exited with exit code 1>`, may follow at once.
-        let ending = said.starts_with('<') && said.ends_with('>');
-        if line.starts_with(FIRST_WORDS) || (inside && !blank && !ending) {
+    let (mut at, mut found, mut after_blank) = (0, false, true);
+    while let Some(line) = lines.get(at) {
+        if line.starts_with(FIRST_WORDS) {
             found = true;
-            inside = !said.ends_with(LAST_WORDS);
-            just_left = true;
+            at += text_lines(&lines[at..]);
+            if after_blank && lines.get(at).is_some_and(|line| blank(line)) {
+                at += 1;
+            }
             continue;
         }
-        inside = false;
-        if std::mem::take(&mut just_left) && blank && after_blank {
-            continue;
-        }
-        after_blank = blank;
+        after_blank = blank(line);
         kept.push_str(line);
+        at += 1;
     }
     found.then_some(kept)
+}
+
+/// How many of `lines`, the first of which starts with the text, are the text: those to its last
+/// words, if its paragraph has them. Else only the first, as the next can be the command's own.
+fn text_lines(lines: &[&str]) -> usize {
+    let ends = |line: &str| line.trim().ends_with(LAST_WORDS);
+    if ends(lines[0]) {
+        return 1;
+    }
+    lines[1..]
+        .iter()
+        .take_while(|line| !line.trim().is_empty() && !line.starts_with(FIRST_WORDS))
+        .position(|line| ends(line))
+        .map_or(1, |last| last + 2)
 }
 
 fn regex(pattern: &str) -> Regex {
@@ -108,6 +117,11 @@ static DENIED_SOCKET: LazyLock<Regex> = LazyLock::new(|| {
 
 static BINDS: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)\b(?:bind|listen)(?:ing)?\b"));
 
+static URL: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s'"`<>]*"#));
+
+/// A port below 1024.
+const LOW_PORT: &str = r"(?:[1-9]\d{0,2}|10[01]\d|102[0-3])";
+
 /// Permission for a port below 1024, which Unix gives only to its administrator. A part of an IPv6
 /// address is no port: more of the address follows it, or it is right after a `::`.
 static PRIVILEGED_PORT: LazyLock<Regex> = LazyLock::new(|| {
@@ -116,7 +130,7 @@ static PRIVILEGED_PORT: LazyLock<Regex> = LazyLock::new(|| {
             r"(?i)(?:EACCES|permission denied).*{port}(?:[^\w:.%\]]|[:.](?:[^\w:]|$)|$)|",
             r"{port}:(?:[^\w:]|$).*permission denied",
         ),
-        port = r"(?:^|[^:]|::):(?:[1-9]\d{0,2}|10[01]\d|102[0-3])"
+        port = format_args!("(?:^|[^:]|::):{LOW_PORT}")
     ))
 });
 
@@ -133,8 +147,17 @@ static CONNECT_CALL: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?:\(?['"](?P<host>[^'"]*)['"])?"#,
     ))
 });
+/// One that listens on a port below 1024.
+static LOW_PORT_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    regex(&format!(
+        r"\.(?:bind|create_server)\(\s*\([^,()]*,\s*{LOW_PORT}\s*[,)]"
+    ))
+});
+/// Python's errors, which pytest shows after an `E`.
 static PYTHON_DENIED: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"^PermissionError: \[Errno \d+\] [A-Z][a-z ]+$"));
+    LazyLock::new(|| regex(r"^(?:E\s+)?PermissionError: \[Errno \d+\] [A-Z][a-z ]+$"));
+static PYTHON_NO_NETWORK: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^(?:E\s+)?(?:socket\.gaierror|OSError): \[Errno "));
 
 const DENIED: &str =
     r"(?:permission denied|access is denied|operation not permitted|read-only file system)";
@@ -166,9 +189,10 @@ static ERROR_ALONE: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
-/// Where an absolute path may start.
-static PATH_START: LazyLock<Regex> =
-    LazyLock::new(|| regex(r#"(?:^|[\s('"`‘“=])(?P<path>(?:[A-Za-z]:[\\/]|\\\\|/|~/))"#));
+/// Where a path may start: an absolute one, or one from `.` or `..`.
+static PATH_START: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r#"(?:^|[\s('"`‘“=])(?P<path>(?:[A-Za-z]:[\\/]|\\\\|/|~/|\.{1,2}[\\/]))"#)
+});
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| regex(r#"['"`‘“](?P<path>[^'"`‘’“”]+)['"`’”]"#));
 
 static FAILS: LazyLock<Regex> =
@@ -185,7 +209,7 @@ static POINTS: LazyLock<Regex> =
 static ANSWER: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
         r"(?i)\bdenied for\b|\b(?:error from|connection to) server\b|",
-        r"\bFATAL:|\bpublickey\b|\bremote:|",
+        r"\bpublickey\b|\bremote:|",
         r"\bHTTP/\d|\b40[13] (?:Forbidden|Unauthorized)\b",
     ))
 });
@@ -200,18 +224,27 @@ static NOT_OUR_PATH: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A program or library on Windows, which nobody can replace while it runs.
 static PROGRAM: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"(?i)^(?:[a-z]:|\\\\).*\.(?:exe|dll|node|pdb)$"));
+    LazyLock::new(|| regex(r"(?i)^(?:[a-z]:|\\\\|\.{1,2}[\\/]).*\.(?:exe|dll|node|pdb)$"));
 static REPLACES: LazyLock<Regex> =
     LazyLock::new(|| regex(r"(?i)\b(?:remov|unlink|delet|renam|replac)"));
 /// A path in Cargo's build folder, where each build replaces its programs.
 static BUILT: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)[\\/]target[\\/]"));
 
+/// The time that a log puts before a line, which reads as a search's hit.
+static TIME: LazyLock<Regex> = LazyLock::new(|| {
+    regex(concat!(
+        r"^[\[(]?(?:\d{4}[-/]\d{2}[-/]\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?",
+        r"(?:Z|[+-]\d{2}:?\d{2})?[\])]?:?\s",
+    ))
+});
 /// A search's hit, a compared value, or a line of source, also as a compiler or a failed
-/// assertion shows it: text the command printed, no error.
+/// assertion shows it, or what git passes on from a server: text the command printed, no error
+/// of its own.
 static PRINTED: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
         r#"^\S+?:\d+:(?:\S|\s{2})|^\s*(?:left: |right: |//)|^\s*"[^"]*",?\s*$|"#,
-        r"^\s*\d+\s*\||^\s*assertion failed: |^[>E]?\s*assert\b",
+        r"^\s*\d+\s*\||^\s*assertion failed: |^[>E]?\s*assert\b|",
+        r"^(?:fatal: )?remote(?: error)?:",
     ))
 });
 
@@ -319,7 +352,7 @@ pub fn blocked(output: &str, exit_code: Option<i64>) -> Option<Blocked> {
 }
 
 /// The lines of `text` that can be an error, or say what one is about: none of a diff or a
-/// commit's message, nor others that only show text.
+/// commit's message, nor others that only show text. The time before one is left out.
 fn own_lines(text: &str) -> Vec<&str> {
     let changed = |line: &str| line.starts_with(['+', '-']);
     let lines: Vec<&str> = text
@@ -364,8 +397,9 @@ fn own_lines(text: &str) -> Vec<&str> {
             (old, new) = (0, 0);
             message = COMMIT.is_match(line) || (message && COMMIT_FIELD.is_match(line));
         }
-        if !line.trim().is_empty() && !PRINTED.is_match(line) {
-            own.push(line);
+        let said = TIME.find(line).map_or(line, |time| &line[time.end()..]);
+        if !said.trim().is_empty() && !PRINTED.is_match(said) {
+            own.push(said);
         }
     }
     own
@@ -423,7 +457,7 @@ fn blocked_at(lines: &[&str], at: usize) -> Option<Blocked> {
     };
     let forbidden = FORBIDDEN_SOCKET.is_match(line);
     if forbidden || (DENIED_SOCKET.is_match(line) && !ANSWER.is_match(line)) {
-        if BINDS.is_match(line) {
+        if BINDS.is_match(&URL.replace_all(line, "")) {
             let privileged = !forbidden && PRIVILEGED_PORT.is_match(line);
             return (!privileged).then_some(Blocked::Socket);
         }
@@ -432,19 +466,20 @@ fn blocked_at(lines: &[&str], at: usize) -> Option<Blocked> {
     if PYTHON_DENIED.is_match(line) {
         let call = before().take(3).find(|l| SOCKET_CALL.is_match(l))?;
         let Some(connect) = CONNECT_CALL.captures(call) else {
-            return Some(Blocked::Socket);
+            let privileged = line.ends_with("Permission denied") && LOW_PORT_CALL.is_match(call);
+            return (!privileged).then_some(Blocked::Socket);
         };
         return Some(connecting(match connect.name("host") {
             // What the call itself says, which can be a socket's path, goes before the lines above.
-            Some(named) => host_in(call).or_else(|| {
-                let named = named.as_str().to_ascii_lowercase();
-                is_host(&named, true).then_some(named)
-            }),
+            Some(_) => called_host(call),
             None => host(),
         }));
     }
     if NO_NETWORK.is_match(line) {
-        let host = host();
+        let called = PYTHON_NO_NETWORK
+            .is_match(line)
+            .then(|| before().find_map(called_host));
+        let host = called.flatten().or_else(host);
         let here = host.as_deref().is_some_and(is_here);
         return (!here).then_some(Blocked::Network(host));
     }
@@ -460,7 +495,17 @@ fn blocked_at(lines: &[&str], at: usize) -> Option<Blocked> {
     None
 }
 
-/// The other end that `line` names: a URL's host, one that an error names, or one with a port.
+/// The other end that a `call` in a Python traceback connects to, if the call itself has it.
+fn called_host(call: &str) -> Option<String> {
+    let named = CONNECT_CALL.captures(call)?.name("host")?;
+    host_in(call).or_else(|| {
+        let named = named.as_str().to_ascii_lowercase();
+        is_host(&named, true).then_some(named)
+    })
+}
+
+/// The other end that `line` names: one that an error names, which can be a proxy, before a URL's
+/// host, or else one with a port.
 fn host_in(line: &str) -> Option<String> {
     let host = |found: &Captures| {
         found["host"]
@@ -478,7 +523,7 @@ fn host_in(line: &str) -> Option<String> {
         .into_iter()
         .flat_map(|hosts| hosts.captures_iter(line))
         .map(|found| (host(&found), false));
-    urls.chain(said)
+    said.chain(urls)
         .chain(others)
         .find(|(host, said)| is_host(host, *said))
         .map(|(host, _)| host)
@@ -557,14 +602,15 @@ fn starts_a_path(text: &str) -> bool {
 
 /// A Windows path whose backslashes Python or Node doubled, as it is.
 fn unescaped(path: String) -> String {
-    if path.as_bytes().get(1) == Some(&b':') {
+    let relative = path.starts_with(r".\") || path.starts_with(r"..\");
+    if relative || path.as_bytes().get(1) == Some(&b':') {
         path.replace(r"\\", r"\")
     } else {
         path
     }
 }
 
-/// The absolute path that `text` ends with, quoted or not.
+/// The path that `text` ends with, quoted or not.
 fn last_path(text: &str) -> Option<String> {
     let text = text.trim_end().trim_end_matches(')');
     let quoted = QUOTED.captures_iter(text).last();
@@ -580,7 +626,7 @@ fn last_path(text: &str) -> Option<String> {
     (!others).then(|| path.to_owned())
 }
 
-/// The one absolute path that `line` names, in quotes or at its end.
+/// The one path that `line` names, in quotes or at its end.
 fn only_path(line: &str) -> Option<String> {
     let mut quoted = QUOTED
         .captures_iter(line)
@@ -1057,7 +1103,7 @@ mod tests {
         for rest in [
             "",
             ": ask your admin.",
-            " (policy 7).\nSee https://example.com/docs or 'C:\\x': Access is denied.",
+            " (policy 7). See 'C:\\x': Access is denied.",
         ] {
             for end in ["\n", "\r\n"] {
                 let said = format!("no luck\n{FIRST_WORDS}{rest}\n{ENDED}").replace('\n', end);
@@ -1065,6 +1111,176 @@ mod tests {
                 assert_eq!(found.output, format!("no luck{end}{ENDED}"));
                 assert_eq!(found.blocked, None, "the runtime's text is no reason");
             }
+        }
+    }
+
+    #[test]
+    fn output_right_after_a_text_with_an_unknown_end_is_kept_and_read() {
+        let error = "curl: (6) Could not resolve host: example.com";
+        for text in [
+            format!("{FIRST_WORDS}: ask your admin."),
+            format!("{FIRST_WORDS}.\nDon't retry,\n{LAST_WORDS}"),
+        ] {
+            for end in ["\n", "\r\n"] {
+                let said = format!("{text}\n{error}\n{ENDED}").replace('\n', end);
+                let found = recognize(&said, true, None).unwrap();
+                assert_eq!(found.output, format!("{error}{end}{ENDED}"));
+                assert_eq!(found.blocked, network("example.com"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_that_pytest_shows_is_read_with_the_call_before_it() {
+        for (call, error, blocked) in [
+            (
+                "s.bind((\"127.0.0.1\", 0))",
+                "PermissionError: [Errno 1] Operation not permitted",
+                Some(Blocked::Socket),
+            ),
+            (
+                "s.connect((\"example.com\", 443))",
+                "socket.gaierror: [Errno -2] Name or service not known",
+                network("example.com"),
+            ),
+        ] {
+            let own = format!(
+                "    def test_serves():\n        s = socket.socket()\n>       {call}\nE       \
+                 {error}\n\ntests/test_x.py:5: Error"
+            );
+            assert_eq!(recognized(&own), blocked, "{own}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_relative_path_is_named_but_no_program_that_may_still_run() {
+        for (own, denied) in [
+            (
+                "PermissionError: [Errno 13] Permission denied: '../outside/report.txt'",
+                "../outside/report.txt",
+            ),
+            ("cat: ./x/y: Permission denied", "./x/y"),
+            (
+                "PermissionError: [WinError 5] Access is denied: '..\\\\outside\\\\x'",
+                "..\\outside\\x",
+            ),
+            (
+                "Error: EPERM: operation not permitted, open '.\\x.json'",
+                ".\\x.json",
+            ),
+        ] {
+            assert_eq!(recognized(own), path(denied), "{own}");
+        }
+        let own = "Error: EPERM: operation not permitted, unlink '.\\node_modules\\x\\x.node'";
+        assert_eq!(recognized(own), None);
+    }
+
+    #[test]
+    fn a_path_that_git_itself_was_denied_is_named_and_one_of_its_servers_is_not() {
+        let own = "fatal: could not create work tree dir '/outside/repo': Permission denied";
+        assert_eq!(recognized(own), path("/outside/repo"));
+        let own = "fatal: remote error: /srv/repo: Permission denied";
+        assert_eq!(recognized(own), None);
+    }
+
+    #[test]
+    fn a_network_error_that_git_passes_on_from_a_server_is_no_block_and_names_no_host() {
+        let remote = "remote: curl: (6) Could not resolve host: internal.example.com";
+        assert_eq!(recognized(remote), None);
+        let own = format!("{remote}\nconnect: Network is unreachable");
+        assert_eq!(recognized(&own), Some(Blocked::Network(None)));
+    }
+
+    #[test]
+    fn an_error_after_a_logs_time_is_read_and_a_searchs_hit_after_one_is_not() {
+        for time in [
+            "[10:00:01]",
+            "10:00:01.123",
+            "10:12:34:",
+            "2027-01-01T10:00:01Z",
+            "[2027-01-01 10:00:01,123]",
+            "2027-01-01T10:00:01+01:00",
+        ] {
+            let own = format!("{time} Error: connect EACCES 104.16.3.35:443");
+            assert_eq!(recognized(&own), network("104.16.3.35"), "{own}");
+            let own = format!("{time} listen tcp 127.0.0.1:8080: bind: permission denied");
+            assert_eq!(recognized(&own), Some(Blocked::Socket), "{own}");
+            let own = format!("{time} src/x.rs:12:    Could not resolve host: example.com");
+            assert_eq!(recognized(&own), None, "{own}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_the_word_bind_is_no_socket_here() {
+        let forbidden = "An attempt was made to access a socket in a way forbidden by its access \
+                         permissions. (os error 10013)";
+        for package in ["function-bind", "bind"] {
+            let own =
+                format!("Failed to download https://registry.npmjs.org/{package}: {forbidden}");
+            assert_eq!(recognized(&own), network("registry.npmjs.org"), "{own}");
+        }
+        let own = format!("Failed to listen on http://127.0.0.1:3000: {forbidden}");
+        assert_eq!(recognized(&own), Some(Blocked::Socket));
+    }
+
+    #[test]
+    fn a_python_bind_to_a_privileged_port_is_no_block() {
+        let denied = "[Errno 13] Permission denied";
+        let blocked = Some(Blocked::Socket);
+        for (call, error, blocked) in [
+            ("sock.bind(('127.0.0.1', 80))", denied, None),
+            ("sock.bind((host, 1023))", denied, None),
+            ("sock.bind(('::1', 443, 0, 0))", denied, None),
+            ("socket.create_server(('', 80))", denied, None),
+            ("sock.bind(('127.0.0.1', 0))", denied, blocked.clone()),
+            ("sock.bind(('127.0.0.1', 1024))", denied, blocked.clone()),
+            ("sock.bind(('127.0.0.1', 8080))", denied, blocked.clone()),
+            (
+                "sock.bind(('127.0.0.1', 80))",
+                "[Errno 1] Operation not permitted",
+                blocked.clone(),
+            ),
+        ] {
+            let own = format!(
+                "Traceback (most recent call last):\n  File \"/w/x.py\", line 3, in <module>\n    \
+                 {call}\nPermissionError: {error}"
+            );
+            assert_eq!(recognized(&own), blocked, "{own}");
+        }
+    }
+
+    #[test]
+    fn a_python_network_error_names_the_host_that_only_its_call_has() {
+        for error in [
+            "socket.gaierror: [Errno -2] Name or service not known",
+            "socket.gaierror: [Errno 11001] getaddrinfo failed",
+            "OSError: [Errno 101] Network is unreachable",
+        ] {
+            for (call, blocked) in [
+                (
+                    "sock.connect((\"example.com\", 443))",
+                    network("example.com"),
+                ),
+                ("sock.connect((\"localhost\", 443))", None),
+                ("sock.connect(address)", network("other.example.com")),
+            ] {
+                let own = format!(
+                    "Downloading https://other.example.com/x\nTraceback (most recent call \
+                     last):\n  File \"/w/x.py\", line 3, in <module>\n    {call}\n{error}"
+                );
+                assert_eq!(recognized(&own), blocked, "{own}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_proxy_that_an_error_names_goes_before_the_host_of_the_url() {
+        for proxy in ["corp-proxy", "proxy.example.com"] {
+            let own = format!(
+                "fatal: unable to access 'https://github.com/o/r/': Could not resolve proxy: \
+                 {proxy}"
+            );
+            assert_eq!(recognized(&own), network(proxy), "{own}");
         }
     }
 
