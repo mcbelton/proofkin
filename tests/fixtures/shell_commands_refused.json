@@ -1066,5 +1066,53 @@
     "there": [],
     "host": "any",
     "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after the folder a cd went into is moved",
+    "command": "cd ui/app; mv ../../ui/app ../../app2; cat ../../secret.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/app/x", "secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after PowerShell moves the folder a cd went into",
+    "command": "cd ui\\app; Move-Item ..\\..\\ui\\app ..\\..\\app2; Get-Content ..\\..\\secret.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/app/x", "secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a cast that opens a file from the process's folder",
+    "command": "cd ui; ([IO.StreamReader]'..\\secret.txt').ReadToEnd()",
+    "shell": "powershell",
+    "there": ["workspace/ui/x", "secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a cast to a value whose method opens a file from the process's folder",
+    "command": "cd ui; ([xml]'<a/>').Load('..\\secret.xml')",
+    "shell": "powershell",
+    "there": ["workspace/ui/x", "secret.xml"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a cast that PowerShell runs in a quoted text",
+    "command": "cd ui; echo \"$(([xml]'<a/>').Load('..\\secret.xml'))\"",
+    "shell": "powershell",
+    "there": ["workspace/ui/x", "secret.xml"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. in a function that runs from another folder, after a quoted brace",
+    "command": "echo '}'; cd ui; function f { gc ..\\secret.txt }; cd ..; f",
+    "shell": "powershell",
+    "there": ["workspace/ui/x", "secret.txt"],
+    "host": "any",
+    "says": "is outside the workspace"
   }
 ]

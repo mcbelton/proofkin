@@ -95,6 +95,11 @@ static DOTNET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:\[([\w.]+)\]|\]|\$\w+)\s*::|\bnew-object\b").expect("valid regex")
 });
 
+/// A type in brackets, its name in the first group: a cast to one may open a path
+/// (`[IO.StreamReader]'x'`), or make a value whose methods do (`([xml]'<a/>').Load('x')`).
+static TYPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([A-Za-z][\w.]*)[\[\],]").expect("valid regex"));
+
 /// The types of .NET that take no path.
 const NO_PATHS: &[&str] = &[
     "console",
@@ -103,21 +108,54 @@ const NO_PATHS: &[&str] = &[
     "math",
     "string",
     "int",
+    "int32",
+    "int64",
+    "long",
+    "byte",
+    "double",
+    "decimal",
+    "float",
+    "single",
+    "bool",
+    "switch",
     "char",
     "convert",
     "datetime",
+    "timespan",
+    "version",
     "guid",
     "regex",
+    "array",
+    "hashtable",
+    "ordered",
+    "object",
+    "psobject",
+    "pscustomobject",
+    "void",
 ];
 
-/// Whether the PowerShell command `text` may use a path from the folder of its process ([`DOTNET`]).
-fn uses_dotnet(text: &str) -> bool {
-    DOTNET.captures_iter(text).any(|found| {
-        found.get(1).is_none_or(|name| {
-            let name = name.as_str().to_lowercase();
-            !NO_PATHS.contains(&name.strip_prefix("system.").unwrap_or(&name))
+/// Whether the PowerShell command `text` may use a path from the folder of its process ([`DOTNET`],
+/// [`TYPE`]). A bracket in one of `quoted`, text that no shell runs, or right after a value, whose
+/// index it holds, is no type's.
+fn uses_dotnet(text: &str, quoted: &[&Range<usize>]) -> bool {
+    let takes_path = |name: &str| {
+        let name = name.to_lowercase();
+        !NO_PATHS.contains(&name.strip_prefix("system.").unwrap_or(&name))
+    };
+    let is_type = |at: usize| {
+        let index = text[..at].ends_with(|c: char| c.is_alphanumeric() || "_)$.".contains(c));
+        // PowerShell runs what `"$([xml]$x)"` holds.
+        let runs =
+            |it: &Range<usize>| text[..it.start].ends_with('"') && text[it.clone()].contains("$(");
+        !index && !quoted.iter().any(|it| it.contains(&at) && !runs(it))
+    };
+    DOTNET
+        .captures_iter(text)
+        .any(|found| found.get(1).is_none_or(|name| takes_path(name.as_str())))
+        || TYPE.captures_iter(text).any(|found| {
+            let at = found.get(0).map_or(0, |whole| whole.start());
+            takes_path(&found[1]) && is_type(at)
         })
-    })
 }
 
 /// The step's own temp folder as PowerShell or `cmd` names it, once `${...}` is read as `$...`.
@@ -345,8 +383,8 @@ fn divides(text: &str, span: &Range<usize>) -> bool {
         && BEFORE.is_match(&text[line..span.start])
 }
 
-/// Whether the shell command `text` surely gives the variable `name` (`x`, `env:x`) a value that
-/// isn't empty: `x=build`, `$x = 'build'`, `for x in ...`.
+/// Whether the shell command `text` gives the variable `name` (`x`, `env:x`) a value other than an
+/// empty text or another variable's: `x=build`, `$x = 'build'`, `x=$(pwd)`, `for x in ...`.
 fn given(text: &str, name: &str) -> bool {
     static VALUES: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\$[\w:]+|\$\{\w+\}").expect("valid regex"));
@@ -372,12 +410,9 @@ fn given(text: &str, name: &str) -> bool {
     let mut values = sets.captures_iter(text).map(|found| {
         let value = found.get(1).expect("a group that always matches").as_str();
         let bare = value.replace(['\'', '"'], "");
-        let said = VALUES
+        !VALUES
             .replace_all(&WORKING.replace_all(&bare, "/"), "")
-            .into_owned();
-        let literal =
-            !cfg!(windows) || value.starts_with(|c: char| "'\"$".contains(c) || c.is_ascii_digit());
-        !said.is_empty() && !said.contains(['`', '(']) && literal
+            .is_empty()
     });
     values
         .next()
@@ -410,9 +445,17 @@ fn start(word: &str) -> (Start<'_>, &str) {
     match word.len() - rest.len() {
         0 => (Start::Here, word),
         1 => (Start::Root, word),
-        _ if rest.is_empty() => (Start::Root, word),
-        _ => (Start::Network(rest), rest),
+        _ if names_share(rest) => (Start::Network(rest), rest),
+        // `///`, `//!`, or a regex's `\\target\\`.
+        _ => (Start::Root, word),
     }
+}
+
+/// Whether `rest`, what follows the slashes that a word of Windows starts with, has another
+/// machine's name and that of a share on it, or leads to a device (`\\?\`).
+fn names_share(rest: &str) -> bool {
+    rest.split_once(slash)
+        .is_some_and(|(host, share)| ["?", "."].contains(&host) || !share.chars().all(slash))
 }
 
 /// The names of `path` from `from`, with `.` and `..` taken out: the folder above a root is the
@@ -750,7 +793,7 @@ pub(super) struct Places<'a> {
     makes_drives: bool,
     /// Whether the temp folder's variables may lead elsewhere than to the step's own.
     sets_temp: bool,
-    /// Whether it may use a path in PowerShell's own process ([`DOTNET`]).
+    /// Whether it may use a path in PowerShell's own process ([`uses_dotnet`]).
     dotnet: bool,
     /// From each of these places on, whether what a word says may be used only later ([`held`]).
     held: Vec<(usize, bool)>,
@@ -758,21 +801,33 @@ pub(super) struct Places<'a> {
 }
 
 /// From where on in `text` a word is in a block, in parentheses or in what a statement assigns, so
-/// that what it says may be used only later, and from where on it isn't.
-fn held(text: &str) -> Vec<(usize, bool)> {
+/// that what it says may be used only later, and from where on it isn't. A shell may run what one of
+/// `strings`, its quoted ones, holds: a word is in a block if it is with their braces or without.
+fn held(text: &str, strings: &[Range<usize>]) -> Vec<(usize, bool)> {
     let mut found = vec![(0, false)];
-    let (mut braces, mut parens, mut assigned) = (0, 0, false);
+    // The braces and the parentheses still open: in all of the text, and outside its strings.
+    let (mut all, mut outside) = ([0_usize; 2], [0_usize; 2]);
+    let mut assigned = false;
     for (at, c) in text.char_indices() {
         match c {
-            '{' => braces += 1,
-            '}' => braces -= 1,
-            '(' => parens += 1,
-            ')' => parens -= 1,
+            '{' | '}' | '(' | ')' => {
+                let kind = usize::from(matches!(c, '(' | ')'));
+                let before = strings.partition_point(|string| string.start <= at);
+                let quoted = before > 0 && at < strings[before - 1].end;
+                let counts = [Some(&mut all), (!quoted).then_some(&mut outside)];
+                for open in counts.into_iter().flatten() {
+                    // One that closes nothing opens no debt: `echo '}'`.
+                    open[kind] = match c {
+                        '{' | '(' => open[kind] + 1,
+                        _ => open[kind].saturating_sub(1),
+                    };
+                }
+            }
             '=' => assigned = true,
             ';' | '\n' => assigned = false,
             _ => continue,
         }
-        let now = braces > 0 || parens > 0 || assigned;
+        let now = assigned || all.iter().chain(&outside).any(|&open| open > 0);
         if found.last().is_some_and(|&(_, before)| before != now) {
             found.push((at + 1, now));
         }
@@ -823,11 +878,18 @@ impl<'a> Places<'a> {
             .filter(|_| !runs_text && !escapes_quotes)
             .cloned()
             .collect();
+        let quoted: Vec<_> = strings
+            .iter()
+            .chain(&bodies)
+            .filter(|_| !runs_text)
+            .collect();
+        let dotnet = cfg!(windows) && uses_dotnet(text, &quoted);
         let mut places = Self {
             workspace,
             text,
             root: plain(&workspace.root),
             folders: Folders::Unknown(Vec::new()),
+            held: held(text, &strings),
             bodies,
             strings,
             literal,
@@ -837,8 +899,7 @@ impl<'a> Places<'a> {
                 || names("mount")
                 || (names("net") && names("use")),
             sets_temp: sets_temp(text),
-            dotnet: cfg!(windows) && uses_dotnet(text),
-            held: held(text),
+            dotnet,
             lookups: Lookups::default(),
         };
         let changers = named(&commands)
@@ -954,7 +1015,8 @@ impl<'a> Places<'a> {
     /// The folder the command is in from the start and after each command that surely changes it,
     /// to a folder that is there and in the workspace: a plain one, at the top of the command.
     /// `None` if one goes where this can't tell: also into a folder that a command before it may
-    /// have put elsewhere or made a link (`mv ui u2; cd ui`). The workspace's root stays.
+    /// have put elsewhere or made a link (`mv ui u2; cd ui`), or if the folder it went into may be
+    /// moved or removed after that (`cd ui; mv ../ui ../../u2`). The workspace's root stays.
     fn follow(&self) -> Option<Vec<(usize, PathBuf)>> {
         let mut moves = vec![(0, self.root.clone())];
         let mut pushed = Vec::new();
@@ -987,7 +1049,14 @@ impl<'a> Places<'a> {
             }
             moves.push((command.end, folder));
         }
-        Some(moves)
+        let away = |at: usize| {
+            let now = moves.iter().rfind(|(from, _)| *from <= at);
+            now.is_some_and(|(_, folder)| *folder != self.root)
+        };
+        let displaced = patterns::displacing(self.text, self.runs_text)
+            .into_iter()
+            .any(|at| away(at) && !self.in_script(at));
+        (!displaced).then_some(moves)
     }
 
     /// The folder `word` names from `here`, if it is there, in the workspace or a folder reads
@@ -1569,7 +1638,7 @@ impl<'a> Places<'a> {
                 return self.judge(&span, rest, used, next);
             }
         }
-        if let Some(rest) = word.strip_prefix('/') {
+        if word.starts_with('/') {
             // A switch (`/s`), but for a folder to change to, another machine's and the rest of a
             // path (`"${dir}/../x"`).
             let before = self.text[..at].trim_end_matches([' ', '\t', '\'', '"']);
@@ -1577,7 +1646,7 @@ impl<'a> Places<'a> {
                 .last()
                 .filter(|(at, name)| at + name.len() == before.len())
                 .is_some_and(|(_, name)| CHANGERS.contains(&name.to_lowercase().as_str()));
-            let machine = rest.starts_with(slash) && rest.len() > 1;
+            let machine = matches!(start(word).0, Start::Network(_));
             let folder = changes && !word.eq_ignore_ascii_case("/d");
             if used == Use::Text || !(machine || folder || leaves_its_folder(word)) {
                 return None;
@@ -1665,6 +1734,10 @@ impl<'a> Places<'a> {
         }
         let path = match start(path) {
             (Start::Network(rest), _) if used == Use::Text && !self.names_machine(at, rest) => {
+                &path[path.len() - rest.len() - 1..]
+            }
+            (Start::Root, _) if used == Use::Text && cfg!(windows) => {
+                let rest = path.trim_start_matches(slash);
                 &path[path.len() - rest.len() - 1..]
             }
             _ => path,
@@ -1767,7 +1840,7 @@ impl<'a> Places<'a> {
             chars.next().is_some() && !chars.next().is_some_and(char::is_alphanumeric)
         };
         let escapes = script && doubled.is_some_and(|more| host.len() == 1 || one_letter(more));
-        !more.is_empty() && host.chars().all(names) && !escapes
+        host.chars().all(names) && !escapes
     }
 
     fn outside(&self, word: &str) -> String {

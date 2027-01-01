@@ -276,6 +276,37 @@ function keepsFolders(segment, text, ps, keeps) {
   return !/['"\\/]/.test(raw(args[0])) && keeps(command(args[0]), args.slice(1).map((arg) => arg.text));
 }
 
+// The commands that move or remove a folder.
+const DISPLACERS = [
+  "mv", "move", "mi", "move-item", "ren", "rni", "rename-item", "rm", "rmdir", "rd", "ri", "del", "erase",
+  "remove-item",
+];
+
+/**
+ * Where the shell command `text` has a part that may move or remove the folder it is in, or one above
+ * that: a part that names one of DISPLACERS, also after another command (`git mv`, `sudo rm`,
+ * `xargs mv`), or a .NET method that moves one, unless every other word of it surely leads into that
+ * folder (`rm -rf dist`). `runsText`: whether a shell may run quoted text.
+ */
+export function displacing(text, ps, runsText) {
+  const displaces = (arg) => {
+    const lower = plain(arg, ps);
+    return lower.endsWith("::move") || lower.endsWith(".moveto") || has(DISPLACERS, program(lower))
+      || (runsText && lower.split(/[\p{White_Space};|&(){}'"]/u).some((word) => has(DISPLACERS, program(word))));
+  };
+  const leadsBelow = (arg) => !arg.unsure && !/[$%~:@]|\.\.|^[/\\]|^[./\\]*$/.test(arg.text);
+  const segments = split(text, ps);
+  return segments.filter(({ args, opener }, i) => {
+    const moved = args.filter(displaces);
+    if (moved.length === 0) return false;
+    const piped = opener === "|" && segments[i - 1]?.args.length !== 0;
+    // A value in parentheses or a block may name any folder.
+    const goesOn = has(["(", "{"], segments[i + 1]?.opener);
+    return piped || goesOn || moved.some((arg) => /\p{White_Space}/u.test(arg.text))
+      || !args.every((arg) => moved.includes(arg) || leadsBelow(arg));
+  }).map(({ at }) => at);
+}
+
 /** The arguments of the shell command `text` that are written with quotes: `[span, text]` each. */
 export function quotedArguments(text, ps) {
   return split(text, ps)

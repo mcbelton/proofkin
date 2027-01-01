@@ -10,7 +10,7 @@ import { lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { basename, dirname, join, parse, sep } from "node:path";
 import { PROFILES_DIR, REPOSITORY_DIR, TEMP_DIR, inProfile, namesFrom, real, sensitive, within } from "./paths.mjs";
 import {
-  bareChanges, likelyRegexes, plainCommands, quotedArguments, quotedPaths, rangeOperator, CURLY_QUOTES,
+  bareChanges, displacing, likelyRegexes, plainCommands, quotedArguments, quotedPaths, rangeOperator, CURLY_QUOTES,
 } from "./shell_patterns.mjs";
 import { commandWords, leadsIntoProfiles, namesProfiles, wildcardMatches } from "./shell_words.mjs";
 import { CHANGERS, inTemp, keepsFolders, prints } from "./shell_writes.mjs";
@@ -60,10 +60,15 @@ const TOO_MANY = "this command names too many places for Proofkin to look each o
 // (`[IO.File]::ReadAllText`, `$file::Exists`) or a new object. The name of a plain type is in the
 // first group.
 const DOTNET = /(?:\[([\w.]+)\]|\]|\$\w+)\s*::|\bnew-object\b/gi;
+// A type in brackets, its name in the first group: a cast to one may open a path
+// (`[IO.StreamReader]'x'`), or make a value whose methods do (`([xml]'<a/>').Load('x')`).
+const TYPE = /\[([A-Za-z][\w.]*)[[\],]/g;
 // The types of .NET that take no path.
 const NO_PATHS = [
-  "console", "text.encoding", "environment", "math", "string", "int", "char", "convert", "datetime",
-  "guid", "regex",
+  "console", "text.encoding", "environment", "math", "string", "int", "int32", "int64", "long", "byte",
+  "double", "decimal", "float", "single", "bool", "switch", "char", "convert", "datetime", "timespan",
+  "version", "guid", "regex", "array", "hashtable", "ordered", "object", "psobject", "pscustomobject",
+  "void",
 ];
 
 // A variable or a command of its own in a name, as PowerShell and a POSIX shell write one.
@@ -135,10 +140,17 @@ function start(word, gitBash = false) {
   }
   const rest = word.replace(/^[/\\]+/, "");
   const slashes = word.length - rest.length;
-  if (slashes > 1 && rest !== "") return { kind: "network", rest };
+  if (slashes > 1 && namesShare(rest)) return { kind: "network", rest };
+  // `///`, `//!`, or a regex's `\\target\\`.
   if (gitBash && word.startsWith("/")) return inGitBash(word);
   return { kind: slashes === 0 ? "here" : "root", rest: word };
 }
+
+/**
+ * Whether `rest`, what follows the slashes that a word of Windows starts with, has another machine's
+ * name and that of a share on it, or leads to a device (`\\?\`).
+ */
+const namesShare = (rest) => /^(?:[?.][/\\]|[^/\\]+[/\\]+[^/\\])/.test(rest);
 
 /** Where Git Bash reads `word`, from its root, to lead (see `start`). */
 function inGitBash(word) {
@@ -281,8 +293,8 @@ function divides(text, { start, end }) {
 }
 
 /**
- * Whether the shell command `text` surely gives the variable `name` (`x`, `env:x`) a value that isn't
- * empty: `x=build`, `$x = 'build'`, `for x in ...`.
+ * Whether the shell command `text` gives the variable `name` (`x`, `env:x`) a value other than an empty
+ * text or another variable's: `x=build`, `$x = 'build'`, `x=$(pwd)`, `for x in ...`.
  */
 function given(text, name, ps) {
   if (name.toLowerCase() === "pwd") return true;
@@ -291,10 +303,8 @@ function given(text, name, ps) {
   if (new RegExp(`\\bfor(?:each)?[ \\t]*\\(?[ \\t]*\\$?${name}[ \\t]+in\\b`, flags).test(text)) return true;
   const sets = new RegExp(ps ? `\\$${name}[ \\t]*=[ \\t]*([^\\s;|&]*)` : `(?:^|[^\\w$])${name}=([^\\s;|&]*)`, flags);
   const values = [...text.matchAll(sets)].map((m) => m[1]);
-  return values.length > 0 && values.every((value) => {
-    const said = value.replace(/['"]/g, "").replace(/\$(?:PWD\b|\{PWD\})/g, "/").replace(/\$[\w:]+|\$\{\w+\}/g, "");
-    return said !== "" && !/[`(]/.test(said) && (!ps || /^['"$0-9]/.test(value));
-  });
+  return values.length > 0 && values.every((value) => (
+    value.replace(/['"]/g, "").replace(/\$(?:PWD\b|\{PWD\})/g, "/").replace(/\$[\w:]+|\$\{\w+\}/g, "") !== ""));
 }
 
 /** The words of `text` as a shell may name a command: letters, digits, `-`, `_` and `$`. */
@@ -302,9 +312,20 @@ const named = (text) => [...text.matchAll(/[A-Za-z0-9\-_$]+/g)];
 /** `text` in lowercase, as a shell reads its names: without the escapes it drops from one. */
 const unescaped = (text) => text.toLowerCase().replace(/[`^]/g, "");
 
-/** Whether the PowerShell command `text` may use a path from the folder of its process (DOTNET). */
-const usesDotnet = (text) => [...text.matchAll(DOTNET)]
-  .some(([, name]) => name === undefined || !NO_PATHS.includes(name.toLowerCase().replace(/^system\./, "")));
+/**
+ * Whether the PowerShell command `text` may use a path from the folder of its process (DOTNET, TYPE). A
+ * bracket in one of `quoted`, text that no shell runs, or right after a value, whose index it holds, is
+ * no type's.
+ */
+function usesDotnet(text, quoted) {
+  const takesPath = (name) => !NO_PATHS.includes(name.toLowerCase().replace(/^system\./, ""));
+  // PowerShell runs what `"$([xml]$x)"` holds.
+  const runs = ({ start: from, end }) => text[from - 1] === '"' && text.slice(from, end).includes("$(");
+  const isType = (at) => !/[\p{Alphabetic}\p{N}_)$.]$/u.test(text.slice(Math.max(0, at - 2), at))
+    && !quoted.some((it) => it.start <= at && at < it.end && !runs(it));
+  return [...text.matchAll(DOTNET)].some(([, name]) => name === undefined || takesPath(name))
+    || [...text.matchAll(TYPE)].some(({ 1: name, index }) => takesPath(name) && isType(index));
+}
 
 /**
  * Whether `text`, in lowercase and without its escapes, hands a shell text to run by the option of one
@@ -321,20 +342,29 @@ function callsShell(text) {
 
 /**
  * From where on in `text` a word is in a block, in parentheses or in what a statement assigns, so that
- * what it says may be used only later, and from where on it isn't.
+ * what it says may be used only later, and from where on it isn't. A shell may run what one of
+ * `strings`, its quoted ones, holds: a word is in a block if it is with their braces or without.
  */
-function heldFrom(text) {
+function heldFrom(text, strings) {
   const found = [{ at: 0, held: false }];
-  let braces = 0;
-  let parens = 0;
+  // The braces and the parentheses still open: in all of the text, and outside its strings.
+  const all = { braces: 0, parens: 0 };
+  const outside = { braces: 0, parens: 0 };
   let assigned = false;
+  let next = 0;
   for (const { 0: c, index } of text.matchAll(/[{}()=;\n]/g)) {
-    if (c === "{") braces += 1;
-    else if (c === "}") braces -= 1;
-    else if (c === "(") parens += 1;
-    else if (c === ")") parens -= 1;
-    else assigned = c === "=";
-    const held = braces > 0 || parens > 0 || assigned;
+    while (next < strings.length && strings[next].end <= index) next += 1;
+    const quoted = next < strings.length && strings[next].start <= index;
+    if ("{}()".includes(c)) {
+      const kind = "{}".includes(c) ? "braces" : "parens";
+      for (const open of quoted ? [all] : [all, outside]) {
+        // One that closes nothing opens no debt: `echo '}'`.
+        open[kind] = "{(".includes(c) ? open[kind] + 1 : Math.max(0, open[kind] - 1);
+      }
+    } else {
+      assigned = c === "=";
+    }
+    const held = assigned || [all, outside].some(({ braces, parens }) => braces > 0 || parens > 0);
     if (found.at(-1).held !== held) found.push({ at: index + 1, held });
   }
   return found;
@@ -453,8 +483,8 @@ export class Places {
       || names.includes("mount")
       || (names.includes("net") && names.includes("use"));
     this.setsTemp = TEMP_SET.test(text);
-    this.dotnet = ps && usesDotnet(text);
-    this.held = heldFrom(text);
+    this.dotnet = ps && usesDotnet(text, this.runsText ? [] : [...this.strings, ...this.bodies]);
+    this.held = heldFrom(text, this.strings);
     this.lookups = newLookups();
     const changers = names.filter((name) => CHANGERS.includes(name)).length;
     const lower = text.toLowerCase();
@@ -733,7 +763,8 @@ export class Places {
   /**
    * The folder the command is in from the start and after each command that surely changes it, to a
    * folder that is there and in the workspace. Null if one goes where this can't tell: also into a
-   * folder that a command before it may have put elsewhere or made a link (`mv ui u2; cd ui`). The
+   * folder that a command before it may have put elsewhere or made a link (`mv ui u2; cd ui`), or if
+   * the folder it went into may be moved or removed after that (`cd ui; mv ../ui ../../u2`). The
    * workspace's root stays.
    */
   follow() {
@@ -758,7 +789,9 @@ export class Places {
       if (name === "pushd" || name === "push-location") pushed.push(here);
       moves.push({ at: end, folder });
     }
-    return moves;
+    const displaced = displacing(this.text, this.ps, this.runsText)
+      .some((at) => moves[lastBefore(moves, at)].folder !== this.root && !this.inScript(at));
+    return displaced ? null : moves;
   }
 
   /** The folder `word` names from `here`, if it is there, in the workspace and on no link's way. */
@@ -1077,7 +1110,7 @@ export class Places {
    */
   noSwitch(at, word, used) {
     if (used !== "argument") return false;
-    if ((isSlash(word[1]) && word.length > 2) || leavesItsFolder(word)) return true;
+    if (this.start(word).kind === "network" || leavesItsFolder(word)) return true;
     let end = at;
     while (end > 0 && " \t'\"".includes(this.text[end - 1])) end -= 1;
     let from = end;
@@ -1157,8 +1190,11 @@ export class Places {
     path = this.led(span, path);
     if (used === "argument" && this.unset(span, path)) return this.outside(word);
     let { kind, rest } = this.start(path);
-    if (kind === "network" && used === "text" && !this.namesMachine(at, rest)) {
+    if (used === "text" && kind === "network" && !this.namesMachine(at, rest)) {
       path = path.slice(path.length - rest.length - 1);
+      ({ kind, rest } = this.start(path));
+    } else if (used === "text" && kind === "root" && WINDOWS) {
+      path = path.replace(/^[/\\]+(?=[/\\])/, "");
       ({ kind, rest } = this.start(path));
     }
     const only = withoutSlashes(path);
@@ -1226,7 +1262,7 @@ export class Places {
     if (host === "?" || host === ".") return true;
     const oneLetter = /^[^](?![\p{Alphabetic}\p{N}])/u;
     const escapes = this.inScript(at) && isSlash(more[0]) && (host.length === 1 || oneLetter.test(more.slice(1)));
-    return more !== "" && !/[\p{White_Space}+*?[\]^|<>"']/u.test(host) && !escapes;
+    return !/[\p{White_Space}+*?[\]^|<>"']/u.test(host) && !escapes;
   }
 
   outside(word) {

@@ -532,5 +532,75 @@
     "shell": "bash",
     "there": ["workspace/ui/x", "workspace/notes.txt"],
     "host": "any"
+  },
+  {
+    "why": "a search for Rust's doc comments",
+    "command": "Select-String '///' src\\llm\\policy.rs",
+    "shell": "powershell",
+    "there": ["workspace/src/llm/policy.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a search for a crate's doc comments",
+    "command": "Get-Content src\\lib.rs | Where-Object { $_.StartsWith('//!') }",
+    "shell": "powershell",
+    "there": ["workspace/src/lib.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a regex for a folder's name",
+    "command": "Get-ChildItem -Recurse | Where-Object { $_.FullName -notmatch '\\\\target\\\\' }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a folder in the one a cd went into is removed",
+    "command": "cd ui; rm -rf dist; cat ../notes.txt",
+    "shell": "bash",
+    "there": ["workspace/ui/dist/x", "workspace/notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a path in a new folder whose name a command gave",
+    "command": "d=$(mktemp -d); mkdir -p $d{rooted}/outside/bin",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path in the repository's root, which a command gave",
+    "command": "root=`git rev-parse --show-toplevel`; ls $root{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path in a folder that a PowerShell expression gave",
+    "command": "$root = (Get-Location).Path; Get-Content $root{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path in a folder that a PowerShell command gave",
+    "command": "$root = git rev-parse --show-toplevel; Get-Content $root{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a cd and a cast to a type that takes no path",
+    "command": "cd ui; [int]'5'; Get-Content ..\\notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/x", "workspace/notes.txt"],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a cd and a regex's set of characters",
+    "command": "cd ui; Select-String '[a-z][A-Z]' ..\\notes.txt",
+    "shell": "powershell",
+    "there": ["workspace/ui/x", "workspace/notes.txt"],
+    "host": "any"
   }
 ]

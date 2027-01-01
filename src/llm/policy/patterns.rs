@@ -530,6 +530,65 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
     found
 }
 
+/// The commands that move or remove a folder.
+const DISPLACERS: &[&str] = &[
+    "mv",
+    "move",
+    "mi",
+    "move-item",
+    "ren",
+    "rni",
+    "rename-item",
+    "rm",
+    "rmdir",
+    "rd",
+    "ri",
+    "del",
+    "erase",
+    "remove-item",
+];
+
+/// Where the shell command `text` has a part that may move or remove the folder it is in, or one
+/// above that: a part that names one of [`DISPLACERS`], also after another command (`git mv`,
+/// `sudo rm`, `xargs mv`), or a .NET method that moves one, unless every other word of it surely
+/// leads into that folder (`rm -rf dist`). `runs_text`: whether a shell may run quoted text.
+pub(super) fn displacing(text: &str, runs_text: bool) -> Vec<usize> {
+    let displaces = |arg: &Arg| {
+        let lower = plain(arg);
+        let mut words = lower.split(|c: char| c.is_whitespace() || ";|&(){}'\"".contains(c));
+        lower.ends_with("::move")
+            || lower.ends_with(".moveto")
+            || DISPLACERS.contains(&program(&lower))
+            || (runs_text && words.any(|word| DISPLACERS.contains(&program(word))))
+    };
+    let leads_below = |arg: &Arg| {
+        !arg.unsure
+            && !arg.text.contains(['$', '%', '~', ':', '@'])
+            && !arg.text.contains("..")
+            && !arg.text.starts_with(['/', '\\'])
+            && !arg.text.chars().all(|c| ['.', '/', '\\'].contains(&c))
+    };
+    let segments = segments(text);
+    let displaced = |(i, segment): (usize, &Segment)| {
+        let (named, others): (Vec<_>, Vec<_>) = segment.args.iter().partition(|arg| displaces(arg));
+        if named.is_empty() {
+            return None;
+        }
+        let doubled = i > 0 && segments[i - 1].args.is_empty();
+        let piped = segment.opener == Some('|') && !doubled;
+        // A value in parentheses or a block may name any folder.
+        let next = segments.get(i + 1).and_then(|next| next.opener);
+        let stays = !piped
+            && !matches!(next, Some('(' | '{'))
+            && named
+                .iter()
+                .all(|arg| !arg.text.contains(char::is_whitespace))
+            && others.into_iter().all(leads_below);
+        (!stays).then_some(segment.at)
+    };
+    segments.iter().enumerate().filter_map(displaced).collect()
+}
+
 /// Whether `segment` of the shell command `text` surely leaves every folder that is there where it
 /// is: a redirection's target, values or assignments of them, or a command that
 /// [`super::shell_writes::keeps_folders`] knows, its output perhaps assigned.

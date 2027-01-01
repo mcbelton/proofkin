@@ -591,8 +591,10 @@ impl TempShell {
 /// (`$env:SystemDrive\Users\me\AppData\Local\Temp`). A path in the model's temp folder
 /// (`$env:TEMP\docs.diff`) is judged as the command names it, not as the CLI resolves it, in the
 /// system temp folder, unless the command may set the variable itself (#4822). A path that the CLI
-/// lists for an assignment of one of the prefix's variables (`$env:TEMP=$d`) is none: the command
-/// has the value as a word of its own.
+/// lists for an assignment of one of the prefix's variables (`$env:TEMP=$d`), in this form or with
+/// the variable resolved, is none: the command has the value as a word of its own. An environment
+/// variable in that value (`$env:TEMP=$env:ProgramData`) is judged by what it holds
+/// ([`given_temps`]).
 fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> Option<Value> {
     let text = req.get("fullCommandText")?.as_str()?;
     let temp = temp.to_str()?;
@@ -612,21 +614,18 @@ fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> O
         values.extend(listed.iter().filter_map(|path| expanded(path, &own)));
     }
     // The CLI resolves the variable in an assignment too: `C:\Users\me\AppData\Local\Temp=$d`.
-    let assigned: Vec<String> = match listed.iter().any(|path| assigns(shell, path)) {
-        true => shell
-            .variables()
-            .iter()
-            .filter_map(|name| {
-                Some(
-                    env(name)?
-                        .to_str()?
-                        .trim_end_matches(['\\', '/'])
-                        .to_owned(),
-                )
-            })
-            .collect(),
-        false => Vec::new(),
-    };
+    let assigned: Vec<String> = shell
+        .variables()
+        .iter()
+        .filter_map(|name| {
+            Some(
+                env(name)?
+                    .to_str()?
+                    .trim_end_matches(['\\', '/'])
+                    .to_owned(),
+            )
+        })
+        .collect();
     let assignment = |named: &str| {
         assigns(shell, named)
             || assigned.iter().any(|value| {
@@ -654,7 +653,38 @@ fn as_sent(req: &Value, temp: &Path, env: &dyn Fn(&str) -> Option<PathBuf>) -> O
         Some(Value::Array(paths)) => paths.retain(|path| !path.as_str().is_some_and(brought)),
         _ => {}
     }
+    let given = given_temps(shell, command, env);
+    if !given.is_empty() {
+        let mut paths = strings(&sent, "possiblePaths");
+        paths.extend(given);
+        sent["possiblePaths"] = serde_json::json!(paths);
+    }
     Some(sent)
+}
+
+/// The values the shell command `text` gives the variables that the prefix of `shell` sets, where
+/// they name others of the environment, with what `env` has for those: `$env:TEMP=$env:ProgramData`.
+/// Without those that the command sets itself, whose values are words of their own.
+fn given_temps(shell: TempShell, text: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<String> {
+    static GIVEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?i)(?:^|[\s;|&({,'"])(?:(?:\$\{?env:)?(tmpdir|temp|tmp)\}?\s*=\s*)+"#,
+            r#"("[^"\n]*"|[^\s;|&"'()<>]+)"#,
+        ))
+        .expect("valid regex")
+    });
+    let others = |name: &str| {
+        let folder = ["PWD", "CD"].iter().any(|it| it.eq_ignore_ascii_case(name));
+        let set =
+            || Regex::new(&format!(r"(?i)\b{name}\}}?\s*=")).is_ok_and(|sets| sets.is_match(text));
+        env(name).filter(|_| !folder && !shell.sets(name) && !set())
+    };
+    GIVEN
+        .captures_iter(text)
+        .filter(|found| shell.sets(&found[1]))
+        .filter_map(|found| expanded(found[2].trim_matches('"'), &others))
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// An environment variable a shell command names, its name in the first group or the second:
@@ -1306,36 +1336,72 @@ mod tests {
                 ),
             ],
         };
-        let assigning = |command: &str, named: &[&str]| {
+        // The variables that the refused commands below name, which no prefix sets.
+        let theirs = tempfile::tempdir().unwrap();
+        let cli_env = |name: &str| match name {
+            "ProgramData" | "XDG_CONFIG_HOME" => Some(theirs.path().to_path_buf()),
+            _ => cli_test_env(name),
+        };
+        // Whether the CLI lists each assignment as the command has it too, not only with the variable
+        // resolved, and whether it says what it resolved.
+        let forms = [(true, true), (false, true), (false, false)];
+        let assigning = |command: &str, named: &[&str], (as_named, says): (bool, bool)| {
             let resolved = |named: &str| {
-                named
+                let last = named.rfind('=').unwrap();
+                let value = named[last..]
+                    .replace("$env:ProgramData", theirs.path().to_str().unwrap())
+                    .replace("$XDG_CONFIG_HOME", theirs.path().to_str().unwrap());
+                format!("{}{value}", &named[..last])
                     .replace("$env:TMP", system)
                     .replace("$env:TEMP", system)
             };
             let paths: Vec<String> = named.iter().map(|named| resolved(named)).collect();
-            let all: Vec<&str> = named
-                .iter()
-                .copied()
-                .chain(paths.iter().map(String::as_str))
-                .collect();
+            let raw = named.iter().copied().filter(|_| as_named);
+            let filled = paths.iter().map(String::as_str);
+            let all: Vec<&str> = raw.chain(filled).collect();
             let mut req = cli_request(&hooks, tool, command, &prefix, &all);
             req["resolvedPaths"] = json!({ system: system });
-            for (named, path) in named.iter().zip(&paths) {
+            for (named, path) in named.iter().zip(&paths).filter(|_| says) {
                 req["resolvedPaths"][*named] = json!(path);
             }
-            policy.request_refusal(Some(&Shell), &req, &cli_test_env)
+            policy.request_refusal(Some(&Shell), &req, &cli_env)
         };
         for (command, named) in assignments {
-            assert_eq!(assigning(command, named), None, "{command}");
+            for form in forms {
+                let why = assigning(command, named, form);
+                assert_eq!(why, None, "{command}: {form:?}");
+            }
         }
-        let (public, named) = match cfg!(windows) {
-            true => (
-                "$env:TEMP='C:\\Users\\Public'; Get-ChildItem $env:TEMP",
-                "$env:TEMP=C:\\Users\\Public",
-            ),
-            false => ("export TMPDIR=/etc; ls $TMPDIR", "TMPDIR=/etc"),
+        // A value outside stays refused, also one that only the environment has.
+        let public: &[(&str, &str)] = match cfg!(windows) {
+            true => &[
+                (
+                    "$env:TEMP='C:\\Users\\Public'; Get-ChildItem $env:TEMP",
+                    "$env:TEMP=C:\\Users\\Public",
+                ),
+                (
+                    "$env:TEMP=$env:ProgramData; Get-ChildItem $env:TEMP",
+                    "$env:TEMP=$env:ProgramData",
+                ),
+                (
+                    "$env:TMP = $env:TEMP = \"$env:ProgramData\"; Get-ChildItem $env:TEMP",
+                    "$env:TMP=$env:TEMP=$env:ProgramData",
+                ),
+            ],
+            false => &[
+                ("export TMPDIR=/etc; ls $TMPDIR", "TMPDIR=/etc"),
+                (
+                    "TMPDIR=$XDG_CONFIG_HOME; ls $TMPDIR",
+                    "TMPDIR=$XDG_CONFIG_HOME",
+                ),
+            ],
         };
-        assert!(assigning(public, &[named]).is_some(), "{public}");
+        for (command, named) in public {
+            for form in forms {
+                let why = assigning(command, &[named], form);
+                assert!(why.is_some(), "{command}: {form:?}");
+            }
+        }
 
         // The CLI resolves from the session's folder, the workspace.
         let request = |command: &str, named: &str| {
