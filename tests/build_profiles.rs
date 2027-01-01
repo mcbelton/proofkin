@@ -277,12 +277,222 @@ fn every_rust_ci_job_restores_the_dependency_cache_saved_from_main_and_tests_wit
     );
 }
 
+/// The artifacts a workflow's steps upload, by name in their order. Each upload must replace what
+/// an earlier attempt of the run left under its name: GitHub refuses it otherwise, so a re-run
+/// could never hand on its results (#4950).
+fn replacing_uploads(workflow: &str) -> Vec<&str> {
+    workflow
+        .split("\n      - ")
+        .filter(|step| step.contains("uses: actions/upload-artifact@"))
+        .map(|step| {
+            let name = step
+                .lines()
+                .find_map(|line| line.strip_prefix("          name: "))
+                .unwrap_or_else(|| panic!("an artifact's name in {step}"));
+            assert!(
+                step.lines().any(|line| line == "          overwrite: true"),
+                "the upload of {name} replaces an earlier attempt's: {step}"
+            );
+            name
+        })
+        .collect()
+}
+
+/// Issue #4950: the job `summary` of a workflow refuses the results of a part that are older than
+/// the latest attempt of the job that makes them, `part_job` with the part's number for {part}.
+/// `part` records its attempt in the file `recorded`, which it uploads; `summary` names that job
+/// and each part's file to scripts/evidence.py, and may list the run's jobs. Then, with the
+/// summary's own arguments for the files of `parts` parts, in attempt 2 of a run that ran only
+/// part 1 again: its failure from attempt 1 is refused and not reported, its failure from attempt
+/// 2 is reported, and once it passed the run passes with the other parts' results from attempt 1,
+/// also in an attempt 3 of the summary alone. Results without an attempt, or whose jobs GitHub
+/// doesn't list, are refused. A refused part's log leaves the report, where --what-failed would
+/// read its failures. GitHub lists the parts an attempt didn't run for that attempt too, and names
+/// the jobs after `caller` in a called workflow.
+fn summary_refuses_stale_parts(
+    summary: &str,
+    part: &str,
+    part_job: &str,
+    recorded: &str,
+    parts: u32,
+    caller: &str,
+) {
+    let step = |job: &str, holds: &str| {
+        let found: Vec<&str> = job
+            .split("\n      - ")
+            .filter(|step| step.contains(holds))
+            .collect();
+        assert_eq!(found.len(), 1, "one step with {holds:?} in {job}");
+        found[0].to_owned()
+    };
+    let job_name = part_job.replace("{part}", "${{ matrix.part }}");
+    assert!(
+        part.contains(&format!("\n    name: {job_name}\n")),
+        "{part}"
+    );
+    let time = step(part, &format!("| tee {recorded}"));
+    for line in [
+        "\n        if: always() && env.TESTS_STARTED != ''\n",
+        "\"attempt\": %d}\\n'",
+        " \"$TIMEOUT_MINUTES\" \"$GITHUB_RUN_ATTEMPT\" \\\n",
+    ] {
+        assert!(time.contains(line), "{line:?} in {time}");
+    }
+    assert_eq!(
+        job_block(summary, "permissions"),
+        ["actions: read", "contents: read"],
+        "{summary}"
+    );
+    let evidence = step(summary, "scripts/evidence.py --no-gates");
+    for line in [
+        "\n          GH_TOKEN: ${{ github.token }}\n".to_owned(),
+        format!("\n          PART_JOB: \"{part_job}\"\n"),
+    ] {
+        assert!(evidence.contains(&line), "{line:?} in {evidence}");
+    }
+    let values = |flag: &str| -> Vec<String> {
+        regex::Regex::new(&format!(r#"{flag} ("[^"]+"|\S+)"#))
+            .unwrap()
+            .captures_iter(&evidence)
+            .map(|found| found[1].trim_matches('"').to_owned())
+            .collect()
+    };
+    let outputs = values("--test-output");
+    let times = values("--part-time");
+    assert_eq!(outputs.len(), parts as usize, "{evidence}");
+    assert_eq!(times.len(), parts as usize, "{evidence}");
+
+    let Some(python) = python() else {
+        eprintln!("skipping: no python3 or python on PATH to run scripts/evidence.py");
+        return;
+    };
+    let listed = |attempts: u32| {
+        let mut jobs = Vec::new();
+        for attempt in 1..=attempts {
+            for number in 1..=parts {
+                // Only attempt 2 ran a part again: part 1.
+                let hour = if number == 1 { attempt.min(2) } else { 1 };
+                jobs.push(serde_json::json!({
+                    "name": format!("{caller}{}", part_job.replace("{part}", &number.to_string())),
+                    "run_attempt": attempt,
+                    "started_at": format!("2026-12-18T2{hour}:00:00Z"),
+                }));
+            }
+        }
+        serde_json::json!(jobs)
+    };
+    // Part 1's log, as the summary's step before puts it in the report.
+    let log = "target/evidence/logs/test-1.log";
+    assert!(summary.contains("\"target/evidence/logs/test-$part.log\""));
+    let run = |attempt: Option<u32>, failed: bool, jobs: serde_json::Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        for script in ["scripts/evidence.py", "scripts/ci_cancelled.py"] {
+            write(script, &repo_file(script));
+        }
+        let tests: Vec<String> = (1..=parts).map(|n| format!("lib::part_{n}")).collect();
+        let claims = serde_json::json!({
+            "claims": [{ "id": "PARTS", "area": "a", "claim": "All.", "tests": tests }]
+        });
+        write("evidence/claims.json", &claims.to_string());
+        write(log, "part 1's log");
+        for (at, (output, time)) in outputs.iter().zip(&times).enumerate() {
+            let (attempt, end) = match (at, failed) {
+                (0, true) => (attempt, "<failure>it broke</failure>"),
+                (0, false) => (attempt, ""),
+                _ => (Some(1), ""),
+            };
+            write(
+                output,
+                &format!(
+                    "<testsuites><testsuite name=\"proofkin\"><testcase name=\"part_{}\" \
+                     classname=\"proofkin\" time=\"1\">{end}</testcase></testsuite></testsuites>",
+                    at + 1
+                ),
+            );
+            let recorded = serde_json::json!({
+                "seconds": 60, "timeout_minutes": 50, "attempt": attempt
+            });
+            write(time, &recorded.to_string());
+        }
+        let mut command = with_fake_gh(python, dir.path(), &serde_json::json!({ "run": jobs }));
+        command.args(["scripts/evidence.py", "--no-gates"]);
+        command.env("PART_JOB", part_job);
+        for (flag, files) in [("--test-output", &outputs), ("--part-time", &times)] {
+            for file in files {
+                command.args([flag, file]);
+            }
+        }
+        let out = command.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (out.status.success(), dir.path().join(log).exists(), text)
+    };
+    let expected = format!(
+        "expected attempt 2, the latest of {}",
+        part_job.replace("{part}", "1")
+    );
+    let stale = format!("::error::stale results of part 1: recorded attempt 1, {expected}");
+    let unrecorded =
+        format!("::error::can't verify the results of part 1: recorded attempt none, {expected}");
+    for (attempt, failed, refused) in [
+        (Some(1), true, &stale),
+        (Some(1), false, &stale),
+        (None, true, &unrecorded),
+    ] {
+        let (ok, logged, text) = run(attempt, failed, listed(2));
+        assert!(!ok && !logged && text.contains(refused), "{text}");
+        assert_eq!(text.matches("::error::").count(), 1, "{text}");
+        assert!(!text.contains("TEST FAILED"), "{text}");
+    }
+    // GitHub fails: no part's results can be verified.
+    let (ok, logged, text) = run(Some(2), true, serde_json::Value::Null);
+    assert!(!ok && !logged && !text.contains("TEST FAILED"), "{text}");
+    let unread = text.lines().filter(|line| {
+        line.starts_with("::error::can't verify the results of part ")
+            && line.contains(": can't read this run's jobs: ")
+    });
+    assert_eq!(unread.count(), parts as usize, "{text}");
+    let (ok, logged, text) = run(Some(2), true, listed(2));
+    assert!(!ok && logged && !text.contains("::error::"), "{text}");
+    assert!(
+        text.contains("TEST FAILED            lib::part_1"),
+        "{text}"
+    );
+    for attempts in [2, 3] {
+        let (ok, logged, text) = run(Some(2), false, listed(attempts));
+        assert!(ok && logged && !text.contains("::error::"), "{text}");
+    }
+}
+
 #[test]
 fn linux_shares_one_test_build_and_requires_every_partition_for_the_claims() {
     let ci = workflow("ci.yml");
     let build = job(&ci, "test-build");
     let parts = job(&ci, "test-part");
     let join = job(&ci, "test");
+    assert_eq!(
+        replacing_uploads(&ci),
+        [
+            "linux-test-build",
+            "linux-results-build",
+            "linux-results-${{ matrix.part }}",
+            "evidence-report",
+        ]
+    );
+    let recorded = "target/nextest/evidence/part-time.json";
+    summary_refuses_stale_parts(join, parts, "test (part {part})", recorded, 3, "");
+    for part in 1..=3 {
+        assert!(join.contains(&format!(
+            "--part-time target/results/linux-results-{part}/part-time.json"
+        )));
+    }
+    // The timeout it records is its Tests step's.
+    assert!(parts.contains("(part ${{ matrix.part }} of 3)\n        timeout-minutes: 50\n"));
+    assert!(parts.contains("\n          TIMEOUT_MINUTES: 50\n"));
     assert_eq!(ci.matches("cargo nextest archive ").count(), 1);
     // One Cargo job made the build alone slower than the old build and tests together.
     assert!(!ci.contains("CARGO_BUILD_JOBS"));
@@ -687,6 +897,16 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
     let parts = job(&windows, "test-windows-part");
     let claims = job(&windows, "test-windows");
     let times = job(&windows, "test-windows-times");
+    assert_eq!(
+        replacing_uploads(&windows),
+        [
+            "windows-test-times-from-main",
+            "windows-test-build",
+            "windows-tests-${{ matrix.part }}",
+            "windows-test-times",
+            "evidence-report-windows",
+        ]
+    );
 
     // Five parts at once, split by time, through the gate without its gates.
     let strategy = job_block(parts, "strategy");
@@ -828,12 +1048,13 @@ fn the_windows_tests_run_in_five_parts_split_by_mains_latest_times_and_fmt_and_c
         (times, "-times"),
         (build, "-build"),
         (parts, "-part-${{ matrix.part }}"),
-        (claims, "-claims"),
         (job(&windows, "skill-tests"), "-skill-tests"),
     ] {
         assert_eq!(job_block(job, "permissions"), ["contents: read"], "{job}");
         assert_eq!(concurrency_group(job), format!("{run}{end}"), "{job}");
     }
+    // test-windows lists the run's jobs too (#4950): the test of its claims checks that.
+    assert_eq!(concurrency_group(claims), format!("{run}-claims"));
     let changes = job(&windows, "changes");
     assert_eq!(
         job_block(changes, "permissions"),
@@ -1044,6 +1265,15 @@ fn test_windows_checks_the_claims_on_every_parts_results_and_records_the_tests_t
         "as many parts as the matrix has: {claims}"
     );
     assert!(claims.contains("for part in 1 2 3 4 5; do\n"), "{claims}");
+    // Named as in ci's call of this workflow.
+    summary_refuses_stale_parts(
+        claims,
+        job(&windows, "test-windows-part"),
+        "test-windows (part {part})",
+        "target/evidence/part-time.json",
+        5,
+        "windows / ",
+    );
     // The run's ref, by which only main's summary says that a part came close to its timeout.
     assert!(claims.contains(" --ref \"$GITHUB_REF\" \\\n"), "{claims}");
 
@@ -1890,6 +2120,16 @@ fn ux_shards(shard: &str) -> Vec<u32> {
 fn the_ux_check_runs_in_shards_whose_count_is_the_matrixs_one_shard_list() {
     let ux = workflow("ux.yml");
     let shard = job(&ux, "ux-shard");
+    assert_eq!(
+        replacing_uploads(&ux),
+        [
+            "ux-blob-${{ matrix.shard }}",
+            "ux-board-items",
+            "ux-summary",
+            "ux-report",
+            "perf-report",
+        ]
+    );
 
     let shards = ux_shards(shard);
     assert!(shards.len() >= 2, "{shards:?}");
@@ -2541,10 +2781,10 @@ fn python() -> Option<&'static str> {
 }
 
 /// A stand-in for gh, run through PROOFKIN_GH: it logs its arguments to gh-calls.log and answers
-/// from the JSON file FAKE_GH_STATE names. `jobs` are the jobs of attempt 2 of run 7 of o/r,
-/// two a page (null: GitHub fails), `annotations` each check run's, 100 a page, and `logs`
-/// whether each job's log is kept; a missing log answers as GitHub did in #3120, BlobNotFound,
-/// and "error" with a server error.
+/// from the JSON file FAKE_GH_STATE names. `jobs` are the jobs of attempt 2 of run 7 of o/r, and
+/// `run` those of all its attempts, two a page (null: GitHub fails), `annotations` each check
+/// run's, 100 a page, and `logs` whether each job's log is kept; a missing log answers as GitHub
+/// did in #3120, BlobNotFound, and "error" with a server error.
 const FAKE_GH: &str = r#"import json, os, sys
 state_path = os.environ["FAKE_GH_STATE"]
 here = os.path.dirname(state_path)
@@ -2558,7 +2798,13 @@ parts = path.split("/")[3:]
 page = next((int(arg[5:]) for arg in args if arg.startswith("page=")), 1)
 if args[0] != "api":
     sys.exit(2)
-if parts == ["actions", "runs", "7", "attempts", "2", "jobs"]:
+if parts == ["actions", "runs", "7", "jobs"] and "filter=all" in args:
+    if state["run"] is None:
+        print("gh: Server Error (HTTP 502)", file=sys.stderr)
+        sys.exit(1)
+    jobs = state["run"][2 * (page - 1):2 * page]
+    print(json.dumps({"total_count": len(state["run"]), "jobs": jobs}))
+elif parts == ["actions", "runs", "7", "attempts", "2", "jobs"]:
     if state["jobs"] is None:
         print("gh: Server Error (HTTP 502)", file=sys.stderr)
         sys.exit(1)
@@ -2584,6 +2830,38 @@ else:
     sys.exit(2)
 "#;
 
+/// `python` in `dir`, for attempt 2 of run 7 of o/r, with the [`FAKE_GH`] answering from `state`.
+fn with_fake_gh(python: &str, dir: &Path, state: &serde_json::Value) -> std::process::Command {
+    std::fs::write(dir.join("fake_gh.py"), FAKE_GH).unwrap();
+    let state_path = dir.join("state.json");
+    std::fs::write(&state_path, state.to_string()).unwrap();
+    let launcher = if cfg!(windows) {
+        let launcher = dir.join("gh.cmd");
+        let body = format!("@{python} \"%~dp0fake_gh.py\" %*\r\n");
+        std::fs::write(&launcher, body).unwrap();
+        launcher
+    } else {
+        let launcher = dir.join("gh");
+        let body = format!("#!/bin/sh\nexec {python} \"$(dirname \"$0\")/fake_gh.py\" \"$@\"\n");
+        std::fs::write(&launcher, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        launcher
+    };
+    let mut command = std::process::Command::new(python);
+    command
+        .current_dir(dir)
+        .env("PROOFKIN_GH", launcher)
+        .env("FAKE_GH_STATE", &state_path)
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("GITHUB_RUN_ID", "7")
+        .env("GITHUB_RUN_ATTEMPT", "2");
+    command
+}
+
 /// Runs scripts/ci_cancelled.py for attempt 2 of run 7 of o/r with the [`FAKE_GH`] answering
 /// from `state`, and CANCELLED_ONLY `only`: its output, with LF line endings, and the gh calls
 /// it made. None (and a note) when there is no Python.
@@ -2596,34 +2874,9 @@ fn cancelled_jobs(
         return None;
     };
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("fake_gh.py"), FAKE_GH).unwrap();
-    let state_path = dir.path().join("state.json");
-    std::fs::write(&state_path, state.to_string()).unwrap();
-    let launcher = if cfg!(windows) {
-        let launcher = dir.path().join("gh.cmd");
-        let body = format!("@{python} \"%~dp0fake_gh.py\" %*\r\n");
-        std::fs::write(&launcher, body).unwrap();
-        launcher
-    } else {
-        let launcher = dir.path().join("gh");
-        let body = format!("#!/bin/sh\nexec {python} \"$(dirname \"$0\")/fake_gh.py\" \"$@\"\n");
-        std::fs::write(&launcher, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        launcher
-    };
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci_cancelled.py");
-    let out = std::process::Command::new(python)
+    let out = with_fake_gh(python, dir.path(), &state)
         .arg(script)
-        .current_dir(dir.path())
-        .env("PROOFKIN_GH", launcher)
-        .env("FAKE_GH_STATE", &state_path)
-        .env("GITHUB_REPOSITORY", "o/r")
-        .env("GITHUB_RUN_ID", "7")
-        .env("GITHUB_RUN_ATTEMPT", "2")
         .env("CANCELLED_ONLY", only.to_string())
         .output()
         .unwrap();
