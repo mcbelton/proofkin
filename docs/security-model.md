@@ -1431,14 +1431,20 @@ The rest follows these rules:
   numbered characters (`$'\x2e\x2e/y'`) counts as the word it gives. A variable at a word's start
   that the command doesn't surely set before it, in the same shell, may be empty, so
   `$x/etc/passwd` counts as `/etc/passwd` too. An assignment that comes later, may be skipped
-  (`a && x=build; ...`), is in a branch, loop or subshell that has ended, or is only in a text
-  or a comment doesn't count, unless every branch has one (`if a; then x=b; else x=c; fi`, a
-  `case` with `*)`, a `switch` with `default`) or a test says that the variable has none
+  (`a && x=build; ...`, also after a `cd`, which may fail), is in a branch, loop or subshell that
+  has ended, or is only in a text or a comment doesn't count, unless every branch has one (`if a; then x=b; else x=c; fi`, a
+  `case` with `*)`, a `switch` with `default` on a quoted text, a number or an environment variable,
+  as one on an empty list runs no branch) or a test says that the variable has none
   (`[ -n "$x" ] || x=build`). A loop's variable and a parameter with a default have a value too,
-  and so does a variable set from a command (`x=$(mktemp -d)`), the task's temp folder
-  (`d=$TMPDIR`) or another variable that has one. An argument of the shell's may be nothing:
-  after `d="$1"`, `$d/bin` runs, a folder that scripts make, but `$d/etc/passwd` and `$d/*`
-  don't. Nor does a part of another variable (`${x%/*}`, `$args[0]`) surely give a value there.
+  and so does a variable set from a command in a plain assignment (`x=$(git rev-parse HEAD)`), the
+  task's temp folder (`d=$TMPDIR`) or another variable that has one, up to 50 of them in a row. In a
+  branch, after a test or from another variable, a command's output may be nothing, except
+  `$(mktemp -d)` and `$(pwd)`. In PowerShell no variable surely has a value in a command that clears
+  or removes one (`Clear-Variable`, `Remove-Variable`, `clv`, `rv`, `variable:x`). An argument of the
+  shell's may be nothing: after `d="$1"`, only `mkdir $d/bin` runs, which makes a folder and reads
+  nothing. Any other command with `$d/etc` (`ls`, `cp`, `cd`) doesn't, and nothing with
+  `$d/etc/passwd` or `$d/*` does. Nor does a part of another variable (`${x%/*}`, `$args[0]`)
+  surely give a value there.
   Where the command gives a variable a plain text once (`$ui='ui'`), a `..` after it counts from
   that text (`$ui\..\tools\check.js`). In a POSIX shell
   `$PWD` is set unless the command unsets it, and `$pwd` is a variable like any other. A
@@ -1452,8 +1458,8 @@ The rest follows these rules:
   after it, so `link/../x` must stay in the workspace both by its text and that way. Where Proofkin
   can't follow the command, the path counts from the workspace's root and from each folder
   the command names, and must stay in the workspace from all of them. So it does after a
-  command that may have moved the folder first (`mv ui u2; cd ui`, a build script; `cargo test`
-  and cargo's other builds move none) or changed what `cd` does
+  command that may have moved the folder first (`mv ui u2; cd ui`, a build script, `cargo test` and
+  cargo's other builds, which run the project's code) or changed what `cd` does
   (an alias, a function, `CDPATH`), and for one that may move or remove the folder it went into
   (`cd ui; mv ../ui ../../u2`; `cd ui; rm -rf dist` can't). A .NET method such as
   `[IO.File]::ReadAllText(...)` doesn't follow a `cd`, nor does what a cast makes

@@ -124,6 +124,19 @@ await runClaude(
   { loadSdk: async () => ({ query }), refusedWrites },
 );
 assert.deepEqual([...refusedWrites], [".proofkin/skills/x.md"]);
+// A call whose check throws is denied, with a reason that says so.
+let denied;
+await runClaude({ cwd: ws, access: "full", prompt: "x" }, new AbortController(), {
+  loadSdk: async () => ({
+    async *query({ options }) {
+      const tool_input = { get command() { throw new RangeError("too deep"); } };
+      denied = await options.hooks.PreToolUse[0].hooks[0]({ tool_name: "Bash", tool_input });
+      yield { type: "result", subtype: "success", result: "" };
+    },
+  }),
+});
+assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
+assert.match(denied.hookSpecificOutput.permissionDecisionReason, /check of this call failed: too deep/);
 process.env.PROOFKIN_HOME = join(ws, "pk");
 mkdirSync(join(ws, "pk", "profiles", "me"), { recursive: true });
 writeFileSync(join(ws, "pk", "profiles", "me", "profile.json"), "{}");

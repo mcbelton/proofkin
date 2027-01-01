@@ -552,7 +552,7 @@ fn ends(segments: &[Segment], i: usize) -> bool {
 
 /// Whether the `&` that opens `segments[i]` puts the list before it in a shell of its own: not one
 /// of an `&&`, a `|&` or a redirection (`&>x`), nor PowerShell's call operator, which has nothing
-/// or a `=` before it.
+/// or a `=` before it. In a POSIX shell, what comes before it may end in `=` (`x= &`).
 fn in_background(segments: &[Segment], i: usize) -> bool {
     let [.., before, segment] = &segments[..=i] else {
         return false;
@@ -565,7 +565,7 @@ fn in_background(segments: &[Segment], i: usize) -> bool {
         && !goes_on
         && joint(segments, i) == Joint::Apart
         && match before.args.last() {
-            Some(last) => !last.text.ends_with('='),
+            Some(last) => !(cfg!(windows) && last.text.ends_with('=')),
             None => matches!(before.opener, Some(')' | '}')),
         }
 }
@@ -580,21 +580,169 @@ fn read_up_to(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
+/// Where what a shell reads as one piece, opened at `at` in `text`, ends: past the quote or the
+/// parenthesis or brace that closes it, also where it holds others (`"$(x "y")"`).
+pub(super) fn past(text: &str, at: usize, ps: bool) -> usize {
+    /// Stands for the quote of a POSIX shell's `$'...'`, in which it reads escapes: no byte that a
+    /// text has.
+    const ESCAPED: u8 = 0xFF;
+    let bytes = text.as_bytes();
+    let escape = if ps { b'`' } else { b'\\' };
+    let mut open: Vec<u8> = Vec::new();
+    let mut i = at;
+    while let Some(&c) = bytes.get(i) {
+        let dollar = i > 0 && bytes[i - 1] == b'$';
+        match open.last() {
+            Some(&inside) if c == inside || (inside == ESCAPED && c == b'\'') => {
+                open.pop();
+                if open.is_empty() {
+                    return i + 1;
+                }
+            }
+            Some(b'\'') => {}
+            _ if c == escape => i += 1,
+            Some(b'"') => match c {
+                b'(' if dollar => open.push(b')'),
+                b'`' => open.push(c),
+                _ => {}
+            },
+            Some(&ESCAPED) => {}
+            _ => match c {
+                b'\'' if !ps && dollar => open.push(ESCAPED),
+                b'\'' | b'"' | b'`' => open.push(c),
+                b'(' => open.push(b')'),
+                b'{' => open.push(b'}'),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    text.len()
+}
+
+/// Notes in `compounds`, for each compound command of a POSIX shell still open, how many
+/// parentheses and braces were open where it started: those that `segment`, `depth` deep, starts
+/// are added, and the one it ends is taken out.
+fn compound(segment: &Segment, text: &str, depth: i32, compounds: &mut Vec<i32>) {
+    if segment.redirect {
+        return;
+    }
+    for (n, arg) in segment.args.iter().enumerate() {
+        let word = &text[arg.span.clone()];
+        match word {
+            "if" | "while" | "until" | "for" | "select" | "case" => compounds.push(depth),
+            "fi" | "done" | "esac"
+                if n == 0 && !segment.opaque && compounds.last() == Some(&depth) =>
+            {
+                compounds.pop();
+            }
+            _ => {}
+        }
+        if !BEFORE_COMMANDS.contains(&word) {
+            return;
+        }
+    }
+}
+
+/// Where the list of commands that `rest` is in ends, outside any quotes and groups, and whether by
+/// a single `&`. `None` where this can't tell.
+fn list_end(rest: &str) -> Option<(usize, bool)> {
+    let ps = cfg!(windows);
+    let bytes = rest.as_bytes();
+    let blank = |c: u8| b" \t\r\n".contains(&c);
+    // The last character before `i` that is no blank, comments left out.
+    let mut last = 0;
+    let mut i = 0;
+    while let Some(&c) = bytes.get(i) {
+        let before = i.checked_sub(1).map_or(b' ', |at| bytes[at]);
+        let next = bytes.get(i + 1).copied();
+        match c {
+            _ if c == if ps { b'`' } else { b'\\' } => {
+                i += if ps && bytes[i + 1..].starts_with(b"\r\n") {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\'' | b'"' | b'`' | b'(' | b'{' => {
+                let end = past(rest, i, ps);
+                let piece = bytes.get(i..end)?;
+                // A comment or a here-document in a command of its own may hold a quote that opens
+                // nothing.
+                let unread = piece.windows(2).any(|two| two == b"<<")
+                    || (piece.contains(&b'#') && piece.iter().any(|c| b"({`".contains(c)));
+                if end == rest.len() || unread {
+                    return None;
+                }
+                i = end - 1;
+            }
+            b')' | b'}' => return None,
+            b'#' if blank(before) || b";&|".contains(&before) => {
+                i = rest[i..].find('\n').map_or(rest.len(), |at| i + at);
+                continue;
+            }
+            b'&' if next == Some(b'&') => i += 1,
+            b'&' => {
+                // One of a redirection or a `|&`, or PowerShell's call operator.
+                let joins = next == Some(b'>')
+                    || b"<>|".contains(&before)
+                    || (ps && (last == 0 || b"&|=".contains(&last)));
+                if !joins {
+                    return Some((i, true));
+                }
+            }
+            b';' => return Some((i, false)),
+            b'\n' if last != b'&' && last != b'|' => return Some((i, false)),
+            _ => {}
+        }
+        if !blank(c) {
+            last = c;
+        }
+        i += 1;
+    }
+    Some((rest.len(), false))
+}
+
+/// Whether a single `&` may end the list of commands that `rest` is in, which starts at something
+/// that [`segments`] may read otherwise than the shell. `top`: whether that is in no group and no
+/// compound command.
+fn may_run_apart(rest: &str, top: bool) -> bool {
+    static COMPOUND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:if|while|until|for|select|case)\b").expect("valid regex")
+    });
+    static APART: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|[^&<>|])&(?:[^&>]|$)").expect("valid regex"));
+    let unread = cfg!(windows)
+        && (["@'", "@\"", "<#", "--%"]
+            .iter()
+            .any(|it| rest.contains(it))
+            || rest.contains(CURLY_QUOTES));
+    let end = if top && !unread { list_end(rest) } else { None };
+    match end {
+        Some((at, apart)) if !COMPOUND.is_match(&rest[..at]) => apart,
+        _ => APART.is_match(rest),
+    }
+}
+
 /// The commands of the shell command `text` that surely run, one after the other, or with all
 /// that comes before them in a list of `&&` (`x && cd y`, [`Plain::skippable`]): those in no
 /// group or block, that no `||` before them may skip and nothing after them puts in a shell of
-/// their own (`cd x | y`, `cd x &`, `cd x && y &`). Up to the first thing that this may read
-/// otherwise than the shell ([`read_up_to`], [`Arg::unsure`]).
+/// their own (`cd x | y`, `cd x &`, `cd x && y &`, `cd x && (y) &`). Up to the first thing that
+/// this may read otherwise than the shell ([`read_up_to`], [`Arg::unsure`]).
 pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
     let limit = read_up_to(text);
     let segments = segments(text);
     let mut found: Vec<Plain> = Vec::new();
     let mut depth = 0;
     let mut kept = true;
-    // Whether only `&&` and pipes joined the commands of this list so far, and the first of `found`
-    // in it.
-    let mut joined = true;
+    // The first of `found` in this list, all of which a `&` at its end puts in a shell of its own.
     let mut list = 0;
+    // Whether only `&&` and pipes joined the commands so far of this part of the list, which a `||`
+    // or a group ends too, and the first of `found` in it.
+    let mut joined = true;
+    let mut part = 0;
+    // The compound commands still open: a `;` in one ends no list around it.
+    let mut compounds = Vec::new();
     // Which of `found` follow an `&&`.
     let mut chained = Vec::new();
     for (i, segment) in segments.iter().enumerate() {
@@ -603,9 +751,14 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
             Some(')' | '}') => depth -= 1,
             _ => {}
         }
+        let outside = compounds.is_empty();
         if in_background(&segments, i) {
-            found.truncate(list);
-            chained.truncate(list);
+            let from = if depth <= 0 && outside { list } else { part };
+            found.truncate(from);
+            chained.truncate(from);
+            part = part.min(from);
+        } else if depth == 0 && outside && joint(&segments, i) == Joint::Start {
+            list = found.len();
         }
         let Some(last) = segment.args.last() else {
             // A `;` or a line end before a comment or the command's end.
@@ -615,12 +768,20 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
         let joint = joint(&segments, i);
         let goes_on = matches!(joint, Joint::And | Joint::Pipe | Joint::Redirect);
         if !goes_on {
-            found[list..].iter_mut().for_each(|it| it.skippable = true);
-            list = found.len();
+            found[part..].iter_mut().for_each(|it| it.skippable = true);
+            part = found.len();
         }
         joined = joint == Joint::Start || (joined && goes_on);
+        if !cfg!(windows) {
+            compound(segment, text, depth, &mut compounds);
+        }
         if last.span.end > limit || segment.args.iter().any(|arg| arg.unsure) {
-            found[list..].iter_mut().for_each(|it| it.skippable = true);
+            found[part..].iter_mut().for_each(|it| it.skippable = true);
+            let top = depth == 0 && compounds.is_empty();
+            if may_run_apart(&text[segment.args[0].span.start..], top) {
+                found.truncate(list);
+                chained.truncate(list);
+            }
             break;
         }
         let after_and = joined && joint == Joint::And;
@@ -643,17 +804,56 @@ pub(super) fn plain_commands(text: &str) -> Vec<Plain> {
     found
 }
 
+/// What may make a command another one.
+pub(super) static DEFINES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:alias|function|eval|source|enable)\b|\(\s*\)|(?:^|[;\n&|({])\s*\.\s")
+        .expect("valid regex")
+});
+
+/// Where the POSIX shell command `text` has the arguments of a `mkdir` at its top, which makes
+/// folders and reads nothing. None where `mkdir` may be a command of its own, or another may take its
+/// last argument (`$_`).
+pub(super) fn made_folders(text: &str) -> Vec<Range<usize>> {
+    static LAST: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\$\{?_(?:\W|$)").expect("valid regex"));
+    let limit = read_up_to(text);
+    if DEFINES.is_match(&text[..limit]) || LAST.is_match(text) {
+        return Vec::new();
+    }
+    let segments = segments(text);
+    let mut found = Vec::new();
+    let mut depth = 0;
+    for (i, segment) in segments.iter().enumerate() {
+        match segment.opener {
+            Some('(' | '{') => depth += 1,
+            Some(')' | '}') => depth -= 1,
+            _ => {}
+        }
+        let Some(last) = segment.args.last() else {
+            continue;
+        };
+        if last.span.end > limit || segment.args.iter().any(|arg| arg.unsure) {
+            break;
+        }
+        let starts = matches!(joint(&segments, i), Joint::Start | Joint::And | Joint::Or);
+        let makes = invoked(segment, text).is_some_and(|name| name == "mkdir");
+        if depth == 0 && starts && !segment.opaque && makes {
+            found.extend(segment.args[1..].iter().map(|arg| arg.span.clone()));
+        }
+    }
+    found
+}
+
 /// Where the POSIX shell command `text` has the arguments that a command at its top only prints, and
 /// that no other command is handed: `echo '///'`, but not `echo '///' | xargs ls`,
 /// `x=$(echo '///')` or `printf -v x '///'`. Nor what it writes in a file that a command after it may
-/// read, or where `echo` may be a command of its own.
+/// read, or where `echo` may be a command of its own or `exec` may send what it prints to a file.
 pub(super) fn printed(text: &str) -> Vec<Range<usize>> {
-    static DEFINES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:alias|function|eval|source|enable)\b|\(\s*\)|(?:^|[;\n&|({])\s*\.\s")
-            .expect("valid regex")
-    });
+    static EXEC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bexec\b[^;]*[<>]").expect("valid regex"));
     let limit = read_up_to(text);
-    if DEFINES.is_match(&text[..limit]) {
+    let read = &text[..limit];
+    if DEFINES.is_match(read) || EXEC.is_match(read) {
         return Vec::new();
     }
     let segments = segments(text);
@@ -677,9 +877,14 @@ pub(super) fn printed(text: &str) -> Vec<Range<usize>> {
         // Where its output goes is past its redirections: `echo x 2>/dev/null | y`.
         let redirects = segments[i + 1..].iter().take_while(|next| next.redirect);
         let end = i + redirects.count();
+        // `2>&1` goes to another stream, `> 1` to a file.
         let file = |to: &Segment| {
-            let to = to.args.first().map(|arg| arg.text.as_str());
-            to.is_some_and(|to| !to.starts_with("/dev/") && to.parse::<u8>().is_err())
+            let stream = to.opener == Some('&');
+            to.args.first().is_some_and(|to| match to.text.as_str() {
+                "1" | "2" | "-" => !stream,
+                "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" => false,
+                _ => true,
+            })
         };
         let read_later = segments[i + 1..=end].iter().any(file)
             && segments[end + 1..].iter().any(|it| !it.args.is_empty());
@@ -1463,6 +1668,9 @@ mod tests {
             "ls && echo '//' || ls",
             "echo a '///' > notes.txt",
             "echo '//' 2>/dev/null; ls",
+            "echo '//' 2>&1; ls",
+            "echo '//' >&2; ls",
+            "docker exec x; echo '//'",
         ] {
             assert!(only_printed(text), "{text}");
         }
@@ -1480,6 +1688,11 @@ mod tests {
             "echo `ls '//' a`",
             "printf -v x '//'; ls $x",
             "echo '//' > a.txt; xargs ls < a.txt",
+            "echo '//' > 1; xargs ls < 1",
+            "echo '//' &> 1; xargs ls < 1",
+            "echo '//' > 256; xargs ls < 256",
+            "exec 3>a.txt; echo '//' >&3; xargs ls < a.txt",
+            "exec > a.txt; echo '//'; xargs ls < a.txt",
             "echo() { ls $1; }; echo '//'",
             "alias echo=ls; echo '//'",
             "echo a; ls '//'",
@@ -1517,8 +1730,58 @@ mod tests {
             ("cd a && x 2>&1; y", vec!["cd a"]),
             ("cd a | x; y", vec![]),
             ("(cd a); y", vec![]),
+            ("cd a && (x) & y", vec![]),
+            ("cd a || x & y", vec![]),
+            ("cd a && { x; } & y", vec![]),
+            ("cd a && $(x) & y", vec![]),
+            ("cd a && x \"$(z)\" & y", vec![]),
+            ("cd a && (x); y", vec!["cd a"]),
+            ("cd a && (x & y); z", vec!["cd a"]),
+            ("cd a; (x) & y", vec!["cd a"]),
+            ("cd a && x \"$(z)\"; w & y", vec!["cd a"]),
+            ("cd a && x # b & c\ny", vec!["cd a"]),
         ] {
             assert_eq!(surely(text), expected, "{text:?}");
+        }
+        // PowerShell has no such commands, and calls one after a `= &`.
+        let posix = [
+            ("cd a && x= & y", vec![]),
+            ("cd a && x b= & y", vec![]),
+            ("cd a && if b; then x; fi & y", vec![]),
+            ("cd a && if b; then x \"$(z)\"; fi & y", vec![]),
+            ("cd a; if b; then x & fi; y", vec!["cd a"]),
+            ("cd a && x <<'E' &\nb\nE\ny", vec![]),
+            ("cd a && x <<'E'\nb & c\nE\ny", vec!["cd a"]),
+        ];
+        for (text, expected) in posix.into_iter().filter(|_| !cfg!(windows)) {
+            assert_eq!(surely(text), expected, "{text:?}");
+        }
+    }
+
+    /// #4926: only the folders that a `mkdir` of the shell's own surely makes, which no command reads.
+    #[test]
+    fn only_a_mkdirs_own_arguments_are_folders_it_makes() {
+        let makes = |text: &str| {
+            let at = text.find("$d/").unwrap();
+            made_folders(text).iter().any(|span| span.contains(&at))
+        };
+        for text in ["mkdir $d/b", "x; mkdir -p \"$d/b\"", "x && mkdir a $d/b"] {
+            assert!(makes(text), "{text}");
+        }
+        for text in [
+            "ls $d/b",
+            "mkdir a; ls $d/b",
+            "mkdir a < $d/b",
+            "mkdir $(ls $d/b)",
+            "./mkdir $d/b",
+            "x | mkdir $d/b",
+            "(mkdir $d/b)",
+            "mkdir $d/b; cat $_/x",
+            "mkdir $d/b; cat ${_}/x",
+            "mkdir() { ls $1; }; mkdir $d/b",
+            "alias mkdir=ls; mkdir $d/b",
+        ] {
+            assert!(!makes(text), "{text}");
         }
     }
 

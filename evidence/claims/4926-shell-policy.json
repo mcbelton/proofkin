@@ -3,7 +3,7 @@
     {
       "id": "SHELL-POLICY-FALSE-REFUSALS-4926",
       "area": "security",
-      "claim": "The Rust check of a worker's shell command reads these as their shell does, and lets them run: PowerShell's backslash before a closing quote, and one that an expression takes a text apart by; slashes alone that the Copilot CLI lists as a path, that echo only prints or that a script splits, joins or compares by; a .. after a cd in a list of && or after one of cargo's builds, also through a link above the workspace; and a .. after a variable that the command gives a plain text once. The same commands are refused where they lead out of the workspace, where a command takes the backslash as its argument, where another command may have moved the folder or the cd may not have run, where the variable may hold something else, and where a script may open or list the root (issue #4926).",
+      "claim": "The Rust check of a worker's shell command reads these as their shell does, and lets them run: PowerShell's backslash before a closing quote, and one that an expression takes a text apart by; slashes alone that the Copilot CLI lists as a path, that echo only prints or that a script splits, joins or compares by; a .. after a cd in a list of &&, also through a link above the workspace; and a .. after a variable that the command gives a plain text once. The same commands are refused where they lead out of the workspace, where a command takes the backslash as its argument, where another command may have moved the folder or the cd may not have run, where the variable may hold something else, and where a script may open or list the root (issue #4926).",
       "tests": [
         "lib::llm::policy::shell_commands_whose_words_lead_nowhere_outside_run",
         "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
@@ -23,7 +23,7 @@
     {
       "id": "SHELL-POLICY-VARIABLE-VALUES-4926",
       "area": "security",
-      "claim": "In a worker's shell command, a path that starts with a variable counts from the root too, unless the command surely gives the variable a value: in each branch of an if, a case or a switch, where a test finds that it has none, as a loop's counter, as a parameter's default, or from the task's temp folder or another variable that has one. A branch without one, a part of another variable or an unset one gives it none, and one from an argument of the shell's has one only before a single name (issue #4926).",
+      "claim": "In a worker's shell command, a path that starts with a variable counts from the root too, unless the command surely gives the variable a value: in each branch of an if, a case or a switch, where a test finds that it has none, as a loop's counter, as a parameter's default, or from the task's temp folder or another variable that has one. A branch without one, a part of another variable or an unset one gives it none, and one from an argument of the shell's has one only before a single name that a mkdir is given (issue #4926).",
       "tests": [
         "lib::llm::policy::shell_places::a_variable_has_a_value_where_every_branch_gives_it_one",
         "lib::llm::policy::shell_places::an_argument_or_the_temp_folder_is_no_empty_value",

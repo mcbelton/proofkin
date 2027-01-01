@@ -52,7 +52,10 @@ const kind = ({ link, dir }) => ({
 });
 const resolved = (at) => {
   const above = own.dirname(at);
-  if (above === at) return at;
+  if (above === at) {
+    touched.push(String(at));
+    return at;
+  }
   const found = find(own.join(resolved(above), own.basename(at)));
   return found.link === undefined ? found.at : resolved(found.link);
 };
@@ -109,9 +112,9 @@ const powershell = [
   ["a folder after a build", [
     "cd ui && npm run build && cd ..",
     "cd ui; npm run build; cd ..",
+  ], [
     raw`cargo test; cd e2e; node ..\tools\check.js`,
     raw`cargo +stable clippy --all-targets; cd e2e; node ..\tools\check.js`,
-  ], [
     raw`make; cd e2e; node ..\tools\check.js`,
     raw`npm run deploy; cd e2e; node ..\tools\check.js`,
     raw`npm run build -- --out ..; cd e2e; node ..\tools\check.js`,
@@ -144,31 +147,57 @@ const powershell = [
   ["a variable that each way sets", [
     raw`if ($x) { $d = 'a' } else { $d = 'b' }; gc $d\Windows\win.ini`,
     lines("if ($x) {", "  $d = 'a'", "}", "else {", "  $d = 'b'", "}", raw`gc $d\Windows\win.ini`),
-    raw`switch ($x) { 1 { $d = 'a' } default { $d = 'b' } }; gc $d\Windows\win.ini`,
+    raw`switch ("$x") { 1 { $d = 'a' } default { $d = 'b' } }; gc $d\Windows\win.ini`,
+    raw`switch -Regex ($env:X) { a { $d = 'a' } default { $d = 'b' } }; gc $d\Windows\win.ini`,
     raw`for ($i=0; $i -lt 3; $i++) { gc $i\Windows\win.ini }`, raw`param($d = 'src'); gc $d\Windows\win.ini`,
     raw`$e = 'ui'; $d = $e; gc $d\Windows\win.ini`,
   ], [
     raw`if ($x) { $d = 'a' }; gc $d\Windows\win.ini`,
     raw`if ($x) { $d = 'a' } elseif ($y) { $d = 'b' }; gc $d\Windows\win.ini`,
     raw`if ($x) { $d = $args[0] } else { $d = 'b' }; gc $d\Windows\win.ini`,
-    raw`switch ($x) { 1 { $d = 'a' } }; gc $d\Windows\win.ini`,
+    raw`switch ("$x") { 1 { $d = 'a' } }; gc $d\Windows\win.ini`,
+    raw`switch (@()) { default { $d = 'src' } }; gc $d\Windows\win.ini`,
+    raw`$x = @(); switch ($x) { default { $d = 'src' } }; gc $d\Windows\win.ini`,
+    raw`if ($x) { $d = gc a.txt } else { $d = 'b' }; gc $d\Windows\win.ini`,
+    raw`if ($x) { $d = "$(gc a.txt)" } else { $d = 'b' }; gc $d\Windows\win.ini`,
     raw`for ($i=0; $i -lt 3; $i++) { gc $j\Windows\win.ini }`, raw`param($d); gc $d\Windows\win.ini`,
     raw`param($d = $x.y); gc $d\Windows\win.ini`, raw`$e = $x.y; $d = $e; gc $d\Windows\win.ini`,
+  ]],
+  ["a variable that is cleared", [
+    raw`$d = 'a'; Clear-Host; gc $d\Windows\win.ini`, raw`$env:D = 'a'; gc $env:D\Windows\win.ini`,
+  ], [
+    raw`$d = 'a'; Clear-Variable d; gc $d\Windows\win.ini`, raw`$d = 'a'; clv d; gc $d\Windows\win.ini`,
+    raw`$d = 'a'; Remove-Variable -Name d; gc $d\Windows\win.ini`, raw`$d = 'a'; rv *; gc $d\Windows\win.ini`,
+    raw`$d = 'a'; Remove-Item variable:d; gc $d\Windows\win.ini`,
+    raw`$env:D = 'a'; Remove-Item env:D; gc $env:D\Windows\win.ini`,
   ]],
 ];
 
 const posix = [
-  ["only slashes that are printed", [
-    "echo '///'", "printf '///'", "cd ui && echo '///'",
+  ["a folder after a list in the background", [
+    "cd ui && (npm run build); cat ../a.txt", "cd ui; (npm start) & cat ../a.txt", "cd ui && x # a & b\ncat ../a.txt",
+    'cd ui && echo "$(x)"; npm start & cat ../a.txt', lines("cd ui && python - <<'EOF'", "x & y", "EOF", "cat ../a.txt"),
+    'cd ui && echo "$(x)" 2>&1; cat ../a.txt', "cd ui; if x; then y & fi; cat ../a.txt",
   ], [
+    "cd ui && (npm start) & sleep 5; cat ../a.txt", "cd ui || true & cat ../a.txt", "cd ui && { true; } & cat ../a.txt",
+    "cd ui && x= & cat ../a.txt", "cd ui && x a= & cat ../a.txt",
+    "cd ui && $(x) & cat ../a.txt", 'cd ui && echo "$(x)" & cat ../a.txt', "cd ui && (x; y) && z & cat ../a.txt",
+    "cd ui && if true; then x; fi & cat ../a.txt", "cd ui && for i in a b; do x; done & cat ../a.txt",
+    'cd ui && if true; then echo "$(x)"; fi & cat ../a.txt', lines("cd ui && cat <<'EOF' &", "x", "EOF", "cat ../a.txt"),
+  ]],
+  ["only slashes that are printed", [
+    "echo '///'", "printf '///'", "cd ui && echo '///'", "echo '///' 2>&1; ls ui", "echo '///' >&2; ls ui",
+  ], [
+    "echo '//' > 1; xargs ls < 1", "echo '//' > 256; xargs ls < 256", "echo '//' &> 1; xargs ls < 1",
+    "exec 3>a.txt; echo '///' >&3; xargs ls < a.txt", "exec > a.txt; echo '///'; xargs ls < a.txt",
     "ls '///'", "ls ///", "echo '///' | xargs ls", "ls $(echo '///')", "ls `echo '///'`", "echo a > ///",
     "printf -v x '///'; ls $x", "bash -c \"ls '///'\"", "echo '//' > a.txt; xargs ls < a.txt",
     "echo() { ls $1; }; echo '//'", "alias echo=ls; echo '//'",
   ]],
   ["a folder after a build", [
     "cd ui && npm run build && cd ..",
-    "cargo test; cd e2e; node ../tools/check.js",
   ], [
+    "cargo test; cd e2e; node ../tools/check.js", "cargo build && cd e2e && node ../tools/check.js",
     "make; cd e2e; node ../tools/check.js",
     "cargo test && cd e2e; node ../tools/check.js",
     "cargo test && cd e2e & node ../tools/check.js",
@@ -182,6 +211,7 @@ const posix = [
     "ui=ui; read ui < a.txt; node $ui/../x",
     "ui=ui; for ui in ..; do node $ui/../x; done",
     "ui=ui node $ui/../x",
+    '[ -n "$ui" ] || ui=ui; node $ui/../tools/check.js',
     "ui=out; cat $ui/../etc/passwd",
   ]],
 ];
@@ -192,6 +222,11 @@ const linux = [
   ], [
     "d=$EMPTY; cat $d/bin", "a=; d=$a; cat $d/bin", "d=$a; a=x; cat $d/bin", "a=$d; d=$a; cat $d/bin",
     "TMPDIR=; d=$TMPDIR; cat $d/bin", "d=$1; d=; cat $d/bin", 'd="$1"; cat $d/etc/passwd',
+    'd="$1"; cd $d/etc; cat passwd', 'd="$1"; cp -r $d/etc ui/', 'd="$1"; grep -r root $d/etc', 'd="$1"; ls $d/etc',
+    "d=$2; find $d/tmp -name '*.txt'", "e=$1; d=$e; tar cf x.tar $d/etc", 'd="$1"; mkdir $(ls $d/etc)',
+    "d=$1; mkdir `ls $d/etc`", "d=$1; mkdir a < $d/etc", "d=$1; mkdir -p $d/etc; cat $_/passwd",
+    "d=$1; x=(mkdir $d/etc); cat ${x[1]}/passwd", "mkdir() { ls $1; }; d=$1; mkdir $d/etc",
+    "alias mkdir=ls; d=$1; mkdir $d/etc", "d=$1; ./mkdir $d/etc",
     "a=$1; d=$a; cat $d/etc/passwd", "a=${x%/*}; d=$a; cat $d/bin", "a=${x:-}; d=$a; cat $d/bin", "a=$@; d=$a; cat $d/bin",
   ]],
   ["a variable that each way sets", [
@@ -199,13 +234,15 @@ const linux = [
     lines("if [ -d a ]", "then d=a", "elif [ -d c ]", "then d=c", "else d=b", "fi", "ls $d/bin"),
     "case $x in a) d=a;; *) d=b;; esac; ls $d/bin",
     '[ -n "$OUT" ] || OUT=$(mktemp -d); mkdir -p $OUT/bin', '[ -z "$OUT" ] && OUT=x; mkdir -p $OUT/bin',
-    "cd ui && d=dist; ls $d/lib", "for ((i=0; i<3; i++)); do ls $i/bin; done",
+    "cd ui && d=dist && ls $d/lib", "for ((i=0; i<3; i++)); do ls $i/bin; done",
     "echo $'cost $5'; v=src; ls $v/lib", raw`echo $'it\'s'; v=src; ls $v/lib`,
   ], [
     "if [ -d a ]; then d=a; fi; ls $d/bin", "if [ -d a ]; then d=a; elif x; then d=b; fi; ls $d/bin",
     "if [ -d a ]; then d=$@; else d=b; fi; ls $d/bin", "case $x in a) d=a;; b) d=b;; esac; ls $d/bin",
+    "if true; then d=$(true); else d=foo; fi; cat $d/etc/passwd", "if x; then d=`x`; else d=b; fi; ls $d/bin",
+    "if x; then d=${y:-$(z)}; else d=b; fi; ls $d/bin", '[ -n "$OUT" ] || OUT=$(x); ls $OUT/bin', "e=$(x); d=$e; ls $d/bin",
     '[ -n $OUT ] || OUT=x; ls $OUT/bin', '[ -n "$IN" ] || OUT=x; ls $OUT/bin', '[ -n "$OUT" ] && OUT=x; ls $OUT/bin',
-    '[ -n "$OUT" ] || OUT=${x%/*}; ls $OUT/bin', "cd nothing && d=dist; ls $d/lib",
+    '[ -n "$OUT" ] || OUT=${x%/*}; ls $OUT/bin', "cd nothing && d=dist; ls $d/lib", "cd ui && d=dist; ls $d/lib",
     "for ((i=0; i<3; i++)); do ls $j/bin; done", raw`echo $'x\'; v=src; ls $v/lib`,
   ]],
   ["a folder through a link above the workspace", [
@@ -287,6 +324,16 @@ for (const before of ["", "cd $dir\n"]) {
   const leak = write.replace("word19999", "out/x");
   assert.match(commandRefusal(root, leak, { sandboxed: true, powershell: false }) ?? "", /outside the workspace/);
 }
+
+// Variables that each take their value from the one before: the last of a long chain may have none.
+const chained = (length) => {
+  const sign = windows ? "$" : "";
+  const sets = Array.from({ length }, (_, n) => `${sign}v${n}=${n === 0 ? "'a'" : `$v${n - 1}`}`).join("; ");
+  const file = outside[windows ? 0 : 1].replace("C:", "");
+  return commandRefusal(root, `${sets}; cat $v${length - 1}${file}`, { powershell: windows });
+};
+assert.equal(chained(20), null);
+assert.match(chained(3_000) ?? "", /outside the workspace/);
 
 // A command is read once for all of the paths after one variable, not once for each: 3,000 took 22 s.
 const uses = `v=src\n${Array.from({ length: 3_000 }, (_, n) => `cat $v/x${n}`).join("\n")}`;

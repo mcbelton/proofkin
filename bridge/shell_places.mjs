@@ -10,8 +10,8 @@ import { lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { basename, dirname, join, parse, sep } from "node:path";
 import { PROFILES_DIR, REPOSITORY_DIR, TEMP_DIR, inProfile, namesFrom, real, sensitive, within } from "./paths.mjs";
 import {
-  bareChanges, displacing, likelyRegexes, plainCommands, printed, quotedArguments, quotedPaths, rangeOperator,
-  CURLY_QUOTES, OPERATORS,
+  bareChanges, displacing, likelyRegexes, madeFolders, past, plainCommands, printed, quotedArguments, quotedPaths,
+  rangeOperator, CURLY_QUOTES, DEFINES, OPERATORS,
 } from "./shell_patterns.mjs";
 import { commandWords, leadsIntoProfiles, namesProfiles, wildcardMatches } from "./shell_words.mjs";
 import { CHANGERS, inTemp, keepsFolders, prints } from "./shell_writes.mjs";
@@ -56,6 +56,8 @@ const MOST_FOLDERS = 64;
 const MOST_LISTS = 256;
 // How many places one command may have looked up: a script's words may each count from many folders.
 const MOST_LOOKUPS = 10_000;
+// How many variables may take their value from one another before the last may have none.
+const MOST_VARIABLES = 50;
 const TOO_MANY = "this command names too many places for Proofkin to look each one up: write a long "
   + "text with your file tools, or split the command";
 
@@ -290,9 +292,9 @@ const newLookups = () => (
 
 /**
  * What is known of the variables a command names, each asked once: where each has a value (`scans`), whether it
- * may have none (`empty`), and the text that each has (`literal`).
+ * may have none (`empty`, asked `depth` deep now), and the text that each has (`literal`).
  */
-const newVariables = () => ({ scans: new Map(), empty: new Map(), literal: new Map() });
+const newVariables = () => ({ scans: new Map(), empty: new Map(), literal: new Map(), depth: 0 });
 
 /** The letters of this machine's drives, in capitals, or null if Windows doesn't say. */
 function drives() {
@@ -496,14 +498,34 @@ function literalValue(text, name, ps) {
 // that has none (`${y:-build}`), or a number.
 const PARTS = /\$\{[^{}]*\}|\$[@*!-]|\$[\w:]+(?:\.\w+|\[[^\]]*\])*/g;
 const WHOLE = /^\$(?:[\w:]+|\{\w+\}|\{\w+:[-=?][^$]+\}|\{#\w+\})$/;
+// What clears or removes a variable of PowerShell's, which it may name by a pattern (`clv *`).
+const CLEARS = /\b(?:(?:clear|remove)-variable|clv|rv)\b|(?:^|[^\w${])(?:variable|(env)):/gi;
+// A command that surely prints something, as a variable's value.
+const SURELY_PRINTS = /^"?(?:\$\(|`)(?:mktemp(?:[ \t]+-d)?|pwd(?:[ \t]+-P)?)[)`]/;
+
+/**
+ * The start of a variable's `value`, at `at` in the shell command `text`, up to what a command prints there,
+ * which may be nothing: `$(x)`, or PowerShell's `gc x`. All of it where that is surely something, as a new temp
+ * folder is.
+ */
+function beforeOutput(text, at, value, ps) {
+  if (ps) return /^['"$0-9]/.test(value) ? value.split("(")[0].replace(/\$+$/, "") : "";
+  const end = value.search(/\$\(|`/);
+  if (end === -1) return value;
+  if (SURELY_PRINTS.test(text.slice(at)) && !DEFINES.test(text) && !TEMP_SET.test(text)) return value;
+  // Where it is another's default: `${x:-$(y)}`.
+  return value.slice(0, end).replace(/\$\{[^}]*$/, "");
+}
 
 /**
  * Whether the shell command `text` may give the variable `name` (`x`, `env:x`) no value: it unsets it, or sets
  * it to an empty text or to that of other variables (`x=`, `$x = $y`), none of which has one there as
  * `has(variable, at)` says. `strict`: also to a part of another's that may be empty (`${y%/*}`, `$@`, `$y.z`,
- * `$args[0]`).
+ * `$args[0]`), or to what a command prints (see `beforeOutput`).
  */
 function emptied(text, name, ps, strict, has) {
+  const environment = name.toLowerCase().startsWith("env:");
+  if (ps && [...text.matchAll(CLEARS)].some((it) => environment || it[1] === undefined)) return true;
   const flags = ps ? "gi" : "g";
   // What names the working folder's variable beside a `read` rarely sets it: `read x < $PWD/y`.
   const unsets = name === "PWD" ? "unset(?:[ \\t]+-?\\w+)*[ \\t]+" : "(?:unset|read)\\b[^;\\n]*\\b";
@@ -514,9 +536,10 @@ function emptied(text, name, ps, strict, has) {
     : `(?:^|[^\\w$])${name}=([^\\s;|&)]*)`, flags);
   const variables = /\$([\w:]+)|\$\{(\w+)\}/g;
   return [...text.matchAll(sets)].some((m) => {
-    let value = m[1].replace(/['"]/g, "").replace(/\$(?:PWD\b|\{PWD\})/g, "/");
-    if (strict) value = value.replace(PARTS, (part) => (WHOLE.test(part) ? part : ""));
     const at = m.index + m[0].length - m[1].length;
+    const sure = strict ? beforeOutput(text, at, m[1], ps) : m[1];
+    let value = sure.replace(/['"]/g, "").replace(/\$(?:PWD\b|\{PWD\})/g, "/");
+    if (strict) value = value.replace(PARTS, (part) => (WHOLE.test(part) ? part : ""));
     return value.replace(variables, "") === ""
       && ![...value.matchAll(variables)].some((it) => has(it[1] ?? it[2], at));
   });
@@ -527,36 +550,6 @@ function emptied(text, name, ps, strict, has) {
  * value: `shift`, `set --`, but not `set -e`.
  */
 const givesArguments = (text) => /\bshift\b|\bset[ \t]+(?:[^-+\s]|[^;&|\n]*--(?:[\s;&|]|$))/.test(text);
-
-/**
- * Where what a shell reads as one piece, opened at `at` in `text`, ends: past the quote or the
- * parenthesis or brace that closes it, also where it holds others (`"$(x "y")"`).
- */
-function past(text, at, ps) {
-  const open = [];
-  for (let i = at; i < text.length; i += 1) {
-    const c = text[i];
-    const inside = open.at(-1);
-    if (inside !== undefined && c === inside.at(-1)) {
-      open.pop();
-      if (open.length === 0) return i + 1;
-    } else if (inside === "'") {
-      continue;
-    } else if (c === (ps ? "`" : "\\")) {
-      i += 1;
-    } else if (inside === '"') {
-      if (c === "(" && text[i - 1] === "$") open.push(")");
-      else if (c === "`") open.push("`");
-    } else if (inside !== "$'") {
-      // A POSIX shell reads escapes in `$'...'`.
-      if (c === "'") open.push(!ps && text[i - 1] === "$" ? "$'" : "'");
-      else if (c === '"' || c === "`") open.push(c);
-      else if (c === "(") open.push(")");
-      else if (c === "{") open.push("}");
-    }
-  }
-  return text.length;
-}
 
 // What closes each of a POSIX shell's compound commands.
 const CLOSERS = { if: "fi", while: "done", until: "done", for: "done", select: "done", case: "esac" };
@@ -586,14 +579,16 @@ const TEST = /^(\[\[?|test)[ \t]+-([nz])[ \t]+("?)\$\{?(\w+)(?::?-)?\}?("?)(?:[ 
 const LOOP = /(?:for|select)[ \t]+(?:(\w+)\s+in\b|\(\([ \t]*(\w+)[ \t]*=[ \t]*[0-9][^()\n]*\)\))/y;
 // PowerShell's `foreach ($x in ...)` and `for ($x=0; ...)`, from the parenthesis on.
 const COUNTER = /\(\s*\$([\w:]+)\s*(in\b|=\s*[0-9])/iy;
+// PowerShell's `switch` on what is surely one value.
+const SWITCH = new RegExp("^switch\\s*(?:-(?:regex|wildcard|exact|casesensitive)\\s+)*"
+  + "\\(\\s*(?:'[^']*'|\"[^\"`]*\"|[0-9]+|\\$env:\\w+)\\s*\\)$", "i");
 
 /**
  * Where a shell command gives the variable `name` a value, read from `first` up to `i`. `command`: its
  * `text`, whether the shell is PowerShell (`ps`), whether a shell may run its quoted text (`runsText`), its
- * here-strings and here-documents (`bodies`), where each of its `cd`s ends that surely goes into its folder
- * (`changes`), and where the first thing in PowerShell ends after which no quote is sure (`unsure`). `plain`:
- * whether only a plain assignment counts and the variable of a loop over words, and not what the branches of
- * an `if` and the like, a test, a parameter's default or a counter give it.
+ * here-strings and here-documents (`bodies`), and where the first thing in PowerShell ends after which no quote
+ * is sure (`unsure`). `plain`: whether only a plain assignment counts and the variable of a loop over words, and
+ * not what the branches of an `if` and the like, a test, a parameter's default or a counter give it.
  */
 class Scan {
   constructor(command, name, plain, first = 0) {
@@ -737,10 +732,6 @@ class Scan {
   end(separator) {
     this.endWord();
     const tested = !this.plain && this.tests(separator);
-    // A `cd` to a folder that is there doesn't fail: `cd ui && x=build; `.
-    let done = this.i;
-    while (done > 0 && /\s/.test(this.command.text[done - 1])) done -= 1;
-    const surely = !this.plain && this.command.changes.includes(done);
     this.i += separator.length;
     const { here } = this;
     const { list, now } = here;
@@ -753,7 +744,8 @@ class Scan {
     }
     list.tested = tested && !list.skipped && !now.piped;
     if (separator === "&&") {
-      list.skipped ||= !surely;
+      // What comes before it may fail, also a `cd` to a folder that is there.
+      list.skipped = true;
     } else if (separator === "||") {
       Object.assign(list, { skipped: true, either: true, chained: false });
     } else if (separator !== "|") {
@@ -933,7 +925,7 @@ class Scan {
 
   /**
    * What PowerShell's block that starts here is, by what comes before it in its statement: one of an `if`'s
-   * or a `switch`'s, or the `switch` itself.
+   * or a `switch`'s, or the `switch` itself. One on what may be an empty list runs no branch, `default` neither.
    */
   kind() {
     const { from, now, kind, branches } = this.here;
@@ -945,7 +937,7 @@ class Scan {
     }
     const [word] = /^[a-z0-9]*/.exec(head);
     const condition = head.endsWith(")");
-    if (word === "switch" && first && condition) return "switch";
+    if (first && SWITCH.test(head)) return "switch";
     if (word === "if" && first && condition) {
       now.branches = { ...NEW_BRANCHES };
       return "branch";
@@ -1192,6 +1184,8 @@ export class Places {
     this.held = heldFrom(text, this.strings);
     // Where a POSIX shell's command has what it only prints.
     this.printed = ps ? [] : printed(text, prints);
+    // Where it has the folders that a `mkdir` makes.
+    this.made = ps ? [] : madeFolders(text);
     this.lookups = newLookups();
     this.variables = newVariables();
     // The first thing in PowerShell after which no quote is sure: a curly one, or `--%`.
@@ -1199,7 +1193,7 @@ export class Places {
       .filter(([at]) => ps && at !== -1)
       .map(([at, length]) => at + length);
     this.command = {
-      text, ps, runsText: this.runsText, bodies: this.bodies, changes: [],
+      text, ps, runsText: this.runsText, bodies: this.bodies,
       unsure: ends.length > 0 ? Math.min(...ends) : null,
     };
     const changers = names.filter((name) => CHANGERS.includes(name)).length;
@@ -1210,7 +1204,6 @@ export class Places {
     this.moves = this.follow();
     if (this.moves?.length !== changers + 1 || hidden) this.moves = null;
     this.folders = this.moves ? null : this.namedFolders();
-    this.command.changes = (this.moves ?? []).slice(1).map(({ at }) => at);
   }
 
   /** The places of `text`, which a command only writes, for `writtenRefusal`. */
@@ -1220,8 +1213,8 @@ export class Places {
       root, text, ps, gitBash: WINDOWS && !ps, profiles: folders,
       bodies: [{ start: 0, end: text.length }], literal: [{ start: 0, end: text.length }],
       strings: [], regexes: [], runsText: false, makesDrives: false, setsTemp: true,
-      dotnet: false, held: [{ at: 0, held: false }], printed: [], lookups: newLookups(),
-      variables: newVariables(), command: { text, ps, runsText: false, bodies: [], changes: [], unsure: null },
+      dotnet: false, held: [{ at: 0, held: false }], printed: [], made: [], lookups: newLookups(),
+      variables: newVariables(), command: { text, ps, runsText: false, bodies: [], unsure: null },
       moves: [{ at: 0, folder: root }], folders: null,
     });
   }
@@ -1707,7 +1700,8 @@ export class Places {
   /**
    * `path`, at `span`, with the text that the command surely gave the variable at its start, if it has a `..`,
    * which that text may hold or lose: `$ui='ui'; node $ui\..\tools\check.js`. Null if not, also if another
-   * variable in it may lead anywhere too.
+   * variable in it may lead anywhere too, or the variable may keep a value of its own
+   * (`[ -n "$ui" ] || ui=ui`).
    */
   filled(span, path) {
     const name = /^\$(\w+)(?=[/\\])/.exec(path)?.[1];
@@ -1720,7 +1714,7 @@ export class Places {
     const { literal } = this.variables;
     if (!literal.has(name)) literal.set(name, literalValue(this.text, name, this.ps));
     const value = literal.get(name);
-    return value !== null && this.assigned(name, span.start, false) ? value + rest : null;
+    return value !== null && this.assigned(name, span.start, true) ? value + rest : null;
   }
 
   /**
@@ -1736,9 +1730,9 @@ export class Places {
 
   /**
    * Whether the variable `name` surely has a value at `span`: from the command, or the shell's own.
-   * `loose`: whether one that gets an argument of the shell's (`d="$1"`) does. One that a part of another's may
-   * leave empty (`d=${x%/*}`) has one only from a plain assignment, and where no other variable takes it
-   * (`strict`).
+   * `loose`: whether one that gets an argument of the shell's (`d="$1"`) does. One that a part of another's or a
+   * command's output may leave empty (`d=${x%/*}`, `d=$(x)`) has one only from a plain assignment, and where no
+   * other variable takes it (`strict`).
    */
   given(name, span, loose, strict) {
     if (this.ps && name.toLowerCase() === "pwd") return true;
@@ -1760,13 +1754,20 @@ export class Places {
     return scans.get(asked).setAt(at);
   }
 
-  /** Whether the command may give the variable `name` no value, as one that is set from itself may have none. */
+  /**
+   * Whether the command may give the variable `name` no value, as one that is set from itself may have none, and
+   * one at the end of a long chain (`a=x; b=$a; c=$b; ...`).
+   */
   mayBeEmpty(name, loose, strict) {
-    const { empty } = this.variables;
+    const { variables } = this;
+    const { empty } = variables;
     const asked = `${name} ${loose} ${strict}`;
     if (!empty.has(asked)) {
+      if (variables.depth >= MOST_VARIABLES) return true;
       empty.set(asked, true);
+      variables.depth += 1;
       empty.set(asked, emptied(this.text, name, this.ps, strict, (from, at) => this.has(from, at, loose)));
+      variables.depth -= 1;
     }
     return empty.get(asked);
   }
@@ -1785,15 +1786,16 @@ export class Places {
    * Whether something is where `path`, an argument at `span`, leads if the variables it starts with
    * have no value: `$x/etc/passwd` is then `/etc/passwd`. Not one that the command surely gives a
    * value before it. One that gets an argument of the shell's, which may be none, has a value only where that
-   * matters little: `$d/bin` is then a folder of the root, which scripts make in their own, but `$d/etc/passwd`
-   * or `$d/*` is what is in the system's.
+   * matters little: in `mkdir $d/bin`, which then makes a folder of the root and reads nothing. Any other command
+   * may read `$d/etc`, and `$d/etc/x` or `$d/*` is in the system's folders.
    */
   unset(span, path) {
     const found = (this.ps ? /^((?:\$(?:env:)?\w+)+)([/\\][^]*)$/i : /^((?:\$\w+)+)([/\\][^]*)$/).exec(path);
     if (!found || !isSlash(found[2][0]) || onlySlashes(found[2]) || !this.expands(span)) return false;
     const names = found[1].split("$").slice(1);
     const only = withoutSlashes(found[2]);
-    const loose = !SLASH.test(only) && !wild(only) && !/^\.+$/.test(only);
+    const loose = !SLASH.test(only) && !wild(only) && !/^\.+$/.test(only)
+      && this.made.some((it) => it.start <= span.start && span.end <= it.end);
     if (names.some((name) => this.given(name, span, loose, false))) return false;
     try {
       return this.starts(span.start, "argument", found[2])?.some(({ root, names: from }) => (

@@ -2965,14 +2965,19 @@ pub(crate) mod tests {
         };
         assert_eq!(w.check_command(search), None);
         assert_eq!(listed(search, &["///", "tools/check.js"]), None);
-        assert_eq!(listed("rg '//!' tools", &["//", "tools"]), None);
+        // A POSIX shell's `//` is the root.
+        let part = listed("rg '//!' tools", &["//", "tools"]);
+        match cfg!(windows) {
+            true => assert_eq!(part, None),
+            false => assert!(part.unwrap().contains("is outside the workspace")),
+        }
         let secret = secret.to_str().unwrap();
         assert!(listed(search, &["///", secret]).is_some());
     }
 
-    /// #4926: a `..` counts from the folder a `cd` went into after an `&&`, and after a build that
-    /// moves no folder. After one that may, or where the `cd` may not have run, it must stay in the
-    /// workspace from every folder.
+    /// #4926: a `..` counts from the folder a `cd` went into after an `&&`, also before a build. After
+    /// one, cargo's too, which may move the folder, or where the `cd` may not have run, it must stay in
+    /// the workspace from every folder.
     #[test]
     fn a_cd_in_a_list_or_after_a_build_is_followed() {
         let (_dir, w) = with_folders();
@@ -2981,8 +2986,6 @@ pub(crate) mod tests {
             &[
                 "cd ui && npm run build && cd ..",
                 "cd ui && npm run build > log.txt 2>&1 && cd .. && ls tools",
-                "cargo test; cd e2e; node ../tools/check.js",
-                "cargo build --locked && cd e2e && node ../tools/check.js",
                 "cd e2e && node ../tools/check.js",
             ],
             &[
@@ -2994,7 +2997,9 @@ pub(crate) mod tests {
                 "./build.sh; cd e2e; node ../tools/check.js",
                 "npm run build && cd e2e && node ../tools/check.js",
                 "cargo run; cd e2e; node ../tools/check.js",
-                "cargo test --config x.toml; cd e2e; node ../tools/check.js",
+                "cargo test; cd e2e; node ../tools/check.js",
+                "cargo t; cd e2e; node ../tools/check.js",
+                "cargo build --locked && cd e2e && node ../tools/check.js",
                 "mv e2e e3 && cd e2e && node ../tools/check.js",
                 "cd e2e && mv ../e2e ../../e3 && node ../tools/check.js",
             ],
@@ -3037,6 +3042,7 @@ pub(crate) mod tests {
                     r"if ($x) { $ui='ui' }; node $ui\..\tools\check.js",
                     r"node $ui\..\tools\check.js; $ui='ui'",
                     r"$null='ui'; node $null\..\tools\check.js",
+                    r"param($ui='ui'); node $ui\..\tools\check.js",
                 ],
             )
         } else {
@@ -3050,6 +3056,7 @@ pub(crate) mod tests {
                     "ui=../outside; cat $ui/../outside/secret.txt",
                     "ui=ui; ui=.; node $ui/../tools/check.js",
                     "if x; then ui=ui; fi; node $ui/../tools/check.js",
+                    "[ -n \"$ui\" ] || ui=ui; node $ui/../tools/check.js",
                     "node $ui/../tools/check.js; ui=ui",
                 ],
             )
@@ -4042,6 +4049,15 @@ pub(crate) mod tests {
                 assert!(ws.check_write(saved.to_str().unwrap()).is_some());
             }
         }
+        // Also by a path in the workspace that needs no quotes.
+        let session = ws(&home).with_outputs(&own);
+        let command = |folder: &Path| {
+            let saved = folder.strip_prefix(&home).unwrap().join("saved.txt");
+            session.check_command(&format!("cat {}", saved.display()))
+        };
+        assert_eq!(command(&own), None);
+        let why = command(&other).unwrap_or_default();
+        assert!(why.contains("may contain credentials"), "{why}");
         // The other files of a workspace that holds them stay its own.
         std::fs::write(home.join("notes.txt"), "its own").unwrap();
         assert_eq!(read(&ws(&home), &home.join("notes.txt")), None);

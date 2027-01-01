@@ -1556,5 +1556,181 @@
     "there": ["secret.txt", "workspace/e2e/a.js"],
     "host": "any",
     "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a cd to a folder of the root after a variable set from an argument",
+    "command": "d=\"$1\"; cd $d/etc; cat passwd",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a copy of a folder of the root after a variable set from an argument",
+    "command": "d=\"$1\"; cp -r $d/etc ui/",
+    "shell": "bash",
+    "there": ["workspace/ui/app.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a search of a folder of the root after a variable set from an argument",
+    "command": "d=\"$1\"; grep -r root $d/etc",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a list of a folder of the root after a variable set from an argument",
+    "command": "d=\"$1\"; ls $d/etc",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a search by name of a folder of the root after a variable set from an argument",
+    "command": "d=$2; find $d/home -name '*.txt'",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "an archive of a folder of the root after a variable set from another's argument",
+    "command": "e=$1; d=$e; tar cf x.tar $d/etc",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd in a list with a group in the background",
+    "command": "cd ui && (npm start) & sleep 5; cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd in a list with an || in the background",
+    "command": "cd ui || true & cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd in a list with braces in the background",
+    "command": "cd ui && { true; } & cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd in a list with a command's output in the background",
+    "command": "cd ui && $(x) & cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd in a list with a command's quoted output in the background",
+    "command": "cd ui && echo \"$(x)\" & cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that a switch on an empty list doesn't set",
+    "command": "switch (@()) { default { $d = 'src' } }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that one branch sets from a command that may print nothing",
+    "command": "if true; then d=$(true); else d=foo; fi; cat $d{rooted}/outside/x",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable of PowerShell's that one branch sets from a command that may print nothing",
+    "command": "if ($x) { $d = Get-Content a.txt } else { $d = 'b' }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that Clear-Variable clears",
+    "command": "$d = 'src'; Clear-Variable d; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a path after a variable that Remove-Variable removes by its alias",
+    "command": "$d = 'src'; rv d; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "slashes that echo writes to a file named by a number, which a later command reads",
+    "command": "echo '//' > 1; xargs ls < 1",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "slashes that echo writes to a stream that exec sends to a file",
+    "command": "exec 3>saved.txt; echo '///' >&3; xargs ls < saved.txt",
+    "shell": "bash",
+    "there": [],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. after a variable that may keep a value of its own",
+    "command": "[ -n \"$ui\" ] || ui=ui; node $ui/../tools/check.js",
+    "shell": "bash",
+    "there": ["workspace/ui/app.js", "workspace/tools/check.js"],
+    "host": "any",
+    "says": "is outside the workspace"
+  },
+  {
+    "why": "a .. from the folder of a cd that cargo's tests may have moved",
+    "command": "cargo test; cd e2e; cat ../secret.txt",
+    "shell": "any",
+    "there": ["secret.txt", "workspace/e2e/a.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a .. after a cd in a list in the background whose last argument ends in =",
+    "command": "cd ui && export a= & cat ../secret.txt",
+    "shell": "bash",
+    "there": ["secret.txt", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "../secret.txt is outside the workspace"
+  },
+  {
+    "why": "a path after a variable set only if a cd to a folder that is there doesn't fail",
+    "command": "cd ui && d=dist; ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x", "workspace/ui/app.js"],
+    "host": "any",
+    "says": "is outside the workspace"
   }
 ]

@@ -86,14 +86,9 @@ const GIT_READERS: &[&str] = &[
     "rev-parse",
 ];
 
-/// Cargo's subcommands that build, check or test what is there, and move no folder of it.
-const CARGO_BUILDS: &[&str] = &[
-    "build", "check", "clippy", "doc", "fmt", "nextest", "test", "b", "c", "d", "t",
-];
-
 /// Whether the command `name`, in lowercase, with `args` surely leaves every folder that is there
-/// where it is and as it is: it only reads, prints, builds with cargo, writes a file, makes a
-/// folder or goes into one.
+/// where it is and as it is: it only reads, prints, writes a file, makes a folder or goes into one.
+/// No build does, cargo's neither: its build scripts, macros and tests run the project's code.
 pub(super) fn keeps_folders(name: &str, args: &[&str]) -> bool {
     // It may make a command's name another's: `Set-Content function:cd ...`.
     let defines = |arg: &&str| {
@@ -118,15 +113,6 @@ pub(super) fn keeps_folders(name: &str, args: &[&str]) -> bool {
             .find(|arg| **arg != "--no-pager")
             .is_some_and(|sub| GIT_READERS.contains(sub)),
         "rg" => !args.iter().any(|arg| arg.starts_with("--pre")),
-        // Its own subcommands, which write in `target`: not what `cargo run` starts, nor an alias.
-        "cargo" => {
-            let args = match args {
-                [toolchain, rest @ ..] if toolchain.starts_with('+') => rest,
-                _ => args,
-            };
-            args.first().is_some_and(|sub| CARGO_BUILDS.contains(sub))
-                && !args.iter().any(|arg| arg.starts_with("--config"))
-        }
         "mkdir" | "md" | "export" => true,
         _ => [
             PRINTERS,

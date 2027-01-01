@@ -676,13 +676,6 @@
     "host": "any"
   },
   {
-    "why": "a .. from the folder of a cd that a build comes before",
-    "command": "cargo test; cd e2e; node ..\\tools\\check.js",
-    "shell": "powershell",
-    "there": ["workspace/e2e/a.js", "workspace/tools/check.js"],
-    "host": "any"
-  },
-  {
     "why": "a folder at the root's name after a variable set from an argument",
     "command": "d=\"$1\"; mkdir $d/bin",
     "shell": "bash",
@@ -773,13 +766,6 @@
     "host": "any"
   },
   {
-    "why": "a path after a variable set after a cd to a folder that is there",
-    "command": "cd ui && d=dist; ls $d{rooted}/outside",
-    "shell": "bash",
-    "there": ["outside/x", "workspace/ui/app.js"],
-    "host": "any"
-  },
-  {
     "why": "a path after a variable that both branches of PowerShell's if set",
     "command": "if ($x) { $d = 'a' } else { $d = 'b' }; Get-Content $d{rooted}\\outside\\x",
     "shell": "powershell",
@@ -788,7 +774,7 @@
   },
   {
     "why": "a path after a variable that every branch of a switch sets",
-    "command": "switch ($x) { 1 { $d = 'a' } default { $d = 'b' } }; Get-Content $d{rooted}\\outside\\x",
+    "command": "switch (\"$x\") { 1 { $d = 'a' } default { $d = 'b' } }; Get-Content $d{rooted}\\outside\\x",
     "shell": "powershell",
     "there": ["outside/x"],
     "host": "any"
@@ -819,6 +805,13 @@
     "command": "echo $'cost $5'; v=src; ls $v{rooted}/outside",
     "shell": "bash",
     "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a cd in a list with a group that the shell waits for",
+    "command": "cd ui && (npm run build); cat ../README.md",
+    "shell": "any",
+    "there": ["workspace/README.md", "workspace/ui/app.js"],
     "host": "any"
   }
 ]
