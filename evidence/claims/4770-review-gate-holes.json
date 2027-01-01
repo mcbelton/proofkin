@@ -1,0 +1,119 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-HOLDS-ITS-CHANGES-4770",
+      "area": "pull-requests",
+      "claim": "With the setting to merge only after a worker's review on, a review that requests changes never opens the merge by itself. Its reviewer says how many of its changes no review thread holds: those GitHub refused to open threads for, those of a diff that shows no line, and a request that names no problem. While there is one, or an older reviewer doesn't say, the merge of that head waits for a new head or a person, past the limit too, and the card says why with the review's link. The threads a recorded review opened hold the merge whatever its account may do in the repository. A post that fails for a moment is tried again with its comments, once the reviewer looked whether GitHub took it after all.",
+      "tests": [
+        "lib::pulls::peer_review::a_post_that_fails_for_a_moment_is_tried_again_with_its_comments",
+        "lib::pulls::peer_review::a_review_whose_answer_was_lost_isnt_posted_twice",
+        "lib::pulls::peer_review::changes_requested_where_the_diff_shows_no_line_count_as_without_a_thread",
+        "lib::pulls::peer_review::a_request_for_changes_that_names_no_problem_counts_as_without_a_thread",
+        "lib::plan::review_wait::a_change_requested_without_a_thread_holds_the_merge_also_past_the_limit",
+        "pull_reviews::a_reviewers_thread_holds_the_merge_also_when_its_account_cant_write"
+      ]
+    },
+    {
+      "id": "REVIEW-OF-THE-WHOLE-DIFF-4770",
+      "area": "pull-requests",
+      "claim": "A review of a diff longer than a reviewer reads says which files it didn't read, to the model, in the review and in its answer to the boss. Its findings are posted, but it doesn't open a merge that waits for a worker's review, and the next review reads the whole diff again instead of what changed since.",
+      "tests": [
+        "lib::pulls::peer_review::a_review_of_a_part_of_a_long_diff_says_so_and_isnt_built_upon",
+        "lib::pulls::peer_review::a_file_longer_than_a_review_reads_is_cut_and_counts_as_not_read",
+        "lib::plan::review_wait::a_review_of_a_part_or_by_the_works_own_agent_doesnt_open_the_merge"
+      ]
+    },
+    {
+      "id": "REVIEW-BY-ANOTHER-AGENT-4770",
+      "area": "pull-requests",
+      "claim": "A review by an agent that did work in the pull request is posted but doesn't open a merge that waits for a worker's review. The merge then waits up to the limit, as when no peer can review, and the card says that only the agent that did the work can review it.",
+      "tests": [
+        "lib::plan::peer_reviews::the_review_of_the_agent_that_did_the_work_doesnt_end_the_wait",
+        "lib::plan::review_wait::a_review_of_a_part_or_by_the_works_own_agent_doesnt_open_the_merge"
+      ]
+    },
+    {
+      "id": "REVIEW-KEEPS-THE-QUEUE-TURN-4770",
+      "area": "pull-requests",
+      "claim": "In the strict merge queue, a pull request keeps its turn while a worker reviews the head that the queue's own update of its branch made, as it does while CI runs on it, so merges of others can't put it behind again without end.",
+      "tests": [
+        "lib::plan::merges::a_pull_request_keeps_its_turn_while_the_queues_own_update_of_it_is_reviewed"
+      ]
+    },
+    {
+      "id": "REVIEWER-AWAY-LIMIT-4770",
+      "area": "pull-requests",
+      "claim": "The boss doesn't wait for good for a reviewer that is to check a fix: it stops at once when the reviewer is taken off the allowlist, and after 30 minutes while it stays away. The card says why, and the thread is then left to a person.",
+      "tests": [
+        "lib::plan::peer_reviews::the_wait_for_a_reviewer_ends_once_it_is_off_the_allowlist",
+        "lib::plan::peer_reviews::the_wait_for_a_reviewer_that_stays_away_has_a_limit"
+      ]
+    },
+    {
+      "id": "REVIEW-POSTED-BEFORE-RESOLVING-4770",
+      "area": "pull-requests",
+      "claim": "A peer posts what its review of a new head found before it resolves or answers its earlier threads, so a review that can't be posted leaves those threads open and they hold the merge.",
+      "tests": [
+        "lib::pulls::peer_review::a_review_that_cant_be_posted_resolves_none_of_its_old_threads"
+      ]
+    },
+    {
+      "id": "REVIEW-SETTING-SURVIVES-OLDER-VERSION-4770",
+      "area": "pull-requests",
+      "claim": "An older version of Proofkin that rewrites the repositories' settings doesn't turn off merging only after a worker's review: that setting is kept in a file of its own.",
+      "tests": [
+        "lib::repo_settings::a_repositorys_file_an_older_version_wrote_leaves_the_review_setting_on"
+      ]
+    },
+    {
+      "id": "RUNNING-REVIEW-KEEPS-ITS-THREADS-4770",
+      "area": "pull-requests",
+      "claim": "A thread that a peer's running review opened is left to that peer to check, also before the boss has the review's answer: the boss tells the step's worker of the review while it runs, and no more once it failed.",
+      "tests": [
+        "lib::pulls::reviews::a_running_reviews_thread_is_left_to_its_reviewer_before_the_boss_has_the_answer",
+        "lib::plan::peer_reviews::the_worker_is_told_of_a_first_review_while_it_runs_and_not_once_it_failed"
+      ]
+    },
+    {
+      "id": "REVIEW-BY-THE-OFFERED-ACCOUNT-4770",
+      "area": "pull-requests",
+      "claim": "A review that a peer posted with another account than the one it offered when the boss asked doesn't count as a review of the head, and the step's card says so.",
+      "tests": [
+        "lib::plan::peer_reviews::a_review_with_another_account_than_the_reviewer_offered_doesnt_count"
+      ]
+    },
+    {
+      "id": "REVIEW-AFTER-COPILOT-REQUEST-4770",
+      "area": "pull-requests",
+      "claim": "A peer that only asked GitHub's Copilot to review a head, and reviews with an engine of its own since, is asked about that head again and reviews it.",
+      "tests": [
+        "lib::plan::peer_reviews::a_reviewer_that_changed_from_copilot_to_a_skill_is_asked_about_the_head_again",
+        "lib::agent::peer_reviews::a_review_asked_again_for_the_same_head_gets_the_one_running_or_posted_not_a_second"
+      ]
+    },
+    {
+      "id": "REVIEW-SINCE-SHOWS-RENAMES-AND-REVERTS-4770",
+      "area": "pull-requests",
+      "claim": "A review of what changed since the head its peer reviewed last also shows the files renamed since, and those put back as the base branch has them.",
+      "tests": [
+        "lib::pulls::peer_review::a_review_of_what_changed_shows_renamed_files_and_those_put_back"
+      ]
+    },
+    {
+      "id": "FIX-CHECK-STARTS-FROM-THE-AUTHOR-4770",
+      "area": "pull-requests",
+      "claim": "A reviewer checks a fix only when the pull request's author replied that the finding is fixed. The same reply by anyone else starts no check.",
+      "tests": [
+        "lib::pulls::peer_review::a_strangers_copy_of_a_fixed_reply_starts_no_check"
+      ]
+    },
+    {
+      "id": "REVIEWER-GONE-KEEPS-THE-LIMIT-4770",
+      "area": "pull-requests",
+      "claim": "A reviewer whose connection drops before it took the request doesn't hold up the limit of a merge's wait for a review, which then counts from the ask, and the card says that it isn't connected.",
+      "tests": [
+        "lib::plan::peer_reviews::a_reviewer_gone_before_it_took_the_request_doesnt_hold_up_the_limit"
+      ]
+    }
+  ]
+}

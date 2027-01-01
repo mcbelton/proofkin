@@ -667,7 +667,8 @@ if (reviewer && args[1] !== "graphql") {
     assert.equal(args[args.indexOf("--method") + 1], "GET");
     console.log(JSON.stringify({ number: 7, node_id: "PR_7", state: "open", title: "Signed work",
       body: "", user: { login: "worker" }, head: { sha: head(), ref: state.branch },
-      base: { ref: target } }));
+      base: { ref: target, sha: execFileSync("git", ["--git-dir", state.origin, "rev-parse",
+        "main"], { encoding: "utf8" }).trim() } }));
   } else {
     assert.equal(at, "repos/acme/app/pulls/7/reviews");
     assert.equal(args[args.indexOf("--method") + 1], "POST");

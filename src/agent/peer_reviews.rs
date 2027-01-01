@@ -767,12 +767,21 @@ impl Inner {
         };
         let pull = format!("{}/{}", ask.host, ask.repo).to_ascii_lowercase();
         let key = (peer, pull, ask.number, head);
+        let asks_copilot = (self.reviews_for(&peer).iter())
+            .any(|offer| offer.covers(&ask.host, &ask.repo) && offer.asks_copilot());
         let joined = {
             let mut reviewed = self.reviewed.lock().unwrap();
             reviewed.retain(|_, review| match review {
                 Reviewed::Running(_) => true,
                 Reviewed::Posted(at, _) => at.elapsed() < self.step_retention,
             });
+            // One that only asked Copilot is no review once this agent reviews itself.
+            if let Some(Reviewed::Posted(_, answer)) = reviewed.get(&key)
+                && answer.outcome == ReviewOutcome::CopilotRequested
+                && !asks_copilot
+            {
+                reviewed.remove(&key);
+            }
             match reviewed.get_mut(&key) {
                 Some(Reviewed::Posted(_, answer)) => return answer.clone(),
                 Some(Reviewed::Running(waiting)) => {
@@ -1549,6 +1558,20 @@ mod tests {
         let moved = review(ask("def456", 1)).await.unwrap();
         assert_eq!(moved.head.as_deref(), Some("def456"));
         assert_eq!(started(), 2);
+
+        // Issue #4770: a head she only asked Copilot about, before she reviewed with a skill.
+        let requested = ReviewAnswer {
+            outcome: ReviewOutcome::CopilotRequested,
+            ..ReviewAnswer::default()
+        };
+        ada.inner.reviewed.lock().unwrap().insert(
+            (boss, "github.com/acme/app".into(), 7, "fed789".into()),
+            Reviewed::Posted(tokio::time::Instant::now(), requested),
+        );
+        reviewer.gate.add_permits(1);
+        let own = review(ask("fed789", 0)).await.unwrap();
+        assert_eq!(own.outcome, ReviewOutcome::Commented, "{own:?}");
+        assert_eq!(started(), 3);
         ada.shutdown().await;
     }
 

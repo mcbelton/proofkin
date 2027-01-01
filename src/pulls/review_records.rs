@@ -34,6 +34,9 @@ pub(crate) struct ReviewRecord {
     /// Whether it signs in with the account that opened the pull request. Only a boss keeps it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_author: bool,
+    /// Whether it did work of the pull request. Only a boss keeps it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_worker: bool,
     pub answer: ReviewAnswer,
 }
 
@@ -51,13 +54,33 @@ impl ReviewRecord {
         (self.answer.head.as_deref()).is_some_and(|of| of.eq_ignore_ascii_case(head))
     }
 
-    /// Whether its peer reviewed `head` itself, not only asked GitHub's Copilot to.
+    /// Whether its peer needs no other ask about `head`. One that only asked GitHub's Copilot for a
+    /// review still does once it reviews itself: `asks_copilot` says whether it doesn't.
+    pub(crate) fn settles(&self, head: &str, asks_copilot: bool) -> bool {
+        let requested = self.answer.outcome == ReviewOutcome::CopilotRequested;
+        self.is_of(head) && (asks_copilot || !requested)
+    }
+
+    /// Whether it requests changes that may have no review thread, so that nothing else tells of
+    /// them. An older agent doesn't say whether each has one.
+    pub(crate) fn has_unthreaded(&self) -> bool {
+        self.answer.outcome == ReviewOutcome::ChangesRequested && self.answer.unthreaded != Some(0)
+    }
+
+    /// Whether its peer itself read all there was to review, not only asked GitHub's Copilot to,
+    /// and each change it requests has a review thread: a later review may build on it.
+    pub(crate) fn is_whole(&self) -> bool {
+        matches!(
+            self.answer.outcome,
+            ReviewOutcome::Commented | ReviewOutcome::ChangesRequested
+        ) && self.answer.unread.is_empty()
+            && !self.has_unthreaded()
+    }
+
+    /// Whether it is the review of `head` that a merge waits for: a whole one, by an agent that
+    /// did none of the work.
     pub(crate) fn reviewed(&self, head: &str) -> bool {
-        self.is_of(head)
-            && matches!(
-                self.answer.outcome,
-                ReviewOutcome::Commented | ReviewOutcome::ChangesRequested
-            )
+        self.is_of(head) && self.is_whole() && !self.by_worker
     }
 
     /// The review on GitHub, with the login that posted it.
@@ -163,12 +186,6 @@ impl ReviewRecords {
         let mut records = std::mem::take(self.load()?.side(side));
         records.retain(|record| record.pull.eq_ignore_ascii_case(pull));
         Ok(records)
-    }
-
-    /// Whether a peer reviewed the pull request at `pull` at `head`, for this boss.
-    pub(crate) fn is_reviewed(&self, pull: &str, head: &str) -> Result<bool> {
-        let records = self.of_pull(Side::Asked, pull)?;
-        Ok(records.iter().any(|record| record.reviewed(head)))
     }
 
     /// How the current head of the pull request at `pull` waits for a review.

@@ -39,6 +39,7 @@ use crate::protocol::{
 };
 use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
+use crate::pulls::review_records::{ReviewRecord, ReviewRecords, Side};
 use crate::pulls::reviews::{self, DeclineDecision};
 use crate::pulls::{
     BaseChanged, BatchCi, ChangedFile, ChecksVerdict, ChecksWait, MergeHost, MergeWrite, PullBase,
@@ -228,6 +229,16 @@ impl Pull {
     fn waits_for_review(&self, head: &str) -> bool {
         self.review_of(head).is_some_and(Gate::waits)
     }
+
+    /// Whether it keeps its turn while a worker reviews `head`, which its queue's own update
+    /// made: else each merge of another meanwhile would have it updated and reviewed again
+    /// (#4770). For as long as CI on an update may run.
+    fn reviews_update(&self, head: &str) -> bool {
+        self.review_of(head).is_some_and(Gate::comes)
+            && (self.queued.as_ref())
+                .and_then(|queued| queued.updated.as_ref())
+                .is_some_and(|(of, since)| of == head && since.elapsed() < UPDATE_CI_WAIT)
+    }
 }
 
 fn pull_ref(ready: &ReadyPullRequest) -> PullRef {
@@ -384,6 +395,9 @@ struct Queued {
     /// Its update: the boss found it behind its base branch. It steps aside while the base is
     /// merged in, and keeps its place while CI runs on the merge (#3041).
     updating: Option<Updating>,
+    /// The ready head its last update made, and since when: it keeps its turn while a worker
+    /// reviews that head (#4770).
+    updated: Option<(String, Instant)>,
 }
 
 /// A queued pull request's update: its base branch merged into its branch (#1164).
@@ -544,7 +558,7 @@ fn queue_words(
     match (updating, entry.waits) {
         (Some(updating), _) => text.push_str(&updating.words(&place)),
         (None, Some(Waits::Ci)) => {
-            text.push_str(&format!(": waiting for CI on its head; {place}"));
+            text.push_str(&format!(": {}; {place}", merge_queue::WAITS_FOR_CI));
         }
         (None, Some(Waits::Update | Waits::Other)) => {
             text.push_str(&format!(
@@ -1141,9 +1155,6 @@ impl Merges {
     /// head is done with its update.
     fn mark_waits(&mut self, states: &BTreeMap<String, StepState>) {
         for (id, pull) in &mut self.pulls {
-            let Some(queued) = &mut pull.queued else {
-                continue;
-            };
             let progress = match states.get(id) {
                 Some(StepState::Running {
                     progress: Some(progress),
@@ -1152,11 +1163,19 @@ impl Merges {
                 _ => None,
             };
             let ready = progress.and_then(ready);
+            let Some(queued) = &mut pull.queued else {
+                continue;
+            };
             if let (Some(ready), Some(updating)) = (ready, &queued.updating)
                 && ready.head != updating.head
             {
                 queued.updating = None;
+                queued.updated = Some((ready.head.clone(), Instant::now()));
             }
+            let reviewed = ready.is_some_and(|ready| pull.reviews_update(&ready.head));
+            let Some(queued) = &mut pull.queued else {
+                continue;
+            };
             let Some(entry) = self.queue.entry(id) else {
                 continue;
             };
@@ -1176,6 +1195,8 @@ impl Merges {
             let waits = match (&queued.updating, ready) {
                 (Some(updating), _) if updating.by.pushed() && ci => Some(Waits::Ci),
                 (Some(_), _) => Some(Waits::Update),
+                // Its review is as CI on its head: the next ones may be tested on top of it.
+                (None, Some(_)) if reviewed => Some(Waits::Ci),
                 (None, Some(_)) => None,
                 (None, None) if ci => Some(Waits::Ci),
                 (None, None) => Some(Waits::Other),
@@ -1737,12 +1758,17 @@ impl Merges {
                 changed.push(step.id.clone());
             }
             // So does one that waits for a worker's review of its head (#4770): those after it
-            // take their turns meanwhile.
-            let held = held || pull.waits_for_review(&ready.head);
+            // take their turns meanwhile, unless that head is of its own update.
+            let reviewed = pull.reviews_update(&ready.head);
+            let held = held || !reviewed && pull.waits_for_review(&ready.head);
             let run = self.queue.run.as_str();
             let asks = MergeAsk::of(plan, step, &ctx.pauses);
             let entry = queue_entry(agent, &pull.sent, ready, run, &step.id, ctx.release)
-                .map(|entry| entry.with_held(held).with_asks(asks));
+                .map(|entry| entry.with_held(held).with_asks(asks))
+                .map(|entry| Entry {
+                    waits: reviewed.then_some(Waits::Ci),
+                    ..entry
+                });
             if strict && (entry.is_some() || self.queue.contains(&step.id)) {
                 // A batch merged it, or left its merge to its owner (#1174).
                 if let Some(outcome) = self.queue.take_outcome(&step.id, &ready.head) {
@@ -1772,7 +1798,7 @@ impl Merges {
                 }) {
                     self.queue.join(entry);
                 }
-                if held {
+                if held || reviewed {
                     continue;
                 }
                 if let Some(updating) = &mut queued.updating
@@ -1864,7 +1890,7 @@ impl Merges {
                     }
                 }
             }
-            if held {
+            if held || reviewed {
                 continue;
             }
             // How long its folder's CI checks may run before they count as stuck (#1623).
@@ -1977,10 +2003,20 @@ impl Merges {
                 changed.push(id.clone());
                 continue;
             }
+            let reviewed = (pull.review.as_ref()).is_some_and(|l| pull.reviews_update(&l.head));
             let Some(queued) = &mut pull.queued else {
                 continue;
             };
-            let shown = self.queue.shown(id, queued.updating.as_ref());
+            let mut shown = self.queue.shown(id, queued.updating.as_ref());
+            if reviewed {
+                // It waits as it does for CI, but for a worker.
+                shown = shown.map(|words| {
+                    words.replace(
+                        merge_queue::WAITS_FOR_CI,
+                        "waiting for a worker's review of its update",
+                    )
+                });
+            }
             let since = shown
                 .as_ref()
                 .and(queued.updating.as_ref())
@@ -4496,6 +4532,20 @@ impl MergeFor<'_> {
                 return Some(hold);
             }
         };
+        if found.is_empty() {
+            let pull = pull_ref(self.ready);
+            match open_peer_thread(self.profile, self.creds, &pull, id).await {
+                Ok(None) => {}
+                Ok(Some(at)) => {
+                    let open = format!("a worker's review thread is open ({at})");
+                    return Some(ThreadsHold::unseen(&anyhow::anyhow!(open)));
+                }
+                Err(error) => {
+                    hold.read_failed(error);
+                    return Some(hold);
+                }
+            }
+        }
         let (mut named, mut failed) = (Vec::new(), Vec::new());
         let mut redos = Vec::new();
         for thread in found {
@@ -4670,6 +4720,26 @@ impl MergeFor<'_> {
             ),
         });
     }
+}
+
+/// An open review thread of `pull` that a review the boss asked its workers for opened, where its
+/// merge waits for one (#4770): the merge's other checks count only the threads of accounts that
+/// can write to the repository, and a worker's may not.
+async fn open_peer_thread(
+    profile: &Profile,
+    creds: &dyn MergeHost,
+    pull: &PullRef,
+    id: &str,
+) -> Result<Option<String>> {
+    let Some(github) = creds.github().filter(|_| review_wait::is_on(profile, pull)) else {
+        return Ok(None);
+    };
+    let posted: Vec<_> = ReviewRecords::of(profile)
+        .of_pull(Side::Asked, &pull.url)?
+        .iter()
+        .filter_map(ReviewRecord::posted)
+        .collect();
+    reviews::open_thread_of(github, id, &posted).await
 }
 
 /// Takes what a batch did with the step's pull request (#1174): the plan records a merge the
@@ -5200,12 +5270,18 @@ impl BatchLead {
             }
             // A comment on a review thread a round resolved, or review threads the boss can't
             // read (#3363): the member goes alone, and its own merge reads them again first.
-            match self
-                .unless_stopped(creds.reopened_threads(slug, id))
-                .await?
-            {
-                Ok(found) if found.is_empty() => {}
-                Ok(_) | Err(_) => {
+            let pull = pull_ref(ready);
+            let found = async {
+                Ok::<_, anyhow::Error>(
+                    !creds.reopened_threads(slug, id).await?.is_empty()
+                        || open_peer_thread(&self.profile, creds, &pull, id)
+                            .await?
+                            .is_some(),
+                )
+            };
+            match self.unless_stopped(found).await? {
+                Ok(false) => {}
+                Ok(true) | Err(_) => {
                     eprintln!(
                         "the boss didn't merge #{} of {slug} with its batch: its review threads \
                          need a look first",
@@ -5967,9 +6043,13 @@ pub(super) async fn watch_without_peer(
                     .wait_words()
                     .filter(|_| !ruling.boss_may || holding.is_empty())
                 {
-                    // It keeps its place, and those after it take their turns (#4770).
+                    // It keeps its place, and those after it take their turns (#4770), unless
+                    // the boss's own update made the head a worker reviews.
                     if strict && queue.joined {
-                        queue.join(true);
+                        let ours = queue.updating.as_ref().is_some_and(|updating| {
+                            updating.head != ready.head && !updating.waited_too_long(Instant::now())
+                        });
+                        queue.join(!(ours && review.comes()));
                         keep_place = true;
                     }
                     waiting(review_words(words), Waiting::Merge, None, false, None, None);
@@ -6994,6 +7074,54 @@ mod tests {
         merges.mark_waits(&states);
         assert_eq!(waits_of(&merges, "a"), None);
         assert_eq!(merges.queue.turn("a", 4), Turn::Alone);
+    }
+
+    /// Issue #4770: a's review is of the head that its queue's own update made. a keeps its turn
+    /// until that review is in, as it does for CI, so b, reviewed and ready, doesn't merge
+    /// meanwhile and put a behind main again. A review that isn't on its way keeps it for no one,
+    /// nor does one of a head that a pushed itself.
+    #[test]
+    fn a_pull_request_keeps_its_turn_while_the_queues_own_update_of_it_is_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("merge-queue.json");
+        let slug = "acme/reviewed-update";
+        let mut merges = queued_merges(&path, &["a", "b"]);
+        merges.queue.join(queue_entry_of(slug, 5, "a", "a0"));
+        merges.queue.join(queue_entry_of(slug, 9, "b", "b0"));
+        set_updating(&mut merges, "a", "a0", UpdateBy::Agent);
+        let states = BTreeMap::from([
+            ("a".to_owned(), running(ready_at(slug, 5, "a1"))),
+            ("b".to_owned(), running(ready_at(slug, 9, "b0"))),
+        ]);
+        let review = |merges: &mut Merges, head: &str, gate: Gate| {
+            let pull = merges.pulls.get_mut("a").unwrap();
+            pull.review = Some(ReviewLook {
+                head: head.into(),
+                gate,
+                at: Instant::now(),
+            });
+            pull.reviews_update(head)
+        };
+        let waits = |comes: bool| Gate::Wait {
+            words: "waiting for ada's review of this head".into(),
+            comes,
+        };
+        merges.mark_waits(&states);
+        assert!(review(&mut merges, "a1", waits(true)));
+        merges.queue.join(queue_entry_of(slug, 5, "a", "a1"));
+        merges.mark_waits(&states);
+        assert_eq!(waits_of(&merges, "a"), Some(Waits::Ci));
+        assert_eq!(merges.queue.turn("a", 1), Turn::Wait);
+        assert_eq!(merges.queue.turn("b", 1), Turn::Wait);
+
+        assert!(!review(&mut merges, "a1", waits(false)), "none is coming");
+        assert!(!review(&mut merges, "a2", waits(true)), "a's own push");
+
+        assert!(!review(&mut merges, "a1", Gate::Open(None)));
+        merges.mark_waits(&states);
+        assert_eq!(waits_of(&merges, "a"), None);
+        assert_eq!(merges.queue.turn("a", 1), Turn::Alone);
+        assert_eq!(merges.queue.turn("b", 1), Turn::Wait);
     }
 
     /// Issue #3041: a round of its agent's other than a CI fix keeps the pull request's place,

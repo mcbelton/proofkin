@@ -818,13 +818,52 @@ mod tests {
         assert!(saved.merge_after_peer_review);
         assert_eq!(now(), (true, 60));
         link(&["later", "app", "copy"]);
-        assert_eq!(now(), (true, 60), "one linked later starts without it");
+        assert_eq!(now(), (true, 60), "one linked later has it too");
         change("later", None, Some(15));
         assert_eq!(now(), (true, 15));
         link(&["later", "copy"]);
         assert_eq!(now(), (true, 15));
         change("later", Some(false), None);
         assert_eq!(now(), (false, 15));
+        link(&["newest", "later", "copy"]);
+        let saved = change("newest", Some(true), None);
+        assert_eq!(saved.peer_review_limit_minutes.get(), 15);
+        assert_eq!(now(), (true, 15), "one linked later keeps the limit");
+    }
+
+    /// Issue #4770: an older version drops the fields it doesn't know when it writes a linked
+    /// repository's own file. The setting isn't there, so its merges still wait for a review once
+    /// the boss is upgraded again.
+    #[test]
+    fn a_repositorys_file_an_older_version_wrote_leaves_the_review_setting_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let app = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: dir.path().join("app"),
+            branch: "main".into(),
+        };
+        let store = crate::github::RepoStore {
+            repos: vec![app.clone()],
+        };
+        store.save(&profile.repos_path()).unwrap();
+        let by = crate::repo_lessons::By {
+            name: "boss".into(),
+            id: "id".into(),
+        };
+        let on = MergeAfterReviewChange {
+            merge_after_peer_review: Some(true),
+            peer_review_limit_minutes: None,
+        };
+        on.save(&profile, &app, &by, "the command line").unwrap();
+        let lessons = profile.dir.join("repo-lessons");
+        std::fs::create_dir_all(&lessons).unwrap();
+        let older = r#"{"repository": "github.com/acme/app"}"#;
+        std::fs::write(lessons.join("app.json"), older).unwrap();
+        let now = merge_after_review(&profile, "github.com", "acme/app").unwrap();
+        assert!(now.merge_after_peer_review);
     }
 
     #[test]

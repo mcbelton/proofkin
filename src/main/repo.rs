@@ -310,8 +310,9 @@ examples:
 With on, the boss merges a plan's pull request only once a peer that offers reviews of the
 repository reviewed its newest commit. The boss waits for that review for up to --limit
 minutes (60 by default) from when the peer takes the request, or from when it asked while no
-peer can take it, and then goes on without it; the plan's card says so. Open review threads
-and the branch's own rules hold the merge as they do without it.
+peer can take it, and then goes on without it; the plan's card says so. A review by an agent
+that did the work doesn't count. Open review threads, requested changes that have no thread
+and the branch's own rules hold the merge past that limit too.
 
 examples:
   proofkin repo merge-after-review on --repo shop --profile alice

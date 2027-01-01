@@ -11,7 +11,10 @@
 //! A peer that reviewed the pull request checks the fixes of its own findings (#4770): it is
 //! asked about each new head once, for what changed since the head it reviewed, and resolves its
 //! threads itself. The boss remembers what each reviewed ([`ReviewRecords`]), so that it goes on
-//! with the same reviewers after a restart, and waits for one that is away.
+//! with the same reviewers after a restart, and waits for one that is away: up to
+//! [`AWAY_LIMIT`], and only while it is on the allowlist. After that its threads are as any
+//! other's. Its threads may be on GitHub before its answer is here, so the step's worker is also
+//! told of the review that runs ([`PendingReview`]).
 //!
 //! Where a repository's merges wait for a worker's review of the head
 //! ([`super::review_wait`]), the boss also asks for the review of a head no round pushed, looks
@@ -19,7 +22,7 @@
 //! ([`PeerReviews::look`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
@@ -32,11 +35,11 @@ use crate::profile::Profile;
 use crate::protocol::Progress;
 use crate::pulls::approvals::{self, Hub, Reviewer};
 use crate::pulls::peer_review::{
-    Candidate, FixCheck, FixChecker, PeerReviewLine, PeerReviewState, PostedReview, REVIEW_WAIT,
-    ReviewAnswer, ReviewAsk, ReviewerInfo, choose_reviewers, now_ms,
+    Candidate, FixCheck, FixChecker, PeerReviewLine, PeerReviewState, PendingReview, PostedReview,
+    REVIEW_WAIT, ReviewAnswer, ReviewAsk, ReviewerInfo, choose_reviewers, now_ms,
 };
 use crate::pulls::retry::PullRef;
-use crate::pulls::review_records::{ReviewRecord, ReviewRecords, Side};
+use crate::pulls::review_records::{HeadWait, ReviewRecord, ReviewRecords, Side};
 use crate::retro::RoundKind;
 use crate::tracker::GhApi;
 use crate::trust::TrustStore;
@@ -53,6 +56,11 @@ const MAX_EVIDENCE: usize = 2_000;
 const TELL_AGAIN: Duration = Duration::from_secs(30);
 /// How often the boss looks whether a reviewer that is away came back.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// How long the boss waits for a reviewer that is away.
+const AWAY_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// The most files named of those a reviewer didn't read, and the longest name.
+const MAX_UNREAD_NAMED: usize = 3;
+const MAX_UNREAD_NAME: usize = 80;
 /// How often the boss looks at the reviews its merges wait for.
 const LOOK_AT_WAITS: Duration = Duration::from_secs(1);
 /// How long until the boss looks for reviewers again, while a merge waits and it has none.
@@ -262,6 +270,8 @@ struct StepReviews {
     /// One per reviewer, for the step's card.
     lines: Vec<PeerReviewLine>,
     told: Option<Told>,
+    /// What each reviewer that checks its findings' fixes was last asked to review, by its name.
+    asked: Arc<Mutex<HashMap<String, PendingReview>>>,
     /// The reviews its peers posted, oldest first, those before a restart among them.
     records: Vec<ReviewRecord>,
     /// Whether the boss still picks the reviewers.
@@ -275,6 +285,12 @@ struct StepReviews {
     ended: Vec<FixCheck>,
     /// The reviewers that are away, each with a job that waits until it is back.
     waited_for: HashSet<String>,
+    /// Those the boss waits for no longer, until they connect again.
+    given_up: HashSet<EndpointId>,
+    /// How long it waits for one.
+    away_limit: Duration,
+    /// The agents that did work of the pull request: their reviews open no merge.
+    workers: Vec<String>,
     /// Gone once the step is no longer followed: then no one waits for a peer to come back.
     followed: Arc<()>,
 }
@@ -297,6 +313,7 @@ impl StepReviews {
             track: ReviewTrack::default(),
             lines: Vec::new(),
             told: None,
+            asked: Arc::default(),
             records,
             preparing: true,
             picked: Instant::now(),
@@ -304,14 +321,39 @@ impl StepReviews {
             awaited: Vec::new(),
             ended: Vec::new(),
             waited_for: HashSet::new(),
+            given_up: HashSet::new(),
+            away_limit: AWAY_LIMIT,
+            workers: Vec::new(),
             followed: Arc::new(()),
         }
     }
 
-    /// Whether `check` won't come, or came: that peer reviewed that head.
+    /// Whether `check` won't come, or came: that peer reviewed that head, or asked Copilot to and
+    /// offers nothing else.
     fn is_over(&self, check: &FixCheck) -> bool {
+        let asks_copilot = (self.prepared.iter().flat_map(|p| &p.reviewers))
+            .find(|chosen| chosen.name == check.peer)
+            .is_none_or(|chosen| chosen.info.asks_copilot());
         self.ended.contains(check)
-            || (self.records.iter()).any(|r| r.name == check.peer && r.is_of(&check.head))
+            || (self.records.iter())
+                .any(|r| r.name == check.peer && r.settles(&check.head, asks_copilot))
+    }
+
+    /// Takes in what reviews the pull request at each connected reviewer now: its owner may have
+    /// changed that since the boss picked it.
+    fn refresh_engines(&mut self, agent: &Agent) {
+        let Some((host, slug)) = self.pull.repository() else {
+            return;
+        };
+        let offers = agent.review_offers();
+        for chosen in self.prepared.iter_mut().flat_map(|p| &mut p.reviewers) {
+            let offered = (offers.iter().find(|(id, ..)| *id == chosen.id))
+                .and_then(|(.., infos)| infos.iter().find(|info| info.covers(&host, &slug)));
+            if let Some(offered) = offered {
+                chosen.info.engine.clone_from(&offered.engine);
+                chosen.info.model.clone_from(&offered.model);
+            }
+        }
     }
 
     /// Whether to ask for `check` now: it isn't over, nor is its peer away, which is asked once
@@ -328,30 +370,104 @@ impl StepReviews {
             .collect()
     }
 
-    /// The peers that check the fixes of their own findings.
+    /// The peers that check the fixes of their own findings, those whose first review runs among
+    /// them.
     fn checkers(&self) -> Vec<FixChecker> {
         let mut checkers: Vec<FixChecker> = Vec::new();
         for record in self.records.iter().filter(|r| r.answer.checks_fixes) {
-            let at = checkers.iter().position(|c| c.peer == record.name);
-            let at = at.unwrap_or_else(|| {
-                let ended = self.ended.iter().filter(|end| end.peer == record.name);
-                checkers.push(FixChecker {
-                    peer: record.name.clone(),
-                    reviews: Vec::new(),
-                    ended: ended.map(|end| end.head.clone()).collect(),
-                });
-                checkers.len() - 1
-            });
-            checkers[at].reviews.extend(record.posted());
-            checkers[at].ended.extend(record.answer.head.clone());
+            let checker = self.checker(&mut checkers, &record.name);
+            checker.reviews.extend(record.posted());
+        }
+        let asked = self.asked.lock().unwrap();
+        let reviewing = |l: &&PeerReviewLine| l.state == PeerReviewState::Reviewing;
+        for line in self.lines.iter().filter(reviewing) {
+            if let Some(pending) = asked.get(&line.peer) {
+                self.checker(&mut checkers, &line.peer).pending = Some(pending.clone());
+            }
         }
         checkers
     }
 
-    /// Why no peer reviews the pull request's head, once none is asked.
-    fn no_reviewer(&self) -> Option<String> {
+    /// The one of `checkers` for `peer`, added unless it is there, with the heads it owes no
+    /// check.
+    fn checker<'a>(&self, checkers: &'a mut Vec<FixChecker>, peer: &str) -> &'a mut FixChecker {
+        let at = checkers.iter().position(|c| c.peer == peer);
+        let at = at.unwrap_or_else(|| {
+            let ended = self.ended.iter().filter(|end| end.peer == peer);
+            let mut ended: Vec<String> = ended.map(|end| end.head.clone()).collect();
+            let of_peer = self.records.iter().filter(|record| record.name == peer);
+            for head in of_peer.filter_map(|record| record.answer.head.clone()) {
+                let check = FixCheck {
+                    peer: peer.to_owned(),
+                    head,
+                };
+                if !ended.contains(&check.head) && self.is_over(&check) {
+                    ended.push(check.head);
+                }
+            }
+            checkers.push(FixChecker {
+                peer: peer.to_owned(),
+                reviews: Vec::new(),
+                ended,
+                pending: None,
+            });
+            checkers.len() - 1
+        });
+        &mut checkers[at]
+    }
+
+    /// The reviewers that were asked and may still answer, and those of them that aren't
+    /// connected and never said that they took the request, as `wait` says: these don't hold up
+    /// its limit.
+    fn still_asked(&self, agent: &Agent, wait: &HeadWait) -> (Vec<String>, Vec<String>) {
+        let is_gone = |name: &String| {
+            let took = wait.taken.as_ref().is_some_and(|taken| taken.peer == *name);
+            let chosen = (self.prepared.iter().flat_map(|p| &p.reviewers))
+                .find(|chosen| chosen.name == *name);
+            !took && chosen.is_some_and(|chosen| !agent.reaches(&chosen.id))
+        };
+        let (gone, pending) = (self.lines.iter())
+            .filter(|line| line.state == PeerReviewState::Reviewing && !self.is_worker(&line.peer))
+            .map(|line| line.peer.clone())
+            .partition(is_gone);
+        (pending, gone)
+    }
+
+    /// Whether `peer` did work of the pull request.
+    fn is_worker(&self, peer: &str) -> bool {
+        self.workers.iter().any(|w| w.eq_ignore_ascii_case(peer))
+    }
+
+    /// What `peer`'s review of `head` leaves out, if it read only a part of the diff.
+    fn part_read(&self, peer: &str, head: &str) -> Option<String> {
+        let of_head = |r: &&ReviewRecord| r.name == peer && r.is_of(head);
+        let unread = &self.records.iter().rfind(of_head)?.answer.unread;
+        if unread.is_empty() {
+            return None;
+        }
+        // The names come from the peer.
+        let mut named: Vec<String> = (unread.iter().take(MAX_UNREAD_NAMED))
+            .map(|file| {
+                let shown: String = file.chars().filter(|c| !c.is_control()).collect();
+                crate::team::clip(&crate::team::one_line(&shown), MAX_UNREAD_NAME)
+            })
+            .collect();
+        if unread.len() > MAX_UNREAD_NAMED {
+            named.push(format!("{} more", unread.len() - MAX_UNREAD_NAMED));
+        }
+        Some(format!(
+            "{peer} read only a part of its diff, which is too long (not read: {})",
+            named.join(", ")
+        ))
+    }
+
+    /// Why no peer's review of `head` lets the pull request merge, once none is asked but those
+    /// that are `gone`.
+    fn no_reviewer(&self, head: &str, gone: &[String]) -> Option<String> {
         let mut why: Vec<String> = Vec::new();
-        for line in &self.lines {
+        let (own, others): (Vec<&PeerReviewLine>, Vec<&PeerReviewLine>) = (self.lines.iter())
+            .partition(|l| l.state != PeerReviewState::Skipped && self.is_worker(&l.peer));
+        for line in others {
             let peer = &line.peer;
             match line.state {
                 PeerReviewState::Away => why.push(format!("{peer} isn't connected")),
@@ -367,10 +483,17 @@ impl StepReviews {
                     let error = line.error.as_deref().unwrap_or("it gave no reason");
                     why.push(format!("{peer} {what} ({})", error.trim()));
                 }
-                PeerReviewState::Reviewing
-                | PeerReviewState::Commented
-                | PeerReviewState::ChangesRequested => {}
+                PeerReviewState::Commented | PeerReviewState::ChangesRequested => {
+                    why.extend(self.part_read(peer, head));
+                }
+                PeerReviewState::Reviewing if gone.contains(peer) => {
+                    why.push(format!("{peer} isn't connected"));
+                }
+                PeerReviewState::Reviewing => {}
             }
+        }
+        if !own.is_empty() {
+            why.push("only the agent that did the work can review it".to_owned());
         }
         if !why.is_empty() {
             return Some(why.join(", "));
@@ -385,9 +508,23 @@ impl StepReviews {
     }
 
     /// Whether reviewer `id` checks its findings' fixes but isn't connected: the boss waits for
-    /// it, where it asks another only while it is connected.
+    /// it, where it asks another only while it is connected. Not for one it waited for too long,
+    /// or that is no longer on the allowlist.
     fn is_away(&self, agent: &Agent, id: &EndpointId) -> bool {
-        self.of(id).last().is_some_and(|r| r.answer.checks_fixes) && !agent.reaches(id)
+        self.of(id).last().is_some_and(|r| r.answer.checks_fixes)
+            && !agent.reaches(id)
+            && !self.given_up.contains(id)
+            && agent.trusted().get(id).is_some()
+    }
+
+    /// Whether an agent that did none of the work offers to review the pull request's repository.
+    fn has_other_offers(&self, agent: &Agent) -> bool {
+        let Some((host, slug)) = self.pull.repository() else {
+            return false;
+        };
+        (agent.review_offers().iter()).any(|(_, name, offers)| {
+            !self.is_worker(name) && offers.iter().any(|offer| offer.covers(&host, &slug))
+        })
     }
 
     /// Whether no reviewer is left to ask about a new head now: each is away, and is asked about
@@ -406,6 +543,7 @@ impl StepReviews {
         let record = ReviewRecord {
             pull: self.pull.url.clone(),
             by_author: is_author(author, &chosen.info.login),
+            by_worker: self.is_worker(&chosen.name),
             peer: chosen.id,
             name: chosen.name,
             answer: ReviewAnswer {
@@ -455,6 +593,8 @@ pub(super) enum Job {
         round: u32,
         /// The head asked about, when GitHub said it.
         head: Option<String>,
+        /// What the reviewer offered as it was asked. None when it wasn't.
+        offer: Option<Box<ReviewerInfo>>,
         answer: Result<ReviewAnswer, String>,
     },
     /// A reviewer that was away is back, with what it offers now, or why it can't review. None:
@@ -485,7 +625,9 @@ impl PeerReviews {
             return;
         };
         let (posted, checkers) = (reviews.by_author(), reviews.checkers());
-        if posted.is_empty() && checkers.is_empty() {
+        // Once its reviewers are picked it is told of none too: it may still know of a review that
+        // ran and failed, also from before the boss restarted.
+        if posted.is_empty() && checkers.is_empty() && reviews.preparing {
             return;
         }
         let told = reviews.told.as_ref().is_some_and(|told| {
@@ -540,6 +682,11 @@ impl PeerReviews {
             return;
         };
         if let Some(reviews) = self.steps.get_mut(&step.id) {
+            for worker in workers_of(plan, states, &step.id) {
+                if !reviews.is_worker(&worker) {
+                    reviews.workers.push(worker);
+                }
+            }
             let pushed = progress.pull_round.as_ref().is_some_and(|round| {
                 round.pushed && !matches!(round.kind, RoundKind::Conflict | RoundKind::Update)
             });
@@ -564,22 +711,19 @@ impl PeerReviews {
             ask_awaited(&mut self.jobs, agent, &profile, &step.id, reviews);
         } else if let Some(pull) = progress.pull.clone() {
             let records = known_reviews(agent, &profile, &pull);
-            let found = records.clone();
-            let picking = pick(
+            let mut reviews = StepReviews::new(pull, records);
+            reviews.workers = workers_of(plan, states, &step.id);
+            if pick(
                 &mut self.jobs,
                 agent,
                 &profile,
                 plan,
                 states,
                 step,
-                &pull,
-                found,
-            );
-            if !picking {
-                return;
+                &reviews,
+            ) {
+                self.steps.insert(step.id.clone(), reviews);
             }
-            let reviews = StepReviews::new(pull, records);
-            self.steps.insert(step.id.clone(), reviews);
         }
     }
 
@@ -623,26 +767,22 @@ impl PeerReviews {
             if reviews.preparing {
                 continue;
             }
+            reviews.refresh_engines(agent);
             let picked = (reviews.prepared.as_ref()).filter(|p| p.ask.is_some());
             let reviewers: Vec<String> = picked
                 .map(|p| p.reviewers.iter().map(|c| c.name.clone()).collect())
                 .unwrap_or_default();
-            if reviewers.is_empty()
+            // Its own workers' reviews don't open the merge: another that offers one by now does.
+            let finds = reviewers.is_empty()
+                || reviewers.iter().all(|name| reviews.is_worker(name))
+                    && reviews.has_other_offers(agent);
+            if finds
                 && reviews.picked.elapsed() >= PICK_AGAIN
                 && let Some(step) = plan.steps.iter().find(|step| step.id == *id)
             {
-                let (pull, records) = (reviews.pull.clone(), reviews.records.clone());
                 reviews.picked = Instant::now();
-                reviews.preparing = pick(
-                    &mut self.jobs,
-                    agent,
-                    &profile,
-                    plan,
-                    states,
-                    step,
-                    &pull,
-                    records,
-                );
+                reviews.preparing =
+                    pick(&mut self.jobs, agent, &profile, plan, states, step, reviews);
                 continue;
             }
             let mut owed: Vec<FixCheck> = (reviewers.into_iter())
@@ -658,12 +798,9 @@ impl PeerReviews {
                 ask_all(&mut self.jobs, agent, &profile, id, reviews, round, only);
                 asked.push(id.clone());
             }
-            let pending: Vec<String> = (reviews.lines.iter())
-                .filter(|line| line.state == PeerReviewState::Reviewing)
-                .map(|line| line.peer.clone())
-                .collect();
+            let (pending, gone) = reviews.still_asked(agent, &wait);
             let why = (pending.is_empty())
-                .then(|| reviews.no_reviewer())
+                .then(|| reviews.no_reviewer(head, &gone))
                 .flatten();
             if wait.reviewers == pending && wait.why == why {
                 continue;
@@ -727,8 +864,29 @@ impl PeerReviews {
                                 findings: 0,
                             });
                         }
+                        // Those asked before stay, as they check the fixes of their findings.
+                        let mut prepared = prepared;
+                        let mut new = prepared.reviewers.clone();
+                        if let Some(mut before) = reviews.prepared.take() {
+                            new.retain(|new| !before.reviewers.iter().any(|c| c.id == new.id));
+                            before.reviewers.extend(new.iter().cloned());
+                            prepared.reviewers = before.reviewers;
+                            prepared.ask = prepared.ask.or(before.ask);
+                            prepared.author = prepared.author.or(before.author);
+                        }
                         reviews.prepared = Some(prepared);
-                        ask_all(&mut self.jobs, agent, &profile, &step, reviews, 0, None);
+                        for chosen in new {
+                            ask_one(
+                                &mut self.jobs,
+                                agent,
+                                &profile,
+                                &step,
+                                reviews,
+                                chosen,
+                                None,
+                                0,
+                            );
+                        }
                     }
                     Err(unpicked) => {
                         reviews.unpicked = Some(match unpicked {
@@ -785,12 +943,16 @@ impl PeerReviews {
                         step
                     }
                     Err(why) => {
+                        let gone = (reviews.prepared.iter().flat_map(|p| &p.reviewers))
+                            .find(|c| c.name == reviewer && !agent.reaches(&c.id));
+                        reviews.given_up.extend(gone.map(|c| c.id));
                         reviews.track.asking(1);
                         let answer = Job::Answered {
                             step,
                             reviewer,
                             round,
                             head: None,
+                            offer: None,
                             answer: Err(why),
                         };
                         return self.complete(agent, ctx, states, answer);
@@ -802,9 +964,17 @@ impl PeerReviews {
                 reviewer,
                 round,
                 head,
+                offer,
                 mut answer,
             } => {
                 let reviews = self.steps.get_mut(&step)?;
+                let was_asked = offer.is_some();
+                let of_it = (reviews.prepared.iter_mut())
+                    .flat_map(|p| &mut p.reviewers)
+                    .find(|c| c.name == reviewer);
+                if let (Some(chosen), Some(offer)) = (of_it, offer) {
+                    chosen.info = *offer;
+                }
                 let chosen = (reviews.prepared.as_ref())
                     .and_then(|p| p.reviewers.iter().find(|c| c.name == reviewer))
                     .cloned();
@@ -835,7 +1005,18 @@ impl PeerReviews {
                 {
                     answer.head.clone_from(&head);
                 }
-                if let (Some(chosen), Ok(answer)) = (chosen, &answer) {
+                // Its account changed after the boss checked the one it offered.
+                if let (Some(chosen), true, Ok(given)) = (&chosen, was_asked, &answer)
+                    && let Some(login) = &given.login
+                    && !login.eq_ignore_ascii_case(&chosen.info.login)
+                {
+                    answer = Err(format!(
+                        "it reviewed as {}, not as {}, the account it offered",
+                        crate::team::clip(&crate::team::one_line(login), MAX_UNREAD_NAME),
+                        chosen.info.login
+                    ));
+                }
+                if let (Some(chosen), true, Ok(answer)) = (chosen, was_asked, &answer) {
                     reviews.remember(&profile, chosen, answer.clone());
                 }
                 let unknown = head.is_none();
@@ -912,9 +1093,24 @@ impl PeerReviews {
     }
 }
 
-/// Starts to pick who reviews `step`'s pull request `pull`, which `records` say was reviewed
-/// before: false when its address names no repository.
-#[allow(clippy::too_many_arguments)]
+/// The agents whose work the pull request of step `id` holds: those of the steps before it, and
+/// its own.
+fn workers_of(plan: &Plan, states: &BTreeMap<String, StepState>, id: &str) -> Vec<String> {
+    let mut workers: Vec<String> = ancestors(plan, id)
+        .iter()
+        .filter_map(|id| match states.get(id) {
+            Some(StepState::Done { peer, .. }) => Some(peer.clone()),
+            _ => None,
+        })
+        .collect();
+    if let Some(StepState::Running { peer, .. }) = states.get(id) {
+        workers.push(peer.clone());
+    }
+    workers
+}
+
+/// Starts to pick who reviews `step`'s pull request, that of `reviews`: false when its address
+/// names no repository.
 fn pick(
     jobs: &mut JoinSet<Job>,
     agent: &Agent,
@@ -922,33 +1118,22 @@ fn pick(
     plan: &Plan,
     states: &BTreeMap<String, StepState>,
     step: &Step,
-    pull: &PullRef,
-    records: Vec<ReviewRecord>,
+    reviews: &StepReviews,
 ) -> bool {
-    let Some((host, slug)) = pull.repository() else {
+    let Some((host, slug)) = reviews.pull.repository() else {
         return false;
     };
-    let mut workers: Vec<String> = ancestors(plan, &step.id)
-        .iter()
-        .filter_map(|id| match states.get(id) {
-            Some(StepState::Done { peer, .. }) => Some(peer.clone()),
-            _ => None,
-        })
-        .collect();
-    if let Some(StepState::Running { peer, .. }) = states.get(&step.id) {
-        workers.push(peer.clone());
-    }
     let job = PrepareJob {
         agent: agent.clone(),
         profile: profile.clone(),
         host,
         slug,
-        pull: pull.clone(),
+        pull: reviews.pull.clone(),
         names: step.reviewers.clone(),
         squads: agent.squads(profile),
-        workers,
+        workers: reviews.workers.clone(),
         evidence: evidence_summary(plan, &step.id, states),
-        records,
+        records: reviews.records.clone(),
     };
     let id = step.id.clone();
     jobs.spawn(async move {
@@ -1003,6 +1188,7 @@ fn ask_all(
     round: u32,
     only: Option<&[FixCheck]>,
 ) {
+    reviews.refresh_engines(agent);
     let Some(prepared) = &reviews.prepared else {
         return;
     };
@@ -1031,6 +1217,7 @@ fn ask_awaited(
     if reviews.preparing || reviews.track.is_busy() {
         return;
     }
+    reviews.refresh_engines(agent);
     let owed: Vec<FixCheck> = (reviews.awaited.iter())
         .filter(|check| reviews.is_owed(check))
         .cloned()
@@ -1052,6 +1239,15 @@ fn ask_awaited(
     reviews.ended.extend(wont);
 }
 
+/// The review of `head` that a peer with this `offer` is asked for, when it checks the fixes of
+/// its findings: an older agent, or one that only asks Copilot, doesn't.
+fn pending_review(offer: &ReviewerInfo, head: &str) -> Option<PendingReview> {
+    (offer.says_taken && !offer.asks_copilot()).then(|| PendingReview {
+        login: offer.login.clone(),
+        head: head.to_owned(),
+    })
+}
+
 /// Asks `chosen` for its review in `round`, or waits for it first while it is away: of `head`
 /// when the worker named the one to check, else of the pull request's head now. It reviews what
 /// changed since the head it reviewed last, and a head it reviewed isn't asked for again. One
@@ -1070,6 +1266,9 @@ fn ask_one(
     let Some(mut ask) = reviews.prepared.as_ref().and_then(|p| p.ask.clone()) else {
         return;
     };
+    if agent.reaches(&chosen.id) {
+        reviews.given_up.remove(&chosen.id);
+    }
     let away = reviews.is_away(agent, &chosen.id);
     // The head the boss read when it picked the reviewers is old once one was away.
     let waited =
@@ -1099,10 +1298,10 @@ fn ask_one(
         if !reviews.waited_for.insert(chosen.name.clone()) {
             return;
         }
-        let followed = Arc::downgrade(&reviews.followed);
+        let (followed, limit) = (Arc::downgrade(&reviews.followed), reviews.away_limit);
         jobs.spawn(async move {
             Job::Back {
-                offer: until_back(&agent, followed, &chosen.id, &ask.host, &ask.repo).await,
+                offer: until_back(&agent, followed, &chosen, &ask.host, &ask.repo, limit).await,
                 step,
                 reviewer: chosen.name,
             }
@@ -1110,95 +1309,138 @@ fn ask_one(
         return;
     }
     reviews.track.asking(1);
+    let by_worker = reviews.is_worker(&chosen.name);
     let before = reviews.of(&chosen.id);
     let pull = reviews.pull.clone();
+    let reads_head = checked.is_none() && (round > 0 || waited);
+    if checked.is_some() {
+        ask.head = checked;
+    }
+    let asked = reviews.asked.clone();
+    {
+        let known = ask.head.as_deref().filter(|_| !reads_head);
+        let now = known.and_then(|head| pending_review(&chosen.info, head));
+        let mut asked = asked.lock().unwrap();
+        asked.remove(&chosen.name);
+        asked.extend(now.map(|now| (chosen.name.clone(), now)));
+    }
     ask.round = round;
     ask.deadline_ms = now_ms() + REVIEW_WAIT.as_millis() as u64;
     jobs.spawn(async move {
-        if checked.is_some() {
-            ask.head = checked;
-        } else if round > 0 || waited {
+        let unasked = |head: Option<String>, answer| Job::Answered {
+            step: step.clone(),
+            reviewer: chosen.name.clone(),
+            round,
+            head,
+            offer: None,
+            answer,
+        };
+        if reads_head {
             // The round pushed: the review is of its new head.
             ask.head = match boss_hub(&profile, &ask.host, &ask.repo).await {
                 Ok(BossHub::Account(hub)) => pull_head(&hub, &ask.repo, ask.number)
                     .await
                     .ok()
                     .map(|pull| pull.head),
-                Ok(BossHub::NoAccount(why)) => {
-                    return Job::Answered {
-                        step,
-                        reviewer: chosen.name,
-                        round,
-                        head: None,
-                        answer: Err(why),
-                    };
-                }
+                Ok(BossHub::NoAccount(why)) => return unasked(None, Err(why)),
                 Err(_) => None,
             };
         }
         let head = ask.head.clone();
-        let known = (head.as_deref()).and_then(|head| before.iter().rfind(|old| old.is_of(head)));
-        let answer = if let Some(record) = known {
-            Ok(record.answer.clone())
-        } else if let Err(cant) = agent.can_review(&chosen.id, &ask.host, &ask.repo) {
-            // Since it was picked, its account was paused, say, or its owner stopped its reviews.
-            Err(cant.sentence())
-        } else {
-            ask.since = before.last().and_then(|record| record.answer.head.clone());
-            // Kept whether or not the merge waits for it: its owner may turn that on later.
-            let keeps = head.clone().map(|head| {
-                let (name, says_taken) = (chosen.name.clone(), chosen.info.says_taken);
-                let kept = ReviewRecords::of(&profile);
-                let asked = kept.wait(&pull.url, &head, now_ms(), |wait| {
-                    wait.why = None;
-                    if !wait.reviewers.contains(&name) {
-                        wait.reviewers.push(name.clone());
-                    }
-                    // An older one never says that it took it.
-                    if !says_taken {
-                        wait.take(&name, now_ms());
-                    }
-                });
-                if let Err(error) = asked {
-                    unkept(&pull, &error);
-                }
-                (kept, pull, head, name)
-            });
-            let taken = Box::new(move || {
-                let Some((kept, pull, head, name)) = keeps else {
-                    return;
-                };
-                let took = kept.took(&pull.url, &head, &name, now_ms());
-                if let Err(error) = took {
-                    unkept(&pull, &error);
-                }
-            });
-            agent
-                .request_review(chosen.id, ask, REVIEW_WAIT + Duration::from_secs(60), taken)
-                .await
-                .map_err(|e| format!("{e:#}"))
+        let known = |asks_copilot: bool| {
+            let head = head.as_deref()?;
+            let record = before.iter().rfind(|old| old.settles(head, asks_copilot))?;
+            Some(record.answer.clone())
         };
+        if let Some(answer) = known(false) {
+            return unasked(head.clone(), Ok(answer));
+        }
+        let offer = match agent.can_review(&chosen.id, &ask.host, &ask.repo) {
+            Ok(can) => can.offer,
+            // Since it was picked, its account was paused, say, or its owner stopped its reviews.
+            Err(cant) => return unasked(head.clone(), Err(cant.sentence())),
+        };
+        if offer.asks_copilot()
+            && let Some(answer) = known(true)
+        {
+            return unasked(head.clone(), Ok(answer));
+        }
+        if let Some(now) = (head.as_deref()).and_then(|head| pending_review(&offer, head)) {
+            asked.lock().unwrap().insert(chosen.name.clone(), now);
+        }
+        // What an earlier one left out is reviewed with the rest.
+        let last = before.iter().rfind(|record| record.is_whole());
+        ask.since = last.and_then(|record| record.answer.head.clone());
+        // Kept whether or not the merge waits for it: its owner may turn that on later. No merge
+        // waits for the review of the agent that did the work.
+        let keeps = head.clone().filter(|_| !by_worker).map(|head| {
+            let name = chosen.name.clone();
+            let kept = ReviewRecords::of(&profile);
+            let asked = kept.wait(&pull.url, &head, now_ms(), |wait| {
+                wait.why = None;
+                if !wait.reviewers.contains(&name) {
+                    wait.reviewers.push(name.clone());
+                }
+                // An older one never says that it took it.
+                if !offer.says_taken {
+                    wait.take(&name, now_ms());
+                }
+            });
+            if let Err(error) = asked {
+                unkept(&pull, &error);
+            }
+            (kept, pull, head, name)
+        });
+        let taken = Box::new(move || {
+            let Some((kept, pull, head, name)) = keeps else {
+                return;
+            };
+            let took = kept.took(&pull.url, &head, &name, now_ms());
+            if let Err(error) = took {
+                unkept(&pull, &error);
+            }
+        });
+        let answer = agent
+            .request_review(chosen.id, ask, REVIEW_WAIT + Duration::from_secs(60), taken)
+            .await
+            .map_err(|e| format!("{e:#}"));
         Job::Answered {
             step,
             reviewer: chosen.name,
             round,
             head,
+            offer: Some(Box::new(offer)),
             answer,
         }
     });
 }
 
-/// Waits until `peer` is back and can review `host`/`slug` again: what it offers, or why it
-/// can't though it is connected. None once the step is no longer followed.
+/// Waits until `reviewer` is back and can review `host`/`slug` again: what it offers, or why it
+/// can't though it is connected, is no longer on the allowlist or was away for `limit`. None
+/// once the step is no longer followed.
 async fn until_back(
     agent: &Agent,
     followed: Weak<()>,
-    peer: &EndpointId,
+    reviewer: &Chosen,
     host: &str,
     slug: &str,
+    limit: Duration,
 ) -> Option<Result<Box<ReviewerInfo>, String>> {
+    let (peer, name) = (&reviewer.id, &reviewer.name);
+    let mut away = Instant::now();
     let mut back: Option<Instant> = None;
     while followed.strong_count() > 0 {
+        if agent.trusted().get(peer).is_none() {
+            return Some(Err(format!("{name} is no longer on the allowlist")));
+        }
+        if agent.reaches(peer) {
+            away = Instant::now();
+        } else if away.elapsed() >= limit {
+            return Some(Err(format!(
+                "{name} wasn't connected for {}",
+                crate::pulls::duration_words(limit)
+            )));
+        }
         match agent.can_review(peer, host, slug) {
             Ok(can) => return Some(Ok(Box::new(can.offer))),
             Err(_) if !agent.reaches(peer) => back = None,
@@ -1386,7 +1628,9 @@ impl PrepareJob {
             // GitHub shows the review as requested from its account; the peer's review
             // comes either way. It takes no request for the pull request's author, and one for a
             // head the peer reviewed, as after a restart, would ask for that review again.
-            let reviewed = |old: &ReviewRecord| old.peer == chosen.id && old.is_of(&head);
+            let reviewed = |old: &ReviewRecord| {
+                old.peer == chosen.id && old.settles(&head, chosen.info.asks_copilot())
+            };
             if is_author(author.as_deref(), &chosen.info.login) || self.records.iter().any(reviewed)
             {
                 continue;
@@ -1795,19 +2039,10 @@ mod tests {
         let profile = Profile::open_in(dir.path(), "boss").unwrap();
         let (boss, [(ada, adas), (carol, carols)]) = reviewers(dir.path(), |_, _| ()).await;
         connect(&boss, &[&carol]).await;
-        let reviewed = [(&ada, "ada"), (&carol, "carol")].map(|(agent, name)| ReviewRecord {
-            pull: "https://github.com/acme/app/pull/7".into(),
-            peer: agent.id(),
-            name: name.into(),
-            offer: None,
-            by_author: false,
-            answer: ReviewAnswer {
-                outcome: ReviewOutcome::Commented,
-                head: Some("first".into()),
-                checks_fixes: true,
-                ..ReviewAnswer::default()
-            },
-        });
+        let reviewed = [
+            reviewed(&ada, "ada", "first"),
+            reviewed(&carol, "carol", "first"),
+        ];
         let mut all = PeerReviews::default();
         let reviews = picked([&ada, &carol], reviewed.into());
         all.steps.insert("ship".into(), reviews);
@@ -1831,6 +2066,337 @@ mod tests {
         let of_ada = (all.steps["ship"].lines.iter()).find(|line| line.peer == "ada");
         assert_eq!(of_ada.unwrap().state, PeerReviewState::Away);
         all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// A review of `head` by `agent`, called `name`, that left threads to check.
+    fn reviewed(agent: &Agent, name: &str, head: &str) -> ReviewRecord {
+        ReviewRecord {
+            pull: "https://github.com/acme/app/pull/7".into(),
+            peer: agent.id(),
+            name: name.into(),
+            offer: None,
+            by_author: false,
+            by_worker: false,
+            answer: ReviewAnswer {
+                outcome: ReviewOutcome::Commented,
+                head: Some(head.into()),
+                checks_fixes: true,
+                ..ReviewAnswer::default()
+            },
+        }
+    }
+
+    /// Ends the boss's wait for ada, who isn't connected and owes the check of a fix on a new
+    /// head: after `limit`, or as she is taken off the allowlist when there is none. Why it
+    /// ended, as the card says, once the check won't come: the step's worker then leaves ada's
+    /// thread to a person.
+    async fn ends_the_wait(limit: Option<Duration>) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, adas), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        let mut all = PeerReviews::default();
+        let mut reviews = picked([&ada, &carol], vec![reviewed(&ada, "ada", "first")]);
+        let [check, _] = checks("second");
+        reviews.awaited = vec![check.clone()];
+        reviews.away_limit = limit.unwrap_or(AWAY_LIMIT);
+        ask_awaited(&mut all.jobs, &boss, &profile, "ship", &mut reviews);
+        let away = reviews.lines[0].state == PeerReviewState::Away;
+        assert!(away && !reviews.is_over(&check), "it waits for her first");
+        all.steps.insert("ship".into(), reviews);
+        let ctx = RunContext {
+            owner_profile: Some(profile),
+            ..RunContext::default()
+        };
+        if limit.is_none() {
+            let still = tokio::time::timeout(Duration::from_secs(3), all.jobs.join_next());
+            assert!(still.await.is_err(), "it goes on waiting");
+            boss.remove_trusted("ada");
+        }
+        while !all.steps["ship"].is_over(&check) {
+            let ended = tokio::time::timeout(Duration::from_secs(20), all.jobs.join_next());
+            let job = ended.await.expect("the wait ends").unwrap().unwrap();
+            all.complete(&boss, &ctx, &mut BTreeMap::new(), job);
+        }
+        let reviews = &all.steps["ship"];
+        let line = reviews.lines.iter().find(|line| line.peer == "ada");
+        let line = line.unwrap().clone();
+        assert_eq!(line.state, PeerReviewState::Failed);
+        let ended = &reviews.checkers()[0].ended;
+        assert!(ended.contains(&"second".to_owned()), "its worker is told");
+        assert!(adas.0.lock().unwrap().is_empty());
+        all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+        line.error.unwrap()
+    }
+
+    /// Issue #4770: a reviewer taken off the allowlist while the boss waits for it to check a fix
+    /// is waited for no longer, so its step doesn't wait for good.
+    #[tokio::test]
+    async fn the_wait_for_a_reviewer_ends_once_it_is_off_the_allowlist() {
+        assert_eq!(
+            ends_the_wait(None).await,
+            "ada is no longer on the allowlist"
+        );
+    }
+
+    /// Issue #4770: a reviewer that stays away is waited for only so long.
+    #[tokio::test]
+    async fn the_wait_for_a_reviewer_that_stays_away_has_a_limit() {
+        let why = ends_the_wait(Some(Duration::from_secs(1))).await;
+        assert!(why.starts_with("ada wasn't connected for "), "{why}");
+    }
+
+    /// Issue #4770: ada did the work, and no one else reviews it. Her review is posted, but the
+    /// merge goes on waiting for another's, and the card says why.
+    #[tokio::test]
+    async fn the_review_of_the_agent_that_did_the_work_doesnt_end_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, adas), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        connect(&boss, &[&ada]).await;
+        let mut all = PeerReviews::default();
+        let mut reviews = picked([&ada, &carol], Vec::new());
+        reviews.workers = vec!["ada".into()];
+        let (owed, url) = (checks("abc123"), reviews.pull.url.clone());
+        ask_all(
+            &mut all.jobs,
+            &boss,
+            &profile,
+            "ship",
+            &mut reviews,
+            0,
+            Some(&owed[..1]),
+        );
+        all.steps.insert("ship".into(), reviews);
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            ..RunContext::default()
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(20), all.jobs.join_next());
+        let job = answered.await.expect("her review").unwrap().unwrap();
+        all.complete(&boss, &ctx, &mut BTreeMap::new(), job);
+        assert_eq!(*adas.0.lock().unwrap(), ["abc123"]);
+        let records = ReviewRecords::of(&profile);
+        let kept = records.of_pull(Side::Asked, &url).unwrap();
+        assert!(kept[0].by_worker && !kept[0].reviewed("abc123"));
+        assert_eq!(
+            records.current_wait(&url).unwrap(),
+            None,
+            "the limit doesn't count from her taking it"
+        );
+        assert_eq!(
+            all.steps["ship"].no_reviewer("abc123", &[]).as_deref(),
+            Some("only the agent that did the work can review it")
+        );
+        all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4770: while ada's first review runs, the step's worker is told of it, as its
+    /// threads may be on GitHub before the boss has the answer. One that fails is told of no more.
+    #[tokio::test]
+    async fn the_worker_is_told_of_a_first_review_while_it_runs_and_not_once_it_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        connect(&boss, &[&ada, &carol]).await;
+        let mut all = PeerReviews::default();
+        let mut reviews = picked([&ada, &carol], Vec::new());
+        let owed = checks("first");
+        let only = Some(&owed[..1]);
+        ask_all(
+            &mut all.jobs,
+            &boss,
+            &profile,
+            "ship",
+            &mut reviews,
+            0,
+            only,
+        );
+        let offer = reviews.prepared.as_ref().unwrap().reviewers[0].info.clone();
+        all.steps.insert("ship".into(), reviews);
+        let told = |all: &mut PeerReviews| {
+            all.tell(&boss, "ship", "carol", 1);
+            all.steps["ship"].told.as_ref().unwrap().checkers.clone()
+        };
+        let running = told(&mut all);
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].peer, "ada");
+        assert!(running[0].reviews.is_empty());
+        let pending = PendingReview {
+            login: "octocat".into(),
+            head: "first".into(),
+        };
+        assert_eq!(running[0].pending, Some(pending));
+
+        let ctx = RunContext {
+            owner_profile: Some(profile),
+            ..RunContext::default()
+        };
+        let failed = Job::Answered {
+            step: "ship".into(),
+            reviewer: "ada".into(),
+            round: 0,
+            head: Some("first".into()),
+            offer: Some(Box::new(offer)),
+            answer: Err("its engine stopped".into()),
+        };
+        all.complete(&boss, &ctx, &mut BTreeMap::new(), failed);
+        assert_eq!(told(&mut all), Vec::new());
+        all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4770: ada's account changed after the boss checked the one she offered. A review
+    /// with another one isn't kept, so it opens no merge, and the card says why. One with the
+    /// account she offered as she was asked is, whichever she offered when she was picked.
+    #[tokio::test]
+    async fn a_review_with_another_account_than_the_reviewer_offered_doesnt_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            ..RunContext::default()
+        };
+        for (offered, by, counts) in [
+            ("octocat", "mallory", false),
+            ("mallory", "octocat", false),
+            ("ada-bot", "Ada-Bot", true),
+        ] {
+            let mut all = PeerReviews::default();
+            let mut reviews = picked([&ada, &carol], Vec::new());
+            let chosen = &reviews.prepared.as_ref().unwrap().reviewers[0];
+            let mut offer = chosen.info.clone();
+            offer.login = offered.into();
+            reviews.track.asking(1);
+            reviews.lines.push(PeerReviewLine {
+                peer: "ada".into(),
+                state: PeerReviewState::Reviewing,
+                engine: String::new(),
+                model: None,
+                since_ms: 0,
+                url: None,
+                round: 0,
+                error: None,
+                findings: 0,
+            });
+            all.steps.insert("ship".into(), reviews);
+            let answered = Job::Answered {
+                step: "ship".into(),
+                reviewer: "ada".into(),
+                round: 0,
+                head: Some("first".into()),
+                offer: Some(Box::new(offer)),
+                answer: Ok(ReviewAnswer {
+                    outcome: ReviewOutcome::Commented,
+                    login: Some(by.into()),
+                    ..ReviewAnswer::default()
+                }),
+            };
+            all.complete(&boss, &ctx, &mut BTreeMap::new(), answered);
+            let reviews = &all.steps["ship"];
+            let reviewed = reviews.records.iter().any(|r| r.reviewed("first"));
+            assert_eq!(reviewed, counts, "offered {offered}, reviewed as {by}");
+            let why = (!counts)
+                .then(|| format!("it reviewed as {by}, not as {offered}, the account it offered"));
+            assert_eq!(reviews.lines[0].error, why);
+            all.finish().await;
+        }
+        let kept = ReviewRecords::of(&profile)
+            .of_pull(Side::Asked, "https://github.com/acme/app/pull/7")
+            .unwrap();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4770: ada only asked Copilot for a review of a head, and reviews with a skill since.
+    /// She is asked about that head again, and carol, who reviewed it, isn't.
+    #[tokio::test]
+    async fn a_reviewer_that_changed_from_copilot_to_a_skill_is_asked_about_the_head_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, adas), (carol, carols)]) = reviewers(dir.path(), |_, _| ()).await;
+        connect(&boss, &[&ada, &carol]).await;
+        let mut requested = reviewed(&ada, "ada", "first");
+        requested.answer.outcome = ReviewOutcome::CopilotRequested;
+        requested.answer.checks_fixes = false;
+        let records = vec![requested, reviewed(&carol, "carol", "first")];
+        let mut all = PeerReviews::default();
+        let mut reviews = picked([&ada, &carol], records);
+        reviews.prepared.as_mut().unwrap().reviewers[0].info.engine = "copilot-review".into();
+        reviews.awaited = checks("first").into();
+        let [of_ada, _] = checks("first");
+        assert!(reviews.is_over(&of_ada), "while she only asks Copilot");
+        ask_awaited(&mut all.jobs, &boss, &profile, "ship", &mut reviews);
+        all.steps.insert("ship".into(), reviews);
+        let ctx = RunContext {
+            owner_profile: Some(profile),
+            ..RunContext::default()
+        };
+        let answered = tokio::time::timeout(Duration::from_secs(20), all.jobs.join_next());
+        let job = answered.await.expect("her review").unwrap().unwrap();
+        all.complete(&boss, &ctx, &mut BTreeMap::new(), job);
+        assert_eq!(*adas.0.lock().unwrap(), ["first"]);
+        assert!(carols.0.lock().unwrap().is_empty());
+        let mut of_ada = all.steps["ship"].of(&ada.id()).into_iter();
+        assert!(of_ada.any(|record| record.reviewed("first")));
+        assert!(all.jobs.is_empty(), "she is asked once");
+        all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4770: ada was asked and her connection dropped before she took the request. She
+    /// isn't among those that may still review the head, so the limit counts from the ask, and
+    /// the card says that she isn't connected. One that took it, or is connected, still may.
+    #[tokio::test]
+    async fn a_reviewer_gone_before_it_took_the_request_doesnt_hold_up_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        connect(&boss, &[&carol]).await;
+        let mut reviews = picked([&ada, &carol], Vec::new());
+        let line = |peer: &str| PeerReviewLine {
+            peer: peer.into(),
+            state: PeerReviewState::Reviewing,
+            engine: String::new(),
+            model: None,
+            since_ms: 0,
+            url: None,
+            round: 0,
+            error: None,
+            findings: 0,
+        };
+        reviews.lines = vec![line("ada")];
+        let mut wait: HeadWait = serde_json::from_value(serde_json::json!({
+            "pull": reviews.pull.url, "head": "first", "asked_ms": 1,
+        }))
+        .unwrap();
+        let ada_only = vec!["ada".to_owned()];
+        let (pending, gone) = reviews.still_asked(&boss, &wait);
+        assert_eq!((pending, &gone), (Vec::new(), &ada_only));
+        assert_eq!(
+            reviews.no_reviewer("first", &gone).as_deref(),
+            Some("ada isn't connected")
+        );
+        wait.take("ada", 2);
+        assert_eq!(reviews.still_asked(&boss, &wait), (ada_only, Vec::new()));
+        wait.taken = None;
+        reviews.lines = vec![line("ada"), line("carol")];
+        let (pending, gone) = reviews.still_asked(&boss, &wait);
+        assert_eq!((pending, gone), (vec!["carol".into()], vec!["ada".into()]));
         for agent in [ada, carol, boss] {
             agent.shutdown().await;
         }

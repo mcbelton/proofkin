@@ -228,6 +228,8 @@ pub(crate) mod tests {
             outcome,
             url: Some("https://github.com/acme/app/pull/7#pullrequestreview-1".into()),
             findings: 1,
+            unthreaded: Some(0),
+            unread: Vec::new(),
             head: Some("abc123".into()),
             engine: "skill:code-review".into(),
             model: Some("claude-opus-5.5".into()),

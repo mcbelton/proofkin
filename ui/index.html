@@ -5161,12 +5161,12 @@
       <h2 id="repo-review-h">Change worker reviews</h2>
       <div class="field">
         <label class="check"><input type="checkbox" id="repo-review-on" aria-describedby="repo-review-on-hint"><span>Merge only after a worker reviewed the head</span></label>
-        <span class="muted small" id="repo-review-on-hint">The head is the pull request's latest commit: after a new push, a worker reviews it again before the boss merges.</span>
+        <span class="muted small" id="repo-review-on-hint">The head is the pull request's latest commit: after a new push, a worker reviews it again before the boss merges. A review by an agent that did the work doesn't count.</span>
       </div>
       <div class="field" id="repo-review-limit-field" hidden>
         <label for="repo-review-limit">Limit in minutes</label>
         <input id="repo-review-limit" type="number" min="1" step="1" inputmode="numeric" autocomplete="off" aria-describedby="repo-review-limit-hint">
-        <span class="muted small" id="repo-review-limit-hint">How long a merge waits for the review. After that, the boss merges without one and the pull request's card says so. An open review thread still holds the merge.</span>
+        <span class="muted small" id="repo-review-limit-hint">How long a merge waits for the review. After that, the boss merges without one and the pull request's card says so. An open review thread still holds the merge, and so do requested changes that have no thread.</span>
       </div>
       <p class="form-error" id="repo-review-error" role="alert"></p>
       <div class="dialog-actions">

@@ -581,8 +581,21 @@ ship after ok pr @alice:shop
   for each finding (review threads) and `COMMENT` or `REQUEST_CHANGES`, never `APPROVE`.
   GitHub takes comments only on lines the pull request's diff shows, so a finding on another
   line goes on the nearest one shown and starts with `About line 90:`. A request for changes
-  that names no line opens one thread with the review's summary. So each problem has a thread,
-  which a round answers and which holds the merge.
+  that names no line opens one thread with the review's summary. A round answers each thread,
+  and the thread holds the merge.
+
+  A problem has no thread when the diff shows no line to comment on (only deleted, renamed or
+  binary files), or when GitHub refuses the comments (422). It is then in the review's text.
+  The peer tells the boss how many changes it requested without a thread, and a merge that
+  [waits for a worker's review](#merge-only-after-a-workers-review) is held for them. When
+  posting fails for a moment (a 502, a rate limit, a timeout), the peer tries again with the
+  comments, after it looked whether GitHub took the review after all.
+
+  A peer reads up to 120,000 characters of a diff. Of a longer one it reads whole files up to
+  that size, and the review names the files it didn't read, as does the card. Its findings are
+  posted all the same, but it isn't a review of the head: a merge that waits for one goes on
+  waiting, and the next review reads the whole diff again.
+
   The peer answers the boss with the outcome and the review's link, and its feed and audit log
   record the review.
 
@@ -614,17 +627,24 @@ ship after ok pr @alice:shop
   <a id="the-reviewer-checks-the-fix"></a>**The reviewer checks the fix.** When a round
   answers a peer reviewer's finding as fixed, it replies in the thread but doesn't resolve it.
   The peer that opened the thread checks the fix on the new head:
+  - that holds for the threads of a review that still runs, too: the boss tells the step's peer of
+    it before it has the review's answer;
+  - only a reply by the pull request's author starts the check, not a copy of it by anyone else;
+  - it posts what else it found first. If that fails, its threads stay as they are;
   - if the fix is right, the peer resolves its thread;
   - if not, it replies `Not fixed yet:` with what is still missing, and the next round answers
     that. It writes only in threads its own reviews opened, never in another reviewer's or a
     person's;
   - the check is also its review of that head. It reads what changed in the pull request since
-    the head it reviewed last, not all of it again, and the request names both heads. If GitHub
-    can't compare the two, it reads the whole diff;
+    the head it reviewed last, files renamed or put back as they were included, not all of it
+    again, and the request names both heads. If GitHub can't compare the two, it reads the whole
+    diff;
   - each head is asked about once, also after the boss restarts;
   - meanwhile the thread stays open and the step waits, e.g. `belton-devbox to check the fix on
     1a2b3c4`. If the peer isn't connected, the card says so, and the boss asks it once it is
     back. Meanwhile it asks the step's other reviewers as usual;
+  - the boss waits up to 30 minutes for a peer that isn't connected, and no longer for one taken
+    off the allowlist. The card then says why, and the thread stays open for a person;
   - if the check fails, or the peer can't review any more, a thread already answered stays open
     for a person.
 
@@ -711,7 +731,17 @@ ship after ok pr @alice:shop
   a peer that [reviews the repository](#peers-that-review) has reviewed its current head:
   - a review of an earlier head doesn't count, not even after a push that only merges the base
     branch in. For a new head, the peer reviews what changed since the head it reviewed last;
-  - nor does GitHub's Copilot code review, which a peer with the `copilot-review` engine asks for;
+  - nor does GitHub's Copilot code review, which a peer with the `copilot-review` engine asks for.
+    Once its owner gives it another engine, the boss asks it about the same head again;
+  - nor does a review posted with another account than the one the peer offered when it was asked;
+  - nor does a review by an agent that did the work, in this step or an earlier one whose work
+    the pull request has. It is posted, but the merge waits as when no peer can review, and the
+    card says `only the agent that did the work can review it`;
+  - nor does a review that read only a part of a long diff;
+  - a review that requests a change without a review thread holds the merge of that head, past
+    the limit too. The card says so with the review's link, and the merge waits for a new head or
+    for you to merge. A reviewer on an earlier version doesn't say which changes have a thread, so
+    any changes it requests hold the merge the same way;
   - the card says whom it waits for, e.g. `ready but for a review; waiting for ada's review of
     this head`, or why no peer can review it. While it has no reviewer to ask, the boss looks for
     one again every 30 seconds. One that failed or refused isn't asked about that head again
@@ -719,12 +749,17 @@ ship after ok pr @alice:shop
     the limit or a new head;
   - the wait has a limit, 60 minutes unless you set another with `--limit`. It counts from when
     the peer takes the request, not from when the boss asks, so a request that waits for a busy
-    peer doesn't use it up. While no peer can take the request, it counts from the ask. It starts
-    again for each new head;
+    peer doesn't use it up. While no peer can take the request, as when the one asked lost its
+    connection before it took it, the limit counts from the ask. It starts again for each new
+    head;
   - at the limit the boss goes on, and the card says so and why, e.g. `the boss went on without a
     worker's review of this head: ada took it and posted none in 60 minutes`;
   - the limit ends only the wait for the review. While a review thread from someone with write
-    access is unresolved, the boss doesn't merge, and checks again on a later pass;
+    access is unresolved, or one a worker's review opened, whatever its account may do, the boss
+    doesn't merge, and checks again on a later pass;
+  - in the [merge queue](plans.md#the-merge-queue), a pull request that waits for a review lets
+    the others go first. It keeps its turn only while a worker reviews the head that the queue's
+    own update of its branch made, so that it isn't put behind again and again;
   - the wait and its start survive a restart of the boss;
   - the review never replaces an approval the branch's rules need, and sign-offs, merge holds and
     `merge=owner` work as they do without it.
@@ -735,7 +770,10 @@ ship after ok pr @alice:shop
 
   A step with `reviewers=none`, or in Azure Repos, asks no peer, so its merge waits for the whole
   limit. A reviewer on an earlier version doesn't say when it takes a request, so for one the
-  limit counts from the ask. The web UI's API is `GET`/`PUT
+  limit counts from the ask. Nor does it say when it read only a part of a long diff, so that
+  review counts. The boss's profile keeps the
+  setting in `merge-after-review.json`, a file of its own, so an older version that changes other
+  settings of the repository leaves it on. The web UI's API is `GET`/`PUT
   /api/repos/{name}/merge-after-review` with `{"merge_after_peer_review": true,
   "peer_review_limit_minutes": 60}`; a field left out stays as it was. Each repository in `GET
   /api/repo-accounts` that has the setting carries both fields. Tests:
@@ -748,6 +786,10 @@ ship after ok pr @alice:shop
   `pull_reviews::the_review_limit_counts_from_the_ask_while_no_reviewer_can_take_it`,
   `pull_reviews::a_repository_sets_how_long_its_merges_wait_for_a_review`,
   `pull_reviews::an_open_thread_holds_the_merge_after_the_review_limit`,
+  `pull_reviews::a_reviewers_thread_holds_the_merge_also_when_its_account_cant_write`,
+  `lib::plan::review_wait::*`,
+  `lib::plan::merges::a_pull_request_keeps_its_turn_while_the_queues_own_update_of_it_is_reviewed`,
+  `lib::repo_settings::a_repositorys_file_an_older_version_wrote_leaves_the_review_setting_on`,
   `pull_reviews::without_the_setting_a_merge_doesnt_wait_for_a_review` and
   `ui::merging_after_a_review_round_trips_between_the_web_ui_and_the_cli`.
 - **Peers that approve.** Where a repository requires approving reviews (a count, code

@@ -446,7 +446,7 @@ function renderRepoReviews() {
   const focused = box.contains(document.activeElement) ? document.activeElement.getAttribute("aria-label") : null;
   box.replaceChildren(
     el("h4", { class: "merge-holds-h", id: "repo-reviews-h", text: "Worker reviews before merging" }),
-    el("p", { class: "muted small", id: "repo-reviews-hint", text: "Off by default, for each repository. On: the boss merges a pull request only after a worker reviewed its head, which is its latest commit. The Peers card's Details say which peers can review each repository's pull requests." }),
+    el("p", { class: "muted small", id: "repo-reviews-hint", text: "Off by default, for each repository. On: the boss merges a pull request only after a worker that didn't do the work reviewed its head, which is its latest commit. The Peers card's Details say which peers can review each repository's pull requests." }),
     el("ul", { class: "repo-settings-rows", role: "list", "aria-labelledby": "repo-reviews-h", "aria-describedby": "repo-reviews-hint" }, ...rows.map((row) =>
       el("li", { class: "repo-settings-row", "data-repo": row.repo },
         repoSettingsName(row), " ",

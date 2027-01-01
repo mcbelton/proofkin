@@ -18,7 +18,7 @@ use crate::protocol::{
     ThreadOpener,
 };
 use crate::pulls::maintenance::{KeptRound, RetryRound};
-use crate::pulls::peer_review::{FixChecker, PostedReview, ReviewHub};
+use crate::pulls::peer_review::{FixChecker, PendingReview, PostedReview, ReviewHub};
 use crate::tracker::{Api, GhApi, Reply};
 
 pub(crate) const MAX_ROUNDS: usize = 3;
@@ -731,12 +731,19 @@ impl ReviewThread {
             .is_some_and(|writers| !writers.is_empty())
     }
 
-    /// The peer of `checkers` that opened it and still owes its check on `head`.
+    /// The peer of `checkers` that opened it and still owes its check on `head`. One whose review
+    /// runs may have opened it before the boss has its answer: it then checks a later head's fix.
     fn checker<'a>(&self, checkers: &'a [FixChecker], head: &str) -> Option<&'a str> {
         let first = self.comments.first()?;
+        let pending = |checker: &FixChecker| {
+            (checker.pending.as_ref())
+                .is_some_and(|of| !of.head.eq_ignore_ascii_case(head) && first.may_come_with(of))
+        };
         checkers
             .iter()
-            .find(|checker| checker.owes(head) && first.came_with(&checker.reviews))
+            .find(|checker| {
+                checker.owes(head) && (first.came_with(&checker.reviews) || pending(checker))
+            })
             .map(|checker| checker.peer.as_str())
     }
 
@@ -1199,6 +1206,16 @@ impl ReviewComment {
         })
     }
 
+    /// Whether the review `pending`, whose answer the boss doesn't have yet, may have made it:
+    /// that account's review comment on that head.
+    fn may_come_with(&self, pending: &PendingReview) -> bool {
+        self.pull_request_review.is_some()
+            && (self.author.as_ref())
+                .is_some_and(|author| author.login.eq_ignore_ascii_case(&pending.login))
+            && (self.original_commit())
+                .is_some_and(|commit| commit.eq_ignore_ascii_case(&pending.head))
+    }
+
     /// Whether it is marked as Proofkin's reply by an account that `writes` says can write to
     /// the repository: anyone else can copy the marker.
     fn own_reply(&self, writes: impl Fn(&str) -> bool) -> bool {
@@ -1400,6 +1417,37 @@ pub(crate) async fn open_thread_count(creds: &GithubCredentials, id: &str) -> Re
         cursor = threads.page_info.next(cursor.as_deref())?;
         if cursor.is_none() {
             return Ok(open);
+        }
+    }
+}
+
+/// Where an unresolved review thread that one of the reviews in `posted` opened is, by its link
+/// or its file, whatever its account may do on the repository (#4770).
+pub(crate) async fn open_thread_of(
+    creds: &GithubCredentials,
+    id: &str,
+    posted: &[PostedReview],
+) -> Result<Option<String>> {
+    if posted.is_empty() {
+        return Ok(None);
+    }
+    let api = GhApi::new(creds.clone());
+    let mut cursor = None;
+    loop {
+        let threads: Page<ThreadNode> =
+            page(&api, id, cursor.as_deref(), THREADS, "reviewThreads").await?;
+        for thread in threads.nodes.into_iter().filter(|t| !t.is_resolved) {
+            let first =
+                thread.comments.nodes.into_iter().next().context(
+                    "GitHub didn't report the first comment in an unresolved review thread",
+                )?;
+            if first.came_with(posted) {
+                return Ok(Some(first.url.unwrap_or(thread.path)));
+            }
+        }
+        cursor = threads.page_info.next(cursor.as_deref())?;
+        if cursor.is_none() {
+            return Ok(None);
         }
     }
 }
@@ -2064,13 +2112,18 @@ pub(super) struct FixedThread {
     pub(super) reply: String,
 }
 
-/// The [`FixedThread`]s of pull request `id`, as `hub`'s account reads them: those the reviews in
-/// `own` opened, never another reviewer's or a person's.
+/// The [`FixedThread`]s of pull request `id`, which `author` opened, as `hub`'s account reads
+/// them: those the reviews in `own` opened, never another reviewer's or a person's, and that
+/// `author` says are fixed. Anyone else can copy a round's reply.
 pub(super) async fn threads_to_check(
     hub: &dyn ReviewHub,
     id: &str,
     own: &[PostedReview],
+    author: &str,
 ) -> Result<Vec<FixedThread>> {
+    let by_author = |reply: &ReviewComment| {
+        (reply.author.as_ref()).is_some_and(|by| by.login.eq_ignore_ascii_case(author))
+    };
     let mut found = Vec::new();
     let mut cursor = None;
     loop {
@@ -2089,7 +2142,8 @@ pub(super) async fn threads_to_check(
                 comments.extend(more.nodes);
                 after = more.page_info.next(Some(previous))?;
             }
-            let Some(reply) = comments.last().filter(|last| last.says_fixed()) else {
+            let last = comments.last();
+            let Some(reply) = last.filter(|last| last.says_fixed() && by_author(last)) else {
                 continue;
             };
             let mut text = format!("On this code:\n{}\n", comments[0].diff_hunk);
@@ -3763,6 +3817,42 @@ mod tests {
                 .map(|login| comment(*login, "Please change this."))
                 .collect(),
             ..thread(id)
+        }
+    }
+
+    /// Issue #4770: a thread that ada's running review opened is hers to check on a later head,
+    /// before the boss has her answer. Another account's thread, one on another head, and one
+    /// answered on the head she reviews now aren't.
+    #[test]
+    fn a_running_reviews_thread_is_left_to_its_reviewer_before_the_boss_has_the_answer() {
+        let checker = |ended: &[&str]| {
+            [FixChecker {
+                peer: "ada".into(),
+                reviews: Vec::new(),
+                ended: ended.iter().map(|head| (*head).to_owned()).collect(),
+                pending: Some(PendingReview {
+                    login: "writer".into(),
+                    head: "first".into(),
+                }),
+            }]
+        };
+        let opened = |by: &str, on: &str| {
+            let mut first = comment(Some(by), "It panics.");
+            first.original_commit = Some(CommitId { oid: on.into() });
+            first.pull_request_review = Some(ReviewLink {
+                url: "https://github.com/acme/app/pull/7#pullrequestreview-5".into(),
+            });
+            ReviewThread {
+                comments: vec![first],
+                ..thread("T1")
+            }
+        };
+        let hers = opened("Writer", "first");
+        assert_eq!(hers.checker(&checker(&[]), "second"), Some("ada"));
+        assert_eq!(hers.checker(&checker(&[]), "first"), None);
+        assert_eq!(hers.checker(&checker(&["second"]), "second"), None);
+        for other in [opened("maintainer", "first"), opened("writer", "older")] {
+            assert_eq!(other.checker(&checker(&[]), "second"), None);
         }
     }
 

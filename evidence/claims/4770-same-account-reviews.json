@@ -23,7 +23,7 @@
     {
       "id": "PEER-REVIEW-THREADS-4770",
       "area": "pull-requests",
-      "claim": "Each problem a peer's review finds opens a review thread, which the step's rounds answer and which holds the merge, also where the reviewer signs in with the pull request author's account and can request no changes on GitHub. GitHub refuses a whole review for a comment on a line the pull request's diff doesn't show, so a finding on one goes on the nearest line shown and says which line it is about, and a request for changes with no finding opens a thread with the review's summary.",
+      "claim": "A problem a peer's review finds opens a review thread wherever the pull request's diff shows a line to comment on and GitHub takes the comment. The step's rounds answer the thread and it holds the merge, also where the reviewer signs in with the pull request author's account and can request no changes on GitHub. GitHub refuses a whole review for a comment on a line the diff doesn't show, so a finding on one goes on the nearest line shown and says which line it is about, and a request for changes with no finding opens a thread with the review's summary. A problem without a thread is in the review's text, and the reviewer tells the boss how many there are.",
       "tests": [
         "lib::pulls::peer_review::a_finding_off_the_diff_and_a_request_for_changes_without_one_open_threads",
         "lib::pulls::review_lines::a_comment_goes_on_the_nearest_line_the_diff_shows"

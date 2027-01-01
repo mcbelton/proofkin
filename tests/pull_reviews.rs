@@ -30614,6 +30614,31 @@ fn the_boss_merges_once_the_review_is_in_and_its_threads_are_resolved() {
     );
 }
 
+/// Issue #4770: ada's account can't write to the repository, so her thread isn't one of a
+/// maintainer's. It holds the merge all the same, as the boss's record says that her review
+/// opened it, until it is resolved.
+#[test]
+fn a_reviewers_thread_holds_the_merge_also_when_its_account_cant_write() {
+    with_fake_gh(
+        "a_reviewers_thread_holds_the_merge_also_when_its_account_cant_write",
+        async |gh| {
+            let answers = vec![asks_for_changes()];
+            let mut plan = FixPlan::start_merging(gh, AFTER_REVIEW, answers).await;
+            let signed = plan.f.signed.clone();
+            plan.f.state["permissions"]["writer"] = json!("read");
+            plan.f.state["hideReviews"] = json!("worker");
+            plan.f.save();
+            plan.let_review();
+            plan.run.says("a worker's review thread is open").await;
+            plan.stays_unmerged().await;
+
+            plan.f.state["hideReviews"] = json!(true);
+            plan.f.save();
+            plan.merges(&signed).await;
+        },
+    );
+}
+
 /// Issue #4770: a new head needs a review of its own. A review of the earlier head that comes
 /// late doesn't count, and neither does how long that one waited: the new head's limit starts as
 /// ada takes its own request.
