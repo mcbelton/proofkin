@@ -29,14 +29,16 @@ use iroh::EndpointId;
 use tokio::task::JoinSet;
 
 use super::boss_hub::{BossHub, boss_hub};
+use super::finished_runs::{base_makers, maker};
 use super::{Plan, RunContext, SquadStore, Step, StepState, ancestors};
 use crate::agent::{Agent, JudgedOffers};
+use crate::github::{Repeat, retry_transient};
 use crate::profile::Profile;
 use crate::protocol::Progress;
 use crate::pulls::approvals::{self, Hub, Reviewer};
 use crate::pulls::peer_review::{
     Candidate, FixCheck, FixChecker, PeerReviewLine, PeerReviewState, PendingReview, PostedReview,
-    REVIEW_WAIT, ReviewAnswer, ReviewAsk, ReviewerInfo, choose_reviewers, now_ms,
+    REVIEW_WAIT, ReviewAnswer, ReviewAsk, ReviewOutcome, ReviewerInfo, choose_reviewers, now_ms,
 };
 use crate::pulls::retry::PullRef;
 use crate::pulls::review_records::{HeadWait, ReviewRecord, ReviewRecords, Side};
@@ -291,6 +293,10 @@ struct StepReviews {
     away_limit: Duration,
     /// The agents that did work of the pull request: their reviews open no merge.
     workers: Vec<String>,
+    /// Those of them whose endpoint IDs the boss knows, and whether it keeps them all with the
+    /// pull request's reviews: a move of the step or a restart forgets who ran it before.
+    worker_ids: Vec<EndpointId>,
+    workers_kept: bool,
     /// Gone once the step is no longer followed: then no one waits for a peer to come back.
     followed: Arc<()>,
 }
@@ -324,6 +330,8 @@ impl StepReviews {
             given_up: HashSet::new(),
             away_limit: AWAY_LIMIT,
             workers: Vec::new(),
+            worker_ids: Vec::new(),
+            workers_kept: false,
             followed: Arc::new(()),
         }
     }
@@ -438,10 +446,59 @@ impl StepReviews {
         self.workers.iter().any(|w| w.eq_ignore_ascii_case(peer))
     }
 
-    /// What `peer`'s review of `head` leaves out, if it read only a part of the diff.
-    fn part_read(&self, peer: &str, head: &str) -> Option<String> {
+    /// Takes in that `makers` did work of the pull request, as well as those the boss kept
+    /// before.
+    fn worked(&mut self, agent: &Agent, profile: &Profile, makers: Vec<Maker>) {
+        let trust = agent.trusted();
+        for (name, id) in makers {
+            let id = id.or_else(|| trust.get_by_name(&name).map(|peer| peer.id));
+            if let Some(id) = id.filter(|id| !self.worker_ids.contains(id)) {
+                self.worker_ids.push(id);
+                self.workers_kept = false;
+            }
+            if !self.is_worker(&name) {
+                self.workers.push(name);
+            }
+        }
+        if !self.workers_kept {
+            match ReviewRecords::of(profile).worked(&self.pull.url, &self.worker_ids) {
+                Ok(all) => {
+                    self.worker_ids = all;
+                    self.workers_kept = true;
+                }
+                // It tries again at the step's next progress.
+                Err(error) => eprintln!(
+                    "could not remember who did the work of {}: {}",
+                    self.pull.url,
+                    crate::redact::redact(&format!("{error:#}")).0
+                ),
+            }
+        }
+        // By the names the boss knows them by now.
+        for id in &self.worker_ids {
+            if let Some(peer) = trust.get(id)
+                && !self
+                    .workers
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(&peer.name))
+            {
+                self.workers.push(peer.name.clone());
+            }
+        }
+    }
+
+    /// Why `peer`'s review of `head` doesn't count: it read only a part of the diff, and what it
+    /// leaves out, or its version doesn't say whether it did.
+    fn not_whole(&self, peer: &str, head: &str) -> Option<String> {
         let of_head = |r: &&ReviewRecord| r.name == peer && r.is_of(head);
-        let unread = &self.records.iter().rfind(of_head)?.answer.unread;
+        let record = self.records.iter().rfind(of_head)?;
+        if record.is_by_old_version() {
+            return Some(format!(
+                "{peer}'s Proofkin version is too old for its review to count: it doesn't say \
+                 whether it read the whole diff"
+            ));
+        }
+        let unread = &record.answer.unread;
         if unread.is_empty() {
             return None;
         }
@@ -484,7 +541,7 @@ impl StepReviews {
                     why.push(format!("{peer} {what} ({})", error.trim()));
                 }
                 PeerReviewState::Commented | PeerReviewState::ChangesRequested => {
-                    why.extend(self.part_read(peer, head));
+                    why.extend(self.not_whole(peer, head));
                 }
                 PeerReviewState::Reviewing if gone.contains(peer) => {
                     why.push(format!("{peer} isn't connected"));
@@ -517,13 +574,16 @@ impl StepReviews {
             && agent.trusted().get(id).is_some()
     }
 
-    /// Whether an agent that did none of the work offers to review the pull request's repository.
+    /// Whether an agent that did none of the work, and that the boss would ask, offers to review
+    /// the pull request's repository.
     fn has_other_offers(&self, agent: &Agent) -> bool {
         let Some((host, slug)) = self.pull.repository() else {
             return false;
         };
-        (agent.review_offers().iter()).any(|(_, name, offers)| {
-            !self.is_worker(name) && offers.iter().any(|offer| offer.covers(&host, &slug))
+        (agent.review_peers().iter()).any(|(id, name, offers)| {
+            !self.worker_ids.contains(id)
+                && !self.is_worker(name)
+                && offers.iter().any(|offer| offer.covers(&host, &slug))
         })
     }
 
@@ -543,7 +603,7 @@ impl StepReviews {
         let record = ReviewRecord {
             pull: self.pull.url.clone(),
             by_author: is_author(author, &chosen.info.login),
-            by_worker: self.is_worker(&chosen.name),
+            by_worker: self.worker_ids.contains(&chosen.id) || self.is_worker(&chosen.name),
             peer: chosen.id,
             name: chosen.name,
             answer: ReviewAnswer {
@@ -552,6 +612,11 @@ impl StepReviews {
             },
             offer: Some(chosen.info),
         };
+        if let (ReviewOutcome::Refused, Some(head)) = (record.answer.outcome, &record.answer.head)
+            && let Err(error) = ReviewRecords::of(profile).refused(&record.pull, &record.peer, head)
+        {
+            unkept(&self.pull, &error);
+        }
         if !record.is_posted() || self.records.contains(&record) {
             return;
         }
@@ -593,6 +658,9 @@ pub(super) enum Job {
         round: u32,
         /// The head asked about, when GitHub said it.
         head: Option<String>,
+        /// Whether the boss couldn't read the head, and so asked for nothing: it may ask again
+        /// about one it is told of.
+        unread: bool,
         /// What the reviewer offered as it was asked. None when it wasn't.
         offer: Option<Box<ReviewerInfo>>,
         answer: Result<ReviewAnswer, String>,
@@ -675,6 +743,9 @@ impl PeerReviews {
         step: &Step,
         progress: &Progress,
     ) {
+        if let Some(profile) = ctx.owner_profile.as_ref().filter(|_| step.pr) {
+            super::review_wait::carry_round(profile, progress);
+        }
         if !step.pr || step.reviewers.as_ref().is_some_and(Vec::is_empty) {
             return;
         }
@@ -682,11 +753,7 @@ impl PeerReviews {
             return;
         };
         if let Some(reviews) = self.steps.get_mut(&step.id) {
-            for worker in workers_of(plan, states, &step.id) {
-                if !reviews.is_worker(&worker) {
-                    reviews.workers.push(worker);
-                }
-            }
+            reviews.worked(agent, &profile, workers_of(plan, states, &step.id));
             let pushed = progress.pull_round.as_ref().is_some_and(|round| {
                 round.pushed && !matches!(round.kind, RoundKind::Conflict | RoundKind::Update)
             });
@@ -709,10 +776,12 @@ impl PeerReviews {
                 reviews.awaited.clone_from(&progress.fix_checks);
             }
             ask_awaited(&mut self.jobs, agent, &profile, &step.id, reviews);
-        } else if let Some(pull) = progress.pull.clone() {
+        } else if let Some(pull) = (progress.pull.clone()).filter(|p| p.repository().is_some()) {
             let records = known_reviews(agent, &profile, &pull);
             let mut reviews = StepReviews::new(pull, records);
-            reviews.workers = workers_of(plan, states, &step.id);
+            let mut makers = workers_of(plan, states, &step.id);
+            makers.extend(earlier_makers(ctx, &profile, plan, &step.id));
+            reviews.worked(agent, &profile, makers);
             if pick(
                 &mut self.jobs,
                 agent,
@@ -805,7 +874,7 @@ impl PeerReviews {
             if wait.reviewers == pending && wait.why == why {
                 continue;
             }
-            let changed = kept.wait(&wait.pull, head, now_ms(), |wait| {
+            let changed = kept.wait(&wait.pull, head, wait.asked_ms, now_ms(), |wait| {
                 wait.reviewers = pending;
                 wait.why = why;
             });
@@ -952,6 +1021,7 @@ impl PeerReviews {
                             reviewer,
                             round,
                             head: None,
+                            unread: false,
                             offer: None,
                             answer: Err(why),
                         };
@@ -964,6 +1034,7 @@ impl PeerReviews {
                 reviewer,
                 round,
                 head,
+                unread,
                 offer,
                 mut answer,
             } => {
@@ -1019,7 +1090,7 @@ impl PeerReviews {
                 if let (Some(chosen), true, Ok(answer)) = (chosen, was_asked, &answer) {
                     reviews.remember(&profile, chosen, answer.clone());
                 }
-                let unknown = head.is_none();
+                let unknown = head.is_none() && !unread;
                 let awaited = (reviews.awaited.iter())
                     .filter(|check| check.peer == reviewer && unknown)
                     .cloned();
@@ -1081,6 +1152,15 @@ impl PeerReviews {
         None
     }
 
+    /// Step `step`'s pull request merged: nothing waits for its reviews any more.
+    pub(super) fn landed(&self, ctx: &RunContext, step: &str) {
+        if let (Some(profile), Some(reviews)) = (&ctx.owner_profile, self.steps.get(step))
+            && let Err(error) = ReviewRecords::of(profile).landed(&reviews.pull.url)
+        {
+            unkept(&reviews.pull, &error);
+        }
+    }
+
     /// The step ended: its reviews are no longer followed.
     pub(super) fn stop(&mut self, step: &str) {
         self.steps.remove(step);
@@ -1093,20 +1173,38 @@ impl PeerReviews {
     }
 }
 
+/// An agent that did work of a pull request: its name then, and its endpoint ID if known.
+type Maker = (String, Option<EndpointId>);
+
 /// The agents whose work the pull request of step `id` holds: those of the steps before it, and
 /// its own.
-fn workers_of(plan: &Plan, states: &BTreeMap<String, StepState>, id: &str) -> Vec<String> {
-    let mut workers: Vec<String> = ancestors(plan, id)
+fn workers_of(plan: &Plan, states: &BTreeMap<String, StepState>, id: &str) -> Vec<Maker> {
+    let mut workers: Vec<Maker> = ancestors(plan, id)
         .iter()
-        .filter_map(|id| match states.get(id) {
-            Some(StepState::Done { peer, .. }) => Some(peer.clone()),
-            _ => None,
-        })
+        .filter_map(|id| maker(states.get(id)?))
         .collect();
     if let Some(StepState::Running { peer, .. }) = states.get(id) {
-        workers.push(peer.clone());
+        workers.push((peer.clone(), None));
     }
     workers
+}
+
+/// The agents that did the work of earlier runs the steps before step `id` start from (`base=`).
+fn earlier_makers(ctx: &RunContext, profile: &Profile, plan: &Plan, id: &str) -> Vec<Maker> {
+    let runs_dir = (ctx.recipients.runs_dir.clone()).unwrap_or_else(|| profile.runs_dir());
+    let before = ancestors(plan, id);
+    let steps = (plan.steps.iter()).filter(|step| step.id == id || before.contains(&step.id));
+    let mut makers = Vec::new();
+    for base in steps.filter_map(|step| step.base.as_deref()) {
+        match base_makers(&runs_dir, base) {
+            Ok(of_base) => makers.extend(of_base),
+            Err(error) => eprintln!(
+                "could not read who did the work of base={base}: {}",
+                crate::redact::redact(&format!("{error:#}")).0
+            ),
+        }
+    }
+    makers
 }
 
 /// Starts to pick who reviews `step`'s pull request, that of `reviews`: false when its address
@@ -1332,18 +1430,38 @@ fn ask_one(
             reviewer: chosen.name.clone(),
             round,
             head,
+            unread: false,
             offer: None,
             answer,
         };
+        // A newer head's wait may start while this one is asked about.
+        let known_ms = now_ms();
         if reads_head {
             // The round pushed: the review is of its new head.
-            ask.head = match boss_hub(&profile, &ask.host, &ask.repo).await {
-                Ok(BossHub::Account(hub)) => pull_head(&hub, &ask.repo, ask.number)
-                    .await
-                    .ok()
-                    .map(|pull| pull.head),
+            let read = match boss_hub(&profile, &ask.host, &ask.repo).await {
+                Ok(BossHub::Account(hub)) => {
+                    let read = || pull_head(&hub, &ask.repo, ask.number);
+                    retry_transient(Repeat::Safe, read).await
+                }
                 Ok(BossHub::NoAccount(why)) => return unasked(None, Err(why)),
-                Err(_) => None,
+                Err(error) => Err(error),
+            };
+            ask.head = match read {
+                Ok(pull) => Some(pull.head),
+                Err(error) => {
+                    let why = crate::redact::redact(&format!("{error:#}")).0;
+                    return Job::Answered {
+                        step,
+                        reviewer: chosen.name,
+                        round,
+                        head: None,
+                        unread: true,
+                        offer: None,
+                        answer: Err(format!(
+                            "the boss couldn't read the pull request's head: {why}"
+                        )),
+                    };
+                }
             };
         }
         let head = ask.head.clone();
@@ -1368,6 +1486,14 @@ fn ask_one(
         if let Some(now) = (head.as_deref()).and_then(|head| pending_review(&offer, head)) {
             asked.lock().unwrap().insert(chosen.name.clone(), now);
         }
+        // Its threads may be on GitHub though its answer never comes.
+        if let Some(head) = (head.clone()).filter(|_| !offer.asks_copilot()) {
+            let login = offer.login.clone();
+            let review = PendingReview { login, head };
+            if let Err(error) = ReviewRecords::of(&profile).asks(&pull.url, chosen.id, review) {
+                unkept(&pull, &error);
+            }
+        }
         // What an earlier one left out is reviewed with the rest.
         let last = before.iter().rfind(|record| record.is_whole());
         ask.since = last.and_then(|record| record.answer.head.clone());
@@ -1376,7 +1502,7 @@ fn ask_one(
         let keeps = head.clone().filter(|_| !by_worker).map(|head| {
             let name = chosen.name.clone();
             let kept = ReviewRecords::of(&profile);
-            let asked = kept.wait(&pull.url, &head, now_ms(), |wait| {
+            let asked = kept.wait(&pull.url, &head, known_ms, now_ms(), |wait| {
                 wait.why = None;
                 if !wait.reviewers.contains(&name) {
                     wait.reviewers.push(name.clone());
@@ -1409,6 +1535,7 @@ fn ask_one(
             reviewer: chosen.name,
             round,
             head,
+            unread: false,
             offer: Some(Box::new(offer)),
             answer,
         }
@@ -1867,6 +1994,7 @@ mod tests {
                 outcome: ReviewOutcome::Commented,
                 url: Some(format!("{}#pullrequestreview-1", ask.url)),
                 checks_fixes: true,
+                unthreaded: Some(0),
                 ..ReviewAnswer::default()
             }
         }
@@ -2084,9 +2212,95 @@ mod tests {
                 outcome: ReviewOutcome::Commented,
                 head: Some(head.into()),
                 checks_fixes: true,
+                unthreaded: Some(0),
                 ..ReviewAnswer::default()
             },
         }
+    }
+
+    /// Issue #4770: a round pushed, and the boss couldn't read the new head, so it asked ada for
+    /// nothing. The step's worker waits for her check of that head: the boss asks her for it then,
+    /// and knows of the review it asked for until it has her answer.
+    #[tokio::test]
+    async fn a_head_the_boss_couldnt_read_ends_no_check_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, adas), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        connect(&boss, &[&ada]).await;
+        let mut all = PeerReviews::default();
+        let mut reviews = picked([&ada, &carol], vec![reviewed(&ada, "ada", "first")]);
+        let [check, _] = checks("second");
+        reviews.awaited = vec![check.clone()];
+        reviews.track.asking(1);
+        reviews.lines = vec![line_of("ada", PeerReviewState::Reviewing)];
+        let url = reviews.pull.url.clone();
+        all.steps.insert("ship".into(), reviews);
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            ..RunContext::default()
+        };
+        let unread = Job::Answered {
+            step: "ship".into(),
+            reviewer: "ada".into(),
+            round: 0,
+            head: None,
+            unread: true,
+            offer: None,
+            answer: Err("the boss couldn't read the pull request's head".into()),
+        };
+        all.complete(&boss, &ctx, &mut BTreeMap::new(), unread);
+        assert!(!all.steps["ship"].is_over(&check));
+        let answered = tokio::time::timeout(Duration::from_secs(20), all.jobs.join_next());
+        let job = answered.await.expect("her check").unwrap().unwrap();
+        let pending = || ReviewRecords::of(&profile).pending(&url).unwrap();
+        let asked = PendingReview {
+            login: "octocat".into(),
+            head: "second".into(),
+        };
+        assert_eq!(pending(), [asked]);
+        all.complete(&boss, &ctx, &mut BTreeMap::new(), job);
+        assert_eq!(*adas.0.lock().unwrap(), ["second"]);
+        assert!(all.steps["ship"].is_over(&check));
+        assert!(pending().is_empty());
+        all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// How the review of the peer called `peer` stands, as the step's card shows it.
+    fn line_of(peer: &str, state: PeerReviewState) -> PeerReviewLine {
+        PeerReviewLine {
+            peer: peer.into(),
+            state,
+            engine: String::new(),
+            model: None,
+            since_ms: 0,
+            url: None,
+            round: 0,
+            error: None,
+            findings: 0,
+        }
+    }
+
+    /// The boss hears from `worker`, which runs the pull request step `ship` of `plan`. It asks
+    /// GitHub nothing: a test says whom the boss picked.
+    fn hears(all: &mut PeerReviews, boss: &Agent, ctx: &RunContext, plan: &Plan, worker: &str) {
+        let step = plan.steps.iter().find(|step| step.id == "ship").unwrap();
+        let running = StepState::Running {
+            peer: worker.into(),
+            progress: None,
+        };
+        let states = BTreeMap::from([("ship".to_owned(), running)]);
+        let mut progress = Progress {
+            pull: Some(PullRef {
+                number: 7,
+                url: "https://github.com/acme/app/pull/7".into(),
+            }),
+            ..Progress::new(crate::protocol::Phase::PullRequest, "ready")
+        };
+        all.observe(boss, ctx, plan, &states, step, &mut progress);
+        all.jobs.abort_all();
     }
 
     /// Ends the boss's wait for ada, who isn't connected and owes the check of a fix on a new
@@ -2199,6 +2413,185 @@ mod tests {
         }
     }
 
+    /// Issue #4770: ada ran the pull request step, which then moved to bob, and the boss
+    /// restarted. Her review still opens no merge, where carol's, who did none of the work, does.
+    #[tokio::test]
+    async fn an_agent_that_did_the_work_stays_its_worker_after_a_move_and_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            ..RunContext::default()
+        };
+        let plan = Plan::parse("work @w:app Do it\nship after work pr @w:app").unwrap();
+        let mut all = PeerReviews::default();
+        hears(&mut all, &boss, &ctx, &plan, "ada");
+        all.stop("ship");
+        hears(&mut all, &boss, &ctx, &plan, "bob");
+        assert!(all.steps["ship"].is_worker("ada"), "after the move");
+
+        all.finish().await;
+        let mut all = PeerReviews::default();
+        hears(&mut all, &boss, &ctx, &plan, "bob");
+        assert!(all.steps["ship"].is_worker("ada"), "after the restart");
+        let prepared = picked([&ada, &carol], Vec::new()).prepared.unwrap();
+        let offer = prepared.reviewers[0].info.clone();
+        let reviews = all.steps.get_mut("ship").unwrap();
+        reviews.preparing = false;
+        reviews.prepared = Some(prepared);
+        reviews.track.asking(2);
+        for name in ["ada", "carol"] {
+            let reviews = all.steps.get_mut("ship").unwrap();
+            let line = line_of(name, PeerReviewState::Reviewing);
+            reviews.lines.push(line);
+            let answered = Job::Answered {
+                step: "ship".into(),
+                reviewer: name.into(),
+                round: 0,
+                head: Some("first".into()),
+                unread: false,
+                offer: Some(Box::new(offer.clone())),
+                answer: Ok(ReviewAnswer {
+                    outcome: ReviewOutcome::Commented,
+                    unthreaded: Some(0),
+                    ..ReviewAnswer::default()
+                }),
+            };
+            all.complete(&boss, &ctx, &mut BTreeMap::new(), answered);
+        }
+        let kept = ReviewRecords::of(&profile)
+            .of_pull(Side::Asked, "https://github.com/acme/app/pull/7")
+            .unwrap();
+        let opens: Vec<(&str, bool)> = (kept.iter())
+            .map(|record| (record.name.as_str(), record.reviewed("first")))
+            .collect();
+        assert_eq!(opens, [("ada", false), ("carol", true)]);
+        all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4770: the pull request starts from an earlier run's work (`base=`), which starts
+    /// from that of another: whoever did a part of either that it holds did work of it too, known
+    /// by the endpoint ID that signed the record. A step of that run it doesn't hold isn't.
+    #[tokio::test]
+    async fn the_agents_of_the_earlier_runs_it_starts_from_did_work_of_it() {
+        use crate::evidence::{Evidence, EvidenceKind, GitCommit, sha256_hex};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        let keys = ["dan", "eve", "fay", "gus"].map(|name| (name, SecretKey::generate()));
+        let patch = "diff --git a/x b/x\n";
+        let keep = |id: &str, text: &str, made: &[(&str, usize)]| {
+            let states: BTreeMap<String, StepState> = (made.iter())
+                .map(|(step, by)| {
+                    let (name, key) = &keys[*by];
+                    let task = EvidenceKind::Task;
+                    let mut evidence = Evidence::new(task, name, key.public(), boss.id(), 1);
+                    evidence.share = Some("app".into());
+                    evidence.git = Some(GitCommit {
+                        branch: format!("p2p/{step}"),
+                        base: "base".into(),
+                        commit: Some("c1".into()),
+                        files: vec!["x".into()],
+                        patch_sha256: Some(sha256_hex(patch.as_bytes())),
+                        merged: None,
+                        left_out: Vec::new(),
+                    });
+                    let done = StepState::Done {
+                        peer: (*name).into(),
+                        output: "did it".into(),
+                        evidence: Some(evidence.sign("did it", key)),
+                        verified: true,
+                        patch: Some(patch.into()),
+                        model: None,
+                        note: None,
+                        pull: None,
+                        built_on: None,
+                        repo: None,
+                    };
+                    ((*step).to_owned(), done)
+                })
+                .collect();
+            let plan = Plan::parse(text).unwrap();
+            let own = boss.id().to_string();
+            let mut run = crate::runs::RunRecord::new("boss", &own, "", &plan, &states, 0);
+            run.id = id.into();
+            run.save(&profile.runs_dir()).unwrap();
+        };
+        keep(
+            "run-1",
+            "first @dan:app Do it\nimpl after first @eve:app apply=first Do it\n\
+             other @gus:app Do something else",
+            &[("first", 0), ("impl", 1), ("other", 3)],
+        );
+        keep(
+            "run-2",
+            "next @fay:app base=run-1:impl Do it",
+            &[("next", 2)],
+        );
+        let ctx = RunContext {
+            owner_profile: Some(profile.clone()),
+            ..RunContext::default()
+        };
+        let text = "work @w:app base=run-2:next Do it\nship after work pr @w:app";
+        let plan = Plan::parse(text).unwrap();
+        let mut all = PeerReviews::default();
+        hears(&mut all, &boss, &ctx, &plan, "w");
+        let workers: HashSet<EndpointId> = all.steps["ship"].worker_ids.iter().copied().collect();
+        let held: HashSet<EndpointId> = keys[..3].iter().map(|(_, key)| key.public()).collect();
+        assert_eq!(workers, held);
+        all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4770: ada did the work and carol, who offers reviews too, is paused. The boss can't
+    /// ask carol, so it doesn't look for a reviewer again and again; it does once it can.
+    #[tokio::test]
+    async fn an_offer_the_boss_cant_use_starts_no_search_for_another_reviewer() {
+        for paused in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let hold = |trust: &mut TrustStore, [_, carol]: [EndpointId; 2]| {
+                assert!(!paused || trust.hold(&carol, "it is suspended", 1));
+            };
+            let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), hold).await;
+            connect(&boss, &[&ada, &carol]).await;
+            let mut reviews = picked([&ada, &carol], Vec::new());
+            reviews.workers = vec!["ada".into()];
+            assert_eq!(boss.review_offers().len(), 2);
+            assert_eq!(reviews.has_other_offers(&boss), !paused);
+            for agent in [ada, carol, boss] {
+                agent.shutdown().await;
+            }
+        }
+    }
+
+    /// Issue #4770: an older reviewer doesn't say whether it read the whole diff, so its review
+    /// doesn't count, and the card says that its version is too old.
+    #[tokio::test]
+    async fn the_card_says_that_a_reviewers_version_is_too_old_to_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (boss, [(ada, _), (carol, _)]) = reviewers(dir.path(), |_, _| ()).await;
+        let mut old = reviewed(&ada, "ada", "first");
+        old.answer.unthreaded = None;
+        let mut reviews = picked([&ada, &carol], vec![old]);
+        reviews.lines = vec![line_of("ada", PeerReviewState::Commented)];
+        assert_eq!(
+            reviews.no_reviewer("first", &[]).as_deref(),
+            Some(
+                "ada's Proofkin version is too old for its review to count: it doesn't say \
+                 whether it read the whole diff"
+            )
+        );
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
     /// Issue #4770: while ada's first review runs, the step's worker is told of it, as its
     /// threads may be on GitHub before the boss has the answer. One that fails is told of no more.
     #[tokio::test]
@@ -2245,6 +2638,7 @@ mod tests {
             reviewer: "ada".into(),
             round: 0,
             head: Some("first".into()),
+            unread: false,
             offer: Some(Box::new(offer)),
             answer: Err("its engine stopped".into()),
         };
@@ -2296,10 +2690,12 @@ mod tests {
                 reviewer: "ada".into(),
                 round: 0,
                 head: Some("first".into()),
+                unread: false,
                 offer: Some(Box::new(offer)),
                 answer: Ok(ReviewAnswer {
                     outcome: ReviewOutcome::Commented,
                     login: Some(by.into()),
+                    unthreaded: Some(0),
                     ..ReviewAnswer::default()
                 }),
             };

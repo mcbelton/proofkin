@@ -3609,6 +3609,13 @@ pub(crate) trait MergeHost: Send + Sync {
         ready: &ReadyPullRequest,
     ) -> Result<BranchUpdate>;
 
+    /// The head that [`Self::update_branch`] just gave the pull request `ready` of repository
+    /// `slug`: only the base branch merged into the ready head. None where the host doesn't say,
+    /// or the pull request has another head.
+    async fn updated_head(&self, _slug: &str, _ready: &ReadyPullRequest) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Reads pull request `pull` of repository `slug` on `host`, from step branch `branch`,
     /// which the boss follows and merges itself, its folder's agent gone: ready to merge at
     /// its head once its CI passed there and the head still contains the `signed` work.
@@ -3832,6 +3839,11 @@ impl MergeHost for GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<BranchUpdate> {
         self.update_plan_pull_branch(host, slug, ready).await
+    }
+
+    async fn updated_head(&self, slug: &str, ready: &ReadyPullRequest) -> Result<Option<String>> {
+        let api = crate::tracker::GhApi::new(self.clone());
+        crate::github::updated_head(&api, slug, ready.number, &ready.head).await
     }
 
     async fn check_unattended(

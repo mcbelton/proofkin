@@ -52171,7 +52171,8 @@ async fn pr_retry_of_a_protected_releases_bump_asks_the_web_ui_only_outside_a_mo
 }
 
 /// #4742: only a session of the owner's own allows a protected repository through the web UI,
-/// or takes that back by name, and only with the role on GitHub.
+/// or takes that back by name, and only with the role on GitHub. The audit log names the account
+/// that changed a setting, not the agent's owner.
 #[tokio::test]
 async fn release_auto_route_allows_a_protected_repository_only_from_the_owners_own_session() {
     let fixture = protected_fixture(json!({"admin": false, "maintain": false}));
@@ -52295,6 +52296,18 @@ async fn release_auto_route_allows_a_protected_repository_only_from_the_owners_o
         .rfind(|line| line.contains("protected"))
         .unwrap();
     assert!(last.contains("bob") && !last.contains("alice"), "{last}");
+
+    // So does a change of whether its merges wait for a worker's review (#4770).
+    let wait = json!({"merge_after_peer_review": true});
+    let path = "/api/repos/real/merge-after-review";
+    let on = put(tunnel, Some(&bob), path, wait).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    let audit = std::fs::read_to_string(fixture.profile.audit_path()).unwrap();
+    let last = audit
+        .lines()
+        .rfind(|line| line.contains("only after a worker's review turned on"))
+        .unwrap();
+    assert!(last.contains("by bob from the web UI"), "{last}");
     child.kill().await.unwrap();
 }
 

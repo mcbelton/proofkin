@@ -214,6 +214,18 @@ pub struct PullRound {
     /// agents don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_failed: Option<String>,
+    /// For an update: the merges it pushed, when they are all it pushed (#4770). Older agents
+    /// don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_merged: Option<Box<OnlyMerged>>,
+}
+
+/// An update round that pushed nothing but clean merges of the base branch: the pull request's
+/// head before and after.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OnlyMerged {
+    pub from: String,
+    pub to: String,
 }
 
 impl PullRound {
@@ -224,6 +236,7 @@ impl PullRound {
             failing_checks: checks,
             pushed,
             push_failed: None,
+            only_merged: None,
         }
     }
 
@@ -233,6 +246,7 @@ impl PullRound {
             failing_checks: Vec::new(),
             pushed,
             push_failed: None,
+            only_merged: None,
         }
     }
 
@@ -242,6 +256,7 @@ impl PullRound {
             failing_checks: Vec::new(),
             pushed,
             push_failed: None,
+            only_merged: None,
         }
     }
 
@@ -251,6 +266,7 @@ impl PullRound {
             failing_checks: Vec::new(),
             pushed,
             push_failed: None,
+            only_merged: None,
         }
     }
 }
@@ -409,6 +425,7 @@ impl Trace {
                         .collect(),
                     pushed: round.pushed,
                     push_failed: round.push_failed.as_deref().map(clean),
+                    only_merged: None,
                 });
             }
             let Some(n) = progress

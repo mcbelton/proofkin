@@ -51,10 +51,16 @@ pub const MAX_PEER_REVIEWERS: usize = 3;
 const MAX_FINDINGS: usize = 50;
 const MAX_COMMENT_CHARS: usize = 4000;
 const MAX_BODY_CHARS: usize = 20_000;
+/// The most of a review's body that is posted: GitHub takes 65,536 characters.
+const MAX_POSTED_CHARS: usize = 60_000;
+/// Starts the line, hidden on GitHub, that tells one review from any other like it.
+const MARKER: &str = "<!-- proofkin-peer-review: ";
 const MAX_DIFF_CHARS: usize = 120_000;
 /// Most files an answer names as not read, and the longest name it gives.
 const MAX_UNREAD: usize = 50;
 const MAX_UNREAD_CHARS: usize = 200;
+/// The most of them that the review on GitHub names.
+const MAX_UNREAD_POSTED: usize = 5;
 const MAX_TEXT_CHARS: usize = 8000;
 const MAX_CHECK_OUTPUT_CHARS: usize = 3000;
 /// Longest a check of the head may take.
@@ -747,6 +753,9 @@ struct Verdict {
     findings: Vec<Finding>,
     /// What it says of each of its own threads it was given (#4770).
     fixes: Vec<FixVerdict>,
+    /// What the review says of the files it didn't read, this agent's own words (#4770).
+    #[serde(skip)]
+    unread: Option<String>,
 }
 
 /// Whether one of the reviewer's findings is fixed on the head.
@@ -1007,9 +1016,11 @@ fn others_text(findings: &[&Finding]) -> String {
 /// request for changes with no finding opens a thread with its body, and so do its findings that
 /// name no line, as only threads are answered and hold the merge. Where the diff shows no line, or
 /// GitHub refuses the comments all the same (HTTP 422), it lists them in the review's body and
-/// counts them as without a thread. A failure that passes is tried again; any other posts
-/// nothing. The body and each comment, the model's words, go through the outbound filter (#2711,
-/// see [`crate::outbound::filtered`]) as they are posted, the body with the findings it lists.
+/// counts them as without a thread. A review that only comments lists those that name no line
+/// there, too. A failure that passes is tried again; any other posts nothing. A review of a part
+/// of the diff says which files it didn't read. The body and each comment, the model's words, go
+/// through the outbound filter (#2711, see [`crate::outbound::filtered`]) as they are posted, the
+/// body with the findings it lists.
 async fn post_review(
     hub: &dyn ReviewHub,
     slug: &str,
@@ -1024,9 +1035,6 @@ async fn post_review(
         .partition(|f| path_ok(&f.path) && f.line > 0);
     others.extend(findings.drain(MAX_FINDINGS.min(findings.len())..));
     let changes = verdict.event.trim().eq_ignore_ascii_case("request_changes");
-    if !changes {
-        others.clear();
-    }
     // One that finds a fix incomplete says what is missing in that thread.
     let alone = changes && findings.is_empty() && verdict.fixes.iter().all(|fix| fix.fixed);
     let summary = verdict.body.trim();
@@ -1040,14 +1048,15 @@ async fn post_review(
         rest.push(others_text(&others));
     }
     let extra = match shown.place("", None, 0) {
-        Some(first) if !rest.is_empty() => Some(Finding {
+        Some(first) if changes && !rest.is_empty() => Some(Finding {
             path: first.path.to_owned(),
             line: first.line,
             start_line: None,
             body: rest.join("\n\n"),
         }),
         _ => {
-            // The diff shows no line to open a thread on, or the request names no problem at all.
+            // The diff shows no line to open a thread on, the request names no problem at all, or
+            // the review requests nothing.
             unthreaded = others.len().max(usize::from(alone));
             if !others.is_empty() {
                 body = format!("{body}\n\n{}", others_text(&others));
@@ -1070,8 +1079,15 @@ async fn post_review(
     let endpoint = format!("repos/{slug}/pulls/{number}/reviews");
     let mut with_comments = !comments.is_empty();
     let mut last_error = None;
+    let marker = format!("{MARKER}{} -->", uuid::Uuid::new_v4().simple());
     for _ in 0..3 {
-        let mut said = crate::outbound::filtered(&body);
+        let text = clip(&body, MAX_POSTED_CHARS);
+        let said = match &verdict.unread {
+            Some(unread) => crate::outbound::filtered(&format!("{text}\n\n{unread}")),
+            None => crate::outbound::filtered(&text),
+        };
+        // The filter takes out hidden text, the marker too.
+        let mut said = format!("{said}\n\n{marker}");
         let event = if changes && !by.author {
             "REQUEST_CHANGES"
         } else {
@@ -1087,7 +1103,7 @@ async fn post_review(
         if with_comments {
             payload["comments"] = Value::Array(comments.clone());
         }
-        match post_once(hub, &endpoint, &payload, by.login).await {
+        match post_once(hub, &endpoint, &payload, by.login, &marker).await {
             Ok(answer) => {
                 return Ok(Posted {
                     url: answer["html_url"].as_str().map(str::to_owned),
@@ -1114,18 +1130,20 @@ async fn post_review(
     Err(last_error.unwrap_or_else(|| anyhow!("couldn't post the review")))
 }
 
-/// Posts the review `payload` as `login`, again after a failure that passes. GitHub may have taken
-/// one whose answer was lost: before the next try it looks for that one, and gives it.
+/// Posts the review `payload`, whose body has `marker`, as `login`, again after a failure that
+/// passes. GitHub may have taken one whose answer was lost: before the next try it looks for that
+/// one, and gives it.
 async fn post_once(
     hub: &dyn ReviewHub,
     endpoint: &str,
     payload: &Value,
     login: &str,
+    marker: &str,
 ) -> Result<Value> {
     let maybe_posted = AtomicBool::new(false);
     retry_transient(Repeat::Safe, || async {
         if maybe_posted.load(Ordering::Relaxed)
-            && let Some(posted) = posted_before(hub, endpoint, payload, login).await?
+            && let Some(posted) = posted_before(hub, endpoint, login, marker).await?
         {
             return Ok(posted);
         }
@@ -1140,42 +1158,25 @@ async fn post_once(
     .await
 }
 
-/// The review among those at `endpoint` that is `payload`, posted by `login`: of the same head,
-/// with the same text and comments.
+/// The review among those at `endpoint` that `login` posted with `marker`, which no other has:
+/// not an earlier one that reads the same, whose threads may be on other lines or resolved.
 async fn posted_before(
     hub: &dyn ReviewHub,
     endpoint: &str,
-    payload: &Value,
     login: &str,
+    marker: &str,
 ) -> Result<Option<Value>> {
-    let text = |of: &Value| {
-        let text = of["body"].as_str().unwrap_or_default();
-        text.replace("\r\n", "\n").trim().to_owned()
-    };
-    let texts = |of: &Value| {
-        let mut texts: Vec<String> = of.as_array().into_iter().flatten().map(text).collect();
-        texts.sort_unstable();
-        texts
-    };
-    let same = |review: &Value| {
+    let same = |review: &&Value| {
         (review["user"]["login"].as_str()).is_some_and(|by| by.eq_ignore_ascii_case(login))
-            && review["commit_id"] == payload["commit_id"]
-            && text(review) == text(payload)
+            && (review["body"].as_str()).is_some_and(|body| body.contains(marker))
     };
     let mut page = 1;
     loop {
         let list = format!("{endpoint}?per_page=100&page={page}");
         let reviews = hub.rest("GET", &list, None).await?;
         let reviews = reviews.as_array().map(Vec::as_slice).unwrap_or_default();
-        for review in reviews.iter().filter(|review| same(review)) {
-            let Some(id) = review["id"].as_u64() else {
-                continue;
-            };
-            let list = format!("{endpoint}/{id}/comments?per_page=100");
-            let comments = hub.rest("GET", &list, None).await?;
-            if texts(&comments) == texts(&payload["comments"]) {
-                return Ok(Some(review.clone()));
-            }
+        if let Some(review) = reviews.iter().find(same) {
+            return Ok(Some(review.clone()));
         }
         if reviews.len() < 100 {
             return Ok(None);
@@ -1263,6 +1264,25 @@ fn readable(diff: &str, max: usize) -> (String, Vec<String>) {
         kept = files[0].chars().take(max).collect();
     }
     (kept, unread)
+}
+
+/// What a review on GitHub says of `unread`, the files it didn't read.
+fn unread_text(unread: &[String]) -> String {
+    let named: Vec<String> = (unread.iter().take(MAX_UNREAD_POSTED))
+        .map(|path| {
+            let path = path.replace(|c: char| c == '`' || c.is_control(), " ");
+            format!("`{}`", path.trim())
+        })
+        .collect();
+    let more = match unread.len() - named.len() {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!(
+        "This review is of a part of the diff, which is too long for one. Not read, or not to the \
+         end: {}{more}.",
+        named.join(", ")
+    )
 }
 
 /// The path of the file that `diff`, one file's part of a diff, changes.
@@ -1428,7 +1448,7 @@ impl Reviewing<'_> {
         let threads = if own.is_empty() {
             Vec::new()
         } else {
-            threads_to_check(self.hub, &pull.id, &own, &pull.author)
+            threads_to_check(self.hub, &ask.repo, &pull.id, &own, &pull.author)
                 .await
                 .context("reading its own review threads")?
         };
@@ -1442,7 +1462,8 @@ impl Reviewing<'_> {
         let mut ctx = TaskContext::new(Access::ReadOnly, self.workspace);
         ctx.requester = self.requester;
         let ran = executor.execute(&task, &ctx).await?;
-        let verdict = parse_verdict(&ran.output)?;
+        let mut verdict = parse_verdict(&ran.output)?;
+        verdict.unread = diff.unread_note;
         let fixes = verdict.fixes(threads.len())?;
         let by = Poster {
             agent: self.agent,
@@ -1485,6 +1506,7 @@ impl Reviewing<'_> {
         if unread.is_empty() {
             return Ok(diff);
         }
+        diff.unread_note = Some(unread_text(&unread));
         let more = unread.len().saturating_sub(MAX_UNREAD);
         unread.truncate(MAX_UNREAD);
         if more > 0 {
@@ -1501,7 +1523,8 @@ impl Reviewing<'_> {
     }
 
     /// What changed since the head `ask` says this agent reviewed, when its review of that one was
-    /// whole, or else the whole pull request's diff.
+    /// whole and the head is built on it, or else the whole pull request's diff. GitHub compares a
+    /// head to the commit the two have in common, which says nothing of what a force push undid.
     async fn full_diff(&self, ask: &ReviewAsk, pull: &PullHead) -> Result<ReviewDiff> {
         let whole = self.hub.diff(&ask.repo, ask.number).await?;
         let shown = ShownLines::of(&whole);
@@ -1515,11 +1538,18 @@ impl Reviewing<'_> {
                 text: whole,
                 shown,
                 unread: Vec::new(),
+                unread_note: None,
             });
         };
         let (head, base) = (&pull.head, &pull.base_commit);
         let compared = async {
             ensure!(!base.is_empty(), "GitHub named no base commit");
+            let compare = format!("repos/{}/compare/{since}...{head}?per_page=1", ask.repo);
+            let compare = self.hub.rest("GET", &compare, None).await?;
+            ensure!(
+                compare["status"] == "ahead",
+                "the head isn't built on the one reviewed"
+            );
             let changes = self.hub.compare(&ask.repo, since, head).await?;
             // What the pull request changed then tells its files that it no longer changes.
             let before = self.hub.compare(&ask.repo, base, since).await?;
@@ -1538,6 +1568,7 @@ impl Reviewing<'_> {
                 },
                 shown,
                 unread: Vec::new(),
+                unread_note: None,
             },
             // A head that a force push took off the branch, say: the review is still worth it.
             Err(error) => {
@@ -1548,12 +1579,14 @@ impl Reviewing<'_> {
                 );
                 ReviewDiff {
                     note: format!(
-                        "You reviewed it at {since}, and its head is now {head}. GitHub couldn't \
-                         compare the two, so the diff is the whole pull request's.\n\n"
+                        "You reviewed it at {since}, and its head is now {head}, which isn't \
+                         built on that one or GitHub couldn't compare to it, so the diff is the \
+                         whole pull request's: review all of it.\n\n"
                     ),
                     text: whole,
                     shown,
                     unread: Vec::new(),
+                    unread_note: None,
                 }
             }
         })
@@ -1576,7 +1609,7 @@ impl Reviewing<'_> {
             ..ask.clone()
         };
         check_pull(self.hub, &head).await?;
-        let now = threads_to_check(self.hub, &pull.id, own, &pull.author).await?;
+        let now = threads_to_check(self.hub, &ask.repo, &pull.id, own, &pull.author).await?;
         let mut failed = Vec::new();
         for (thread, fix) in threads.iter().zip(fixes) {
             let same = |now: &FixedThread| now.id == thread.id && now.reply == thread.reply;
@@ -1673,6 +1706,8 @@ struct ReviewDiff {
     shown: ShownLines,
     /// The files it leaves out, or whose end, as it is too long.
     unread: Vec<String>,
+    /// What the review on GitHub says of them.
+    unread_note: Option<String>,
 }
 
 /// What reviews pull requests for peers on this agent (see [`ProfileReviewer`]).
@@ -1983,8 +2018,13 @@ mod tests {
         diff: Option<String>,
         /// What each comparison shows, when it isn't the usual one.
         compared: BTreeMap<String, String>,
+        /// Whether a force push took the head reviewed before off the branch.
+        diverged: bool,
         /// Its review threads.
         threads: Vec<Value>,
+        /// What GitHub says of what each account may do in the repository; of any other, that it
+        /// doesn't know it.
+        permissions: BTreeMap<String, String>,
     }
 
     #[async_trait]
@@ -1994,6 +2034,18 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((method.into(), endpoint.into(), body));
+            if let Some(path) = endpoint.strip_suffix("/permission") {
+                let login = path.rsplit('/').next().unwrap_or_default();
+                return match self.permissions.get(login) {
+                    Some(may) if may.starts_with("gh: ") => bail!("{may}"),
+                    Some(may) => Ok(json!({ "permission": may })),
+                    None => bail!("gh: Not Found (HTTP 404)"),
+                };
+            }
+            if endpoint.contains("/compare/") {
+                let status = if self.diverged { "diverged" } else { "ahead" };
+                return Ok(json!({ "status": status }));
+            }
             if method == "GET" {
                 return Ok(json!({
                     "state": "open",
@@ -2045,6 +2097,7 @@ mod tests {
     }
 
     impl FakeHub {
+        /// The reviews posted, each without the line that tells it from any other.
         fn posts(&self) -> Vec<Value> {
             self.calls
                 .lock()
@@ -2052,6 +2105,10 @@ mod tests {
                 .iter()
                 .filter(|(method, endpoint, _)| method == "POST" && endpoint.ends_with("/reviews"))
                 .filter_map(|(_, _, body)| body.clone())
+                .map(|mut review| {
+                    review["body"] = json!(without_marker(review["body"].as_str().unwrap()));
+                    review
+                })
                 .collect()
         }
 
@@ -2060,6 +2117,11 @@ mod tests {
             (self.calls.lock().unwrap().iter())
                 .any(|(method, query, _)| method == "GRAPHQL" && query.starts_with("mutation"))
         }
+    }
+
+    fn without_marker(body: &str) -> String {
+        let (said, rest) = body.split_once(&format!("\n\n{MARKER}")).unwrap();
+        format!("{said}{}", rest.split_once(" -->").unwrap().1)
     }
 
     /// The reviewer's answer about `ask`, with what its model says and the reviews it posted
@@ -2512,8 +2574,35 @@ mod tests {
         assert!(posts[1].get("comments").is_none());
     }
 
-    /// Issue #4770: GitHub took the review, but its answer was lost: the next try finds it, by
-    /// its account, head, text and comments, and posts no second one.
+    /// Issue #4770: a review that only comments says in its body what it found without a line of
+    /// a changed file, instead of "No findings.". That opens no thread and asks for no change.
+    #[tokio::test]
+    async fn a_comment_lists_its_findings_without_a_line_in_its_body() {
+        let verdict = parse_verdict(
+            r#"{"event": "comment", "body": "",
+                "findings": [{"path": "", "line": 0, "body": "No test covers it."},
+                             {"path": "src/lib.rs", "line": 0, "body": "Split the file."}]}"#,
+        )
+        .unwrap();
+        let hub = FakeHub::default();
+        let shown = ShownLines::of(ONE_LINE);
+        let posted = post_review(&hub, "acme/app", 7, "abc123", &verdict, &shown, BY)
+            .await
+            .unwrap();
+        assert!(!posted.changes);
+        assert_eq!((posted.findings, posted.unthreaded), (0, 0));
+        let posts = hub.posts();
+        assert_eq!(posts[0]["event"], "COMMENT");
+        assert!(posts[0].get("comments").is_none());
+        assert_eq!(
+            posts[0]["body"],
+            "Without a line of their own:\n- No test covers it.\n- `src/lib.rs`: Split the file."
+        );
+    }
+
+    /// Issue #4770: GitHub took the review, but its answer was lost: the next try finds it, and
+    /// posts no second one. An earlier review of that head by the same account, which says the
+    /// same of other lines, isn't taken for it.
     #[tokio::test(start_paused = true)]
     async fn a_review_whose_answer_was_lost_isnt_posted_twice() {
         struct Lost {
@@ -2527,23 +2616,16 @@ mod tests {
                     taken.push(body.unwrap());
                     bail!("gh didn't answer within 60 s");
                 }
-                if at.contains("/comments") {
-                    // The first is another review, with the same text.
-                    let comments = &taken[0]["comments"];
-                    let first = at.contains("/reviews/1/");
-                    return Ok(if first {
-                        json!([comments[0]])
-                    } else {
-                        comments.clone()
-                    });
-                }
-                let review = |id: u64| {
+                assert!(at.contains("/reviews?"), "{at}");
+                let review = |id: u64, body: &str| {
                     json!({
                         "id": id, "user": { "login": "Belton" }, "commit_id": "abc123",
-                        "body": taken[0]["body"], "html_url": format!("review {id}"),
+                        "body": body, "html_url": format!("review {id}"),
                     })
                 };
-                Ok(json!([review(1), review(2)]))
+                let body = taken[0]["body"].as_str().unwrap();
+                let earlier = format!("{}\n\n{MARKER}1 -->", without_marker(body));
+                Ok(json!([review(1, &earlier), review(2, body)]))
             }
             async fn diff(&self, _: &str, _: u64) -> Result<String> {
                 unreachable!()
@@ -2634,7 +2716,20 @@ mod tests {
         assert_eq!(answer.outcome, ReviewOutcome::Commented, "{answer:?}");
         assert_eq!((answer.findings, answer.unthreaded), (1, Some(0)));
         assert_eq!(answer.unread, ["src/last.rs"]);
-        assert_eq!(hub.posts()[0]["comments"][0]["body"], "Name it.");
+        let posted = &hub.posts()[0];
+        assert_eq!(posted["comments"][0]["body"], "Name it.");
+        assert_eq!(
+            posted["body"],
+            "One.\n\nThis review is of a part of the diff, which is too long for one. Not read, \
+             or not to the end: `src/last.rs`.",
+            "GitHub says so too"
+        );
+        let many: Vec<String> = (1..=7).map(|n| format!("src/{n}.rs")).collect();
+        let text = unread_text(&many);
+        assert!(
+            text.ends_with("`src/4.rs`, `src/5.rs` and 2 more."),
+            "{text}"
+        );
         let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
         assert!(!prompt.contains("the_only_bug"));
         assert!(prompt.contains("The diff is too long to give you whole"));
@@ -2736,8 +2831,9 @@ mod tests {
         }
     }
 
-    /// Issue #4770: a reviewer checks the fix of its finding only once the pull request's author
-    /// says that it is fixed: anyone who can comment can copy that reply.
+    /// Issue #4770: a reviewer checks the fix of its finding only once an account that can write
+    /// to the repository says that it is fixed: anyone who can comment can copy that reply. The
+    /// pull request's author and a worker with its own account, which a step moved to, both can.
     #[tokio::test]
     async fn a_strangers_copy_of_a_fixed_reply_starts_no_check() {
         let page = json!({ "hasNextPage": false, "endCursor": null });
@@ -2746,7 +2842,13 @@ mod tests {
             id: 5,
             login: "belton".into(),
         }];
-        for (by, count) in [("stranger", 0), ("Worker", 1)] {
+        for (by, count) in [
+            ("stranger", 0),
+            ("reader", 0),
+            ("hidden", 0),
+            ("Worker", 1),
+            ("Bob", 1),
+        ] {
             let comment = |id: &str, by: &str, body: &str, review: Value| {
                 json!({
                     "id": id, "author": { "login": by, "__typename": "User" }, "body": body,
@@ -2762,9 +2864,17 @@ mod tests {
                         comment("C2", by, fixed, Value::Null),
                     ] },
                 })],
+                permissions: BTreeMap::from([
+                    ("bob".into(), "write".into()),
+                    ("reader".into(), "read".into()),
+                    (
+                        "hidden".into(),
+                        "gh: Must have push access (HTTP 403)".into(),
+                    ),
+                ]),
                 ..FakeHub::default()
             };
-            let found = threads_to_check(&hub, "PR_7", &own, "worker").await;
+            let found = threads_to_check(&hub, "acme/app", "PR_7", &own, "worker").await;
             assert_eq!(found.unwrap().len(), count, "{by}");
         }
     }
@@ -2939,12 +3049,41 @@ mod tests {
         let before = given(ReviewAnswer {
             outcome: ReviewOutcome::Commented,
             head: Some("first".into()),
+            unthreaded: Some(0),
             ..ReviewAnswer::default()
         });
         answer_of(&hub, &model, &asked, vec![before]).await;
         let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
         assert!(prompt.contains(since.trim_end()), "{prompt}");
         assert!(!prompt.contains("from_the_base"), "{prompt}");
+    }
+
+    /// Issue #4770: a force push took the head reviewed before off the branch. GitHub's comparison
+    /// of the two leaves out what the push undid, so the reviewer reads the whole pull request.
+    #[tokio::test]
+    async fn a_head_not_built_on_the_reviewed_one_is_reviewed_whole() {
+        let asked = ReviewAsk {
+            since: Some("first".into()),
+            ..ask()
+        };
+        let before = given(ReviewAnswer {
+            outcome: ReviewOutcome::Commented,
+            head: Some("first".into()),
+            unthreaded: Some(0),
+            ..ReviewAnswer::default()
+        });
+        for diverged in [false, true] {
+            let hub = FakeHub {
+                diverged,
+                ..FakeHub::default()
+            };
+            let model = FakeModel::new(r#"{"event": "comment", "body": "Fine."}"#);
+            answer_of(&hub, &model, &asked, vec![before.clone()]).await;
+            let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
+            assert_eq!(prompt.contains("+fn since() {}"), !diverged, "{prompt}");
+            assert_eq!(prompt.contains("+fn parse() {}"), diverged, "{prompt}");
+            assert_eq!(prompt.contains("review all of it"), diverged, "{prompt}");
+        }
     }
 
     /// #2711: a review's body and its findings are the model's words, posted with the reviewer's

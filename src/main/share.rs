@@ -757,12 +757,11 @@ pub(super) async fn run_share(command: ShareCommand) -> Result<()> {
             }
             if profile.is_running() {
                 // Turned off, there is nothing for them to use.
-                let mut asked: Vec<String> = Vec::new();
-                for name in requesters.iter().map(|name| name.trim()) {
-                    if on && !asked.iter().any(|a| a == name) {
-                        asked.push(name.to_owned());
-                    }
-                }
+                let asked = if on {
+                    trust.named_in_any_case(&requesters)
+                } else {
+                    Vec::new()
+                };
                 match Agent::request_running_shares(&profile, repo.trim(), &asked).await {
                     Ok(replies) => {
                         println!("The running agent took the change and told its connected peers.");

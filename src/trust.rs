@@ -1302,6 +1302,28 @@ impl TrustStore {
         self.peers.iter().find(|p| p.name == name)
     }
 
+    /// The peers `names` stand for where their case doesn't count, as in a review offer
+    /// ([`crate::pulls::peer_review::ReviewOffer::allows`]): each once, as it is named here. A
+    /// name without one stays as it is given.
+    pub fn named_in_any_case(&self, names: &[String]) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for name in names.iter().map(|name| name.trim()) {
+            let listed = (self.peers.iter())
+                .map(|peer| peer.name.as_str())
+                .filter(|listed| listed.eq_ignore_ascii_case(name));
+            let mut listed: Vec<&str> = listed.collect();
+            if listed.is_empty() {
+                listed.push(name);
+            }
+            for name in listed {
+                if !found.iter().any(|known| known == name) {
+                    found.push(name.to_owned());
+                }
+            }
+        }
+        found
+    }
+
     /// The grant of the entry that `allow` would replace (same id or name), so re-allowing a
     /// peer without mentioning Microsoft 365 keeps it.
     pub fn m365_of(&self, id: &EndpointId, name: &str) -> Option<M365Grant> {
@@ -2359,6 +2381,18 @@ mod tests {
         assert_eq!(TrustStore::load(&path).unwrap(), store);
         assert!(store.remove("bob"));
         assert!(!store.remove("bob"));
+    }
+
+    /// Issue #4770: `proofkin share reviews` takes a peer's name in any case and asks that peer
+    /// whether it uses the reviews, once however often it is named.
+    #[test]
+    fn peers_are_found_by_name_in_any_case_and_each_once() {
+        let mut store = TrustStore::default();
+        for name in ["boss", "Ada"] {
+            store.allow(peer(name));
+        }
+        let named = ["Boss", " ada", "boss", "carol"].map(str::to_owned);
+        assert_eq!(store.named_in_any_case(&named), ["boss", "Ada", "carol"]);
     }
 
     fn account(spec: &str) -> GithubAccount {

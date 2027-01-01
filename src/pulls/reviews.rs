@@ -19,6 +19,7 @@ use crate::protocol::{
 };
 use crate::pulls::maintenance::{KeptRound, RetryRound};
 use crate::pulls::peer_review::{FixChecker, PendingReview, PostedReview, ReviewHub};
+use crate::repo_access::RepoPermission;
 use crate::tracker::{Api, GhApi, Reply};
 
 pub(crate) const MAX_ROUNDS: usize = 3;
@@ -76,6 +77,9 @@ pub struct ReviewThreads {
     outside_rounds: Vec<ReviewThread>,
     /// These only block a merge when the base requires every conversation resolved.
     ignored_open: Vec<NeededThread>,
+    /// Those of them that a person opened, each with whether who wrote its last comment counts:
+    /// the boss may have recorded the review one came with ([`ReviewThreads::note_peer_reviews`]).
+    unheard: Vec<(ReviewThread, bool)>,
     rounds: Vec<ReviewRound>,
     /// The signed records of its rounds' grants, as its comments have them ([`grants_marker`]).
     grants: Vec<String>,
@@ -201,11 +205,30 @@ impl ReviewThreads {
     /// Takes the comments of the reviews in `posted` as a reviewer's, though the pull request's
     /// author wrote them (#4770): the boss asked a peer that signs in with that account for each,
     /// and recorded it. Nothing else tells them from the author's other comments, Proofkin's own
-    /// replies among them: anyone can write the line that names the agent. Call it before
-    /// [`Self::hold_others`], which then holds none of them.
+    /// replies among them: anyone can write the line that names the agent. So a thread that one of
+    /// these reviews opened counts though its account can't write to the repository. Call it
+    /// before [`Self::hold_others`], which then holds none of them.
     pub(crate) fn note_peer_reviews(&mut self, posted: &[PostedReview]) {
         if posted.is_empty() {
             return;
+        }
+        let asked = self.unheard.extract_if(.., |(thread, _)| {
+            (thread.comments.first()).is_some_and(|first| first.came_with(posted))
+        });
+        for (thread, counts) in asked {
+            self.ignored_open.retain(|ignored| ignored.id != thread.id);
+            self.ignored = self.ignored.saturating_sub(1);
+            self.unresolved += 1;
+            let last = latest(&thread.comments, |login| thread.writes(login));
+            let by_peer = last.is_some_and(|last| last.came_with(posted));
+            let replied = last.is_some_and(ReviewComment::marked_reply);
+            if !counts && !by_peer {
+                self.outside_rounds.push(thread);
+            } else if replied {
+                self.replied.push(thread);
+            } else {
+                self.candidates.push(thread);
+            }
         }
         for threads in [&mut self.candidates, &mut self.replied] {
             for comment in threads.iter_mut().flat_map(|thread| &mut thread.comments) {
@@ -1421,14 +1444,16 @@ pub(crate) async fn open_thread_count(creds: &GithubCredentials, id: &str) -> Re
     }
 }
 
-/// Where an unresolved review thread that one of the reviews in `posted` opened is, by its link
-/// or its file, whatever its account may do on the repository (#4770).
+/// Where an unresolved review thread that one of the reviews in `posted` opened is, or that one
+/// of `pending` may have, by its link or its file, whatever its account may do on the repository
+/// (#4770).
 pub(crate) async fn open_thread_of(
     creds: &GithubCredentials,
     id: &str,
     posted: &[PostedReview],
+    pending: &[PendingReview],
 ) -> Result<Option<String>> {
-    if posted.is_empty() {
+    if posted.is_empty() && pending.is_empty() {
         return Ok(None);
     }
     let api = GhApi::new(creds.clone());
@@ -1441,7 +1466,7 @@ pub(crate) async fn open_thread_of(
                 thread.comments.nodes.into_iter().next().context(
                     "GitHub didn't report the first comment in an unresolved review thread",
                 )?;
-            if first.came_with(posted) {
+            if first.came_with(posted) || pending.iter().any(|of| first.may_come_with(of)) {
                 return Ok(Some(first.url.unwrap_or(thread.path)));
             }
         }
@@ -1703,6 +1728,20 @@ pub(super) async fn read_threads(
                 let adopted = adoption(&comments, slug, creds, &mut checked).await;
                 let Some((adopted, writers)) = adopted else {
                     let (opened_by, kind) = opener(&comments);
+                    open.declined =
+                        kind == ThreadOpener::Person && declined_by(&comments, &creds.user);
+                    let thread_at = ReviewThread {
+                        id: thread.id.clone(),
+                        path: thread.path.clone(),
+                        line: thread.line,
+                        is_outdated: thread.is_outdated,
+                        copilot,
+                        latest_from_worker: false,
+                        mark_writers: None,
+                        answerers: HashSet::new(),
+                        comments: Vec::new(),
+                        adopted: None,
+                    };
                     let mut why =
                         "The base branch requires every conversation resolved.".to_owned();
                     if kind != ThreadOpener::Person {
@@ -1723,6 +1762,25 @@ pub(super) async fn read_threads(
                         opened_by_kind: Some(kind),
                     });
                     reviews.ignored += 1;
+                    if kind == ThreadOpener::Person {
+                        let writers = mark_writers(slug, creds, &comments, &mut checked).await?;
+                        let last =
+                            latest(&comments, |by| writers.contains(&by.to_ascii_lowercase()));
+                        let author = last.and_then(|last| last.author.as_ref());
+                        let counts = match author {
+                            Some(author) => author.counts(slug, creds, &mut checked).await?,
+                            None => false,
+                        };
+                        let thread = ReviewThread {
+                            latest_from_worker: author
+                                .is_some_and(|a| a.login.eq_ignore_ascii_case(&creds.user)),
+                            mark_writers: Some(writers),
+                            answerers: answerers(&comments, &checked),
+                            comments,
+                            ..thread_at
+                        };
+                        reviews.unheard.push((thread, counts));
+                    }
                     continue;
                 };
                 reviews.unresolved += 1;
@@ -2112,18 +2170,50 @@ pub(super) struct FixedThread {
     pub(super) reply: String,
 }
 
-/// The [`FixedThread`]s of pull request `id`, which `author` opened, as `hub`'s account reads
-/// them: those the reviews in `own` opened, never another reviewer's or a person's, and that
-/// `author` says are fixed. Anyone else can copy a round's reply.
+/// Whether account `by` can write to repository `slug`, as `hub`'s account reads it: not when
+/// GitHub doesn't know the account, or doesn't let `hub`'s see what others may do.
+async fn writes(
+    hub: &dyn ReviewHub,
+    slug: &str,
+    by: &Author,
+    checked: &mut HashMap<String, bool>,
+) -> Result<bool> {
+    // A bot's login can be its app's slug. Never look it up as a user's login.
+    if by.kind != "User" || !crate::github::login_ok(&by.login) {
+        return Ok(false);
+    }
+    let login = by.login.to_ascii_lowercase();
+    if let Some(ok) = checked.get(&login) {
+        return Ok(*ok);
+    }
+    let endpoint = format!("repos/{slug}/collaborators/{login}/permission");
+    let ok = match hub.rest("GET", &endpoint, None).await {
+        Ok(answer) => (answer["permission"].as_str())
+            .is_some_and(|may| RepoPermission::from_github(may) == RepoPermission::Write),
+        Err(error) => {
+            let said = format!("{error:#}").to_lowercase();
+            if !matches!(crate::github::http_status(&said), Some(403 | 404)) {
+                return Err(error.context(format!("checking whether {login} can write to {slug}")));
+            }
+            false
+        }
+    };
+    checked.insert(login, ok);
+    Ok(ok)
+}
+
+/// The [`FixedThread`]s of pull request `id` of repository `slug`, which `author` opened, as
+/// `hub`'s account reads them: those the reviews in `own` opened, never another reviewer's or a
+/// person's, and that `author`, or another account that can write to the repository, says are
+/// fixed: a step may move to a worker with its own. Anyone else can copy a round's reply.
 pub(super) async fn threads_to_check(
     hub: &dyn ReviewHub,
+    slug: &str,
     id: &str,
     own: &[PostedReview],
     author: &str,
 ) -> Result<Vec<FixedThread>> {
-    let by_author = |reply: &ReviewComment| {
-        (reply.author.as_ref()).is_some_and(|by| by.login.eq_ignore_ascii_case(author))
-    };
+    let mut checked = HashMap::from([(author.to_ascii_lowercase(), true)]);
     let mut found = Vec::new();
     let mut cursor = None;
     loop {
@@ -2142,10 +2232,15 @@ pub(super) async fn threads_to_check(
                 comments.extend(more.nodes);
                 after = more.page_info.next(Some(previous))?;
             }
-            let last = comments.last();
-            let Some(reply) = last.filter(|last| last.says_fixed() && by_author(last)) else {
+            let Some(reply) = comments.last().filter(|last| last.says_fixed()) else {
                 continue;
             };
+            let Some(by) = &reply.author else {
+                continue;
+            };
+            if !writes(hub, slug, by, &mut checked).await? {
+                continue;
+            }
             let mut text = format!("On this code:\n{}\n", comments[0].diff_hunk);
             for comment in &comments {
                 let by = comment.author.as_ref().map_or("ghost", |a| &a.login);
@@ -3985,6 +4080,63 @@ mod tests {
             ids(&reviews.outside_rounds),
             ["copied", "stranger", "reply"]
         );
+    }
+
+    /// Issue #4770: the account of a peer whose review the boss recorded can't write to the
+    /// repository. Rounds act on the threads that review opened, and one a round answered stays
+    /// answered; the threads of anyone else who can't write stay left alone.
+    #[test]
+    fn rounds_act_on_a_recorded_review_by_an_account_that_cant_write_and_on_no_other() {
+        let by = |id: &str, login: &str, review: u64| ReviewThread {
+            comments: vec![ReviewComment {
+                pull_request_review: Some(ReviewLink {
+                    url: format!("pull/7#pullrequestreview-{review}"),
+                }),
+                ..comment(Some(login), "Please change this.")
+            }],
+            ..thread(id)
+        };
+        let mut answered = by("answered", "belton", 31);
+        let reply = reply_body("Fixed in `abc1234`: Done.");
+        answered.comments.push(comment(Some("worker"), &reply));
+        let threads = [
+            (by("recorded", "belton", 31), false),
+            (answered, true),
+            (by("other", "belton", 32), false),
+            (by("stranger", "mallory", 31), false),
+        ];
+        let ignored = |(thread, _): &(ReviewThread, bool)| NeededThread {
+            id: thread.id.clone(),
+            path: thread.path.clone(),
+            line: thread.line,
+            url: None,
+            why: "waits".into(),
+            comment: None,
+            opened_by: Some("someone".into()),
+            opened_by_kind: Some(ThreadOpener::Person),
+        };
+        let mut reviews = ReviewThreads {
+            ignored: threads.len(),
+            ignored_open: threads.iter().map(ignored).collect(),
+            unheard: threads.into(),
+            viewer: "worker".to_owned(),
+            ..ReviewThreads::default()
+        };
+        reviews.note_peer_reviews(&[PostedReview {
+            id: 31,
+            login: "belton".to_owned(),
+        }]);
+        reviews.hold_others(&[]);
+
+        let ids = |threads: &[ReviewThread]| -> Vec<String> {
+            threads.iter().map(|t| t.id.clone()).collect()
+        };
+        assert_eq!(ids(&reviews.candidates), ["recorded"]);
+        assert_eq!(ids(&reviews.replied), ["answered"]);
+        assert!(reviews.held.is_empty());
+        let left: Vec<&str> = reviews.ignored_open.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(left, ["other", "stranger"]);
+        assert_eq!((reviews.ignored, reviews.unresolved), (2, 2));
     }
 
     /// Issue #2462: a review thread's lesson counts as the owner's or a trusted peer's only

@@ -91,6 +91,52 @@ fn base_work_after(runs_dir: &Path, base: &str, on: &[&str]) -> Result<super::fa
     })
 }
 
+/// The agents that did the work `base=RUN:STEP` names, as evidence run RUN in `runs_dir` keeps
+/// it: that of step STEP, of the steps before it, and of the earlier work those start from. Each
+/// by its name then, and by its endpoint ID where its signed record checks out.
+pub(super) fn base_makers(
+    runs_dir: &Path,
+    base: &str,
+) -> Result<Vec<(String, Option<EndpointId>)>> {
+    let (mut makers, mut seen) = (Vec::new(), HashSet::new());
+    let mut left = vec![base.to_owned()];
+    while let Some(base) = left.pop() {
+        if !seen.insert(base.clone()) {
+            continue;
+        }
+        let (run_id, step) = base
+            .split_once(':')
+            .context("base= names an evidence run and its step: RUN:STEP")?;
+        let run = crate::runs::RunRecord::load(runs_dir, run_id)
+            .with_context(|| format!("there is no evidence run {run_id} in this profile"))?;
+        let (run, _) = run.reverified(Some(&runs_dir.join(&run.id)));
+        let mut held = ancestors(&plan_of(&run), step);
+        held.insert(step.to_owned());
+        for record in run.steps.iter().filter(|s| held.contains(&s.step.id)) {
+            makers.extend(maker(&record.state));
+            left.extend(record.step.base.clone());
+        }
+    }
+    Ok(makers)
+}
+
+/// The agent that did a step in state `state`, once it is done: its name, and its endpoint ID
+/// where its signed record checks out.
+pub(super) fn maker(state: &StepState) -> Option<(String, Option<EndpointId>)> {
+    let StepState::Done {
+        peer,
+        evidence,
+        verified,
+        ..
+    } = state
+    else {
+        return None;
+    };
+    let signed = evidence.as_ref().filter(|_| *verified);
+    let id = signed.and_then(|e| e.signer_id.parse().ok());
+    Some((peer.clone(), id))
+}
+
 /// The patch of the commit step `id` of `run` (checked again, [`RunRecord::reverified`]) made,
 /// as the run keeps it; none if its record says it made none and the run kept no patch of it.
 /// An error, so that the work that holds it may change nothing in `.proofkin/`, when the run

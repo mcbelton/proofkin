@@ -4618,6 +4618,7 @@ pub(crate) async fn run_plan_reporting(
                 merges.stop(agent, ctx, &id);
                 if step.pr && result.as_ref().is_ok_and(|delivered| delivered.ok) {
                     merges.landed(&id);
+                    peer_reviewing.landed(ctx, &id);
                 }
                 peer_reviewing.stop(&id);
                 peer_approving.stop(&id);

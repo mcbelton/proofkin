@@ -102,7 +102,7 @@
     {
       "id": "FIX-CHECK-STARTS-FROM-THE-AUTHOR-4770",
       "area": "pull-requests",
-      "claim": "A reviewer checks a fix only when the pull request's author replied that the finding is fixed. The same reply by anyone else starts no check.",
+      "claim": "A reviewer checks a fix only when the pull request's author, or an account that can write to the repository, replied that the finding is fixed. The same reply by anyone else starts no check.",
       "tests": [
         "lib::pulls::peer_review::a_strangers_copy_of_a_fixed_reply_starts_no_check"
       ]

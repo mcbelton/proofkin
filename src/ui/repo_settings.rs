@@ -93,13 +93,15 @@ pub(super) async fn merge_after_review(
 pub(super) async fn change_merge_after_review(
     State(s): State<AppState>,
     Path(name): Path<String>,
+    caller: Option<Extension<sessions::Caller>>,
     body: Result<Json<MergeAfterReviewChange>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<MergeAfterReview>, ApiError> {
     let Json(change) = body.map_err(|e| bad_request(e.body_text()))?;
     let profile = s.profile_now();
     let repo = repo_skill::linked(&profile, &name)?;
+    let caller = caller.map(|Extension(c)| c);
     let by = By {
-        name: factory::owner(&s),
+        name: super::release_flow::asker_name(&s, caller).await,
         id: s.agent.id().to_string(),
     };
     let saved = change

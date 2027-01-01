@@ -621,6 +621,8 @@ pub(crate) struct LateMerge {
     pub(crate) base: Option<String>,
     /// Timeouts left to CI: the first push signs them, and review replies name them.
     pub(crate) timed_out: Vec<crate::evidence::CheckResult>,
+    /// The merge conflicted, and the round resolved it.
+    pub(crate) resolved: bool,
 }
 
 /// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).

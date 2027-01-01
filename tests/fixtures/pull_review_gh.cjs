@@ -658,11 +658,17 @@ if (reviewer && args[1] !== "graphql") {
   const at = args.find((arg) => arg.startsWith("repos/acme/app/"));
   const diff = args.includes("Accept: application/vnd.github.diff");
   const since = /^repos[/]acme[/]app[/]compare[/]([0-9a-f]{40})[.][.][.]([0-9a-f]{40})$/.exec(at);
+  const built = /^repos[/]acme[/]app[/]compare[/]([0-9a-f]{40})[.][.][.]([0-9a-f]{40})[?]per_page=1$/.exec(at);
   if (diff) {
     assert.ok(since || at === "repos/acme/app/pulls/7", at);
     const range = since ? `${since[1]}...${since[2]}` : `main...${state.branch}`;
     record({ op: since ? "ReviewerCompare" : "ReviewerDiff", variables: { range } });
     fs.writeSync(1, execFileSync("git", ["--git-dir", state.origin, "diff", range]));
+  } else if (built) {
+    // Whether the head is built on the one the reviewer read before (#4770).
+    const undone = Number(execFileSync("git", ["--git-dir", state.origin, "rev-list", "--count",
+      `${built[2]}..${built[1]}`], { encoding: "utf8" }).trim());
+    console.log(JSON.stringify({ status: undone ? "diverged" : "ahead" }));
   } else if (at === "repos/acme/app/pulls/7") {
     assert.equal(args[args.indexOf("--method") + 1], "GET");
     console.log(JSON.stringify({ number: 7, node_id: "PR_7", state: "open", title: "Signed work",

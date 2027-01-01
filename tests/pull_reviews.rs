@@ -5925,11 +5925,18 @@ fn a_pull_request_tested_on_an_older_main_gets_main_merged_in_and_keeps_its_plac
                 f.calls("BossUpdateBranch").is_empty(),
                 "its agent merged main in"
             );
-            // Its round is told as an update the merge queue asked for, not a conflict (#2805).
+            // Its round is told as an update the merge queue asked for, not a conflict (#2805),
+            // and as one that pushed only the merge (#4770).
+            let merged = proofkin::retro::OnlyMerged {
+                from: f.signed.clone(),
+                to: head.clone(),
+            };
             wait_for("the update round's report", || {
                 run.updates.lock().unwrap().iter().any(|p| {
                     p.pull_round.as_ref().is_some_and(|round| {
-                        round.kind == proofkin::retro::RoundKind::Update && round.pushed
+                        round.kind == proofkin::retro::RoundKind::Update
+                            && round.pushed
+                            && round.only_merged.as_deref() == Some(&merged)
                     })
                 })
             })

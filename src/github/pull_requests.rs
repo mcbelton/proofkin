@@ -1569,6 +1569,44 @@ pub(crate) async fn update_pull_branch(
     }
 }
 
+/// How often, and how many times, the boss looks for the merge GitHub's update-branch API makes.
+const UPDATED_HEAD_LOOKS: (Duration, u32) = (Duration::from_secs(2), 5);
+
+/// The head GitHub's update-branch API gave pull request `number` of `slug`, which was at `from`:
+/// a merge commit on `from`. None when it has another head, or still none after a few looks.
+pub(crate) async fn updated_head(
+    api: &dyn crate::release_publish::GitHub,
+    slug: &str,
+    number: u64,
+    from: &str,
+) -> Result<Option<String>> {
+    let (every, looks) = UPDATED_HEAD_LOOKS;
+    for look in 0..looks {
+        if look > 0 {
+            tokio::time::sleep(every).await;
+        }
+        let pull = api
+            .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
+            .await?;
+        let head = pull["head"]["sha"]
+            .as_str()
+            .filter(|head| full_commit_id(head))
+            .context("GitHub didn't report the pull request's head")?;
+        if head.eq_ignore_ascii_case(from) {
+            continue;
+        }
+        let commit = api
+            .rest("GET", &format!("repos/{slug}/commits/{head}"), None)
+            .await?;
+        let merges = commit["parents"].as_array().is_some_and(|parents| {
+            let first = parents.first().and_then(|parent| parent["sha"].as_str());
+            parents.len() == 2 && first.is_some_and(|first| first.eq_ignore_ascii_case(from))
+        });
+        return Ok(merges.then(|| head.to_owned()));
+    }
+    Ok(None)
+}
+
 /// Whether a pull request is open, merged or closed without a merge (#2805).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PullState {
@@ -2007,6 +2045,69 @@ mod tests {
             reviewer_refusal("gh: Not Found (HTTP 404)", "acme/app"),
             "Not Found (HTTP 404)"
         );
+    }
+
+    /// GitHub as it answers for a pull request, at each of `heads` in turn and then at the last,
+    /// and for a commit, with `parents`.
+    struct Updated {
+        heads: std::sync::Mutex<std::collections::VecDeque<String>>,
+        parents: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tracker::Api for Updated {
+        async fn graphql(&self, _: &str, _: serde_json::Value) -> Result<crate::tracker::Reply> {
+            anyhow::bail!("not asked")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::release_publish::GitHub for Updated {
+        async fn rest(
+            &self,
+            method: &str,
+            endpoint: &str,
+            _: Option<serde_json::Value>,
+        ) -> Result<serde_json::Value> {
+            assert_eq!(method, "GET");
+            if endpoint == "repos/acme/app/pulls/7" {
+                let mut heads = self.heads.lock().unwrap();
+                let head = match heads.len() {
+                    1 => heads[0].clone(),
+                    _ => heads.pop_front().unwrap(),
+                };
+                return Ok(serde_json::json!({ "head": { "sha": head } }));
+            }
+            assert!(endpoint.starts_with("repos/acme/app/commits/"));
+            let parents = self.parents.iter();
+            let parents = parents.map(|sha| serde_json::json!({ "sha": sha }));
+            Ok(serde_json::json!({ "parents": parents.collect::<Vec<_>>() }))
+        }
+
+        async fn download(&self, _: &str) -> Result<Vec<u8>> {
+            anyhow::bail!("not asked")
+        }
+    }
+
+    /// Issue #4770: GitHub makes the merge its update-branch API was asked for a moment later.
+    /// Only a merge commit on the head it was asked at is that merge, not a commit someone pushed
+    /// meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn the_updated_head_is_only_a_merge_on_the_head_it_was_asked_at() {
+        let id = |digit: &str| digit.repeat(40);
+        let (from, new, main) = (id("a"), id("b"), id("c"));
+        let updated = async |heads: &[&String], parents: &[&String]| {
+            let api = Updated {
+                heads: std::sync::Mutex::new(heads.iter().map(|head| (*head).clone()).collect()),
+                parents: parents.iter().map(|parent| (*parent).clone()).collect(),
+            };
+            updated_head(&api, "acme/app", 7, &from).await.unwrap()
+        };
+        let moved = [&from, &from, &new];
+        assert_eq!(updated(&moved, &[&from, &main]).await, Some(new.clone()));
+        assert_eq!(updated(&moved, &[&from]).await, None, "a push");
+        assert_eq!(updated(&moved, &[&main, &from]).await, None);
+        assert_eq!(updated(&[&from], &[&from, &main]).await, None, "none yet");
     }
 
     /// The merge checks' head-to-base comparison when gh's answer isn't JSON (#3351): a
