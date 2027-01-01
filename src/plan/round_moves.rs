@@ -485,7 +485,11 @@ pub(super) fn round_left_out(
         .filter(|member| member.name != holder)
         .filter_map(|member| Some((member.name.clone(), never(member)?)))
         .collect();
-    for (name, why) in round_blocked(step, members.iter().copied(), holder, full, own) {
+    let judged = Step {
+        provider,
+        ..step.clone()
+    };
+    for (name, why) in round_blocked(&judged, members.iter().copied(), holder, full, own) {
         if !out.iter().any(|(out, _)| *out == name) {
             out.push((name, why));
         }

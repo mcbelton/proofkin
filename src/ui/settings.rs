@@ -426,6 +426,7 @@ pub(super) async fn plan_settings(State(s): State<AppState>) -> Result<Json<Valu
             "keep-awake": awake,
             "work-off": work_off_setting(&profile),
             "install-ci-rust": install_ci_rust_setting(&profile),
+            "bring-tools": bring_tools_setting(&profile),
             "upgrade-peers": upgrade_peers_setting(&profile),
             "install-releases": install_releases_setting(&profile),
             "cancel-ci-on-conflict": cancel_ci_setting(&profile),
@@ -549,6 +550,22 @@ pub(super) async fn change_install_ci_rust_setting(
     s.info
         .profile
         .set_install_ci_rust(setting.enabled)
+        .map_err(bad_request)?;
+    s.send(json!({ "type": "plan-settings" }));
+    Ok(Json(json!({ "enabled": setting.enabled })))
+}
+
+pub(super) fn bring_tools_setting(profile: &Profile) -> Value {
+    json!({ "enabled": profile.config.bring_tools != Some(false) })
+}
+
+pub(super) async fn change_bring_tools_setting(
+    State(s): State<AppState>,
+    Json(setting): Json<PlanSetting>,
+) -> Result<Json<Value>, ApiError> {
+    s.info
+        .profile
+        .set_bring_tools(setting.enabled)
         .map_err(bad_request)?;
     s.send(json!({ "type": "plan-settings" }));
     Ok(Json(json!({ "enabled": setting.enabled })))

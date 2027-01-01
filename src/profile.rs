@@ -722,6 +722,10 @@ pub struct ProfileConfig {
     /// The owner allows CI fixes on this worker to install CI's Rust release.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub install_ci_rust: bool,
+    /// Whether this agent brings the tools its models' shells need and its Windows machine
+    /// lacks, PowerShell 7 and Node.js, when it starts (#4895). None: it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bring_tools: Option<bool>,
     /// Whether this machine is company-managed, as its owner set it (`proofkin agent device
     /// managed|personal`, #2311): it wins over what the agent finds out (see [`crate::device`]).
     /// None: the agent finds it out.
@@ -1996,6 +2000,23 @@ impl Profile {
         let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
         let mut profile = self.reload()?;
         profile.config.install_ci_rust = enabled;
+        profile.write_config()
+    }
+
+    /// Whether this agent brings the tools its machine lacks ([`ProfileConfig::bring_tools`]),
+    /// as saved now. A digital worker doesn't when its owner turned that off for either.
+    pub fn brings_tools(&self) -> bool {
+        let on = |profile: &Profile| {
+            let saved = profile.reload();
+            saved.map_or(profile.config.bring_tools, |now| now.config.bring_tools) != Some(false)
+        };
+        on(self) && self.account_profile().is_ok_and(|owner| on(&owner))
+    }
+
+    pub fn set_bring_tools(&self, enabled: bool) -> Result<()> {
+        let _lock = crate::store::FileLock::acquire(&self.dir.join("profile.json"))?;
+        let mut profile = self.reload()?;
+        profile.config.bring_tools = Some(enabled);
         profile.write_config()
     }
 

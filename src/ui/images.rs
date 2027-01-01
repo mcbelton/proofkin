@@ -274,6 +274,7 @@ pub(super) mod tests {
     use crate::models::Offered;
     use crate::profile::Profile;
     use crate::shares::{DATA_SHARE, ShareStore};
+    use crate::trust::TrustedPeer;
 
     /// A Copilot model as Copilot lists it, saying whether it takes images.
     pub(crate) fn model(id: &str, vision: bool) -> Offered {
@@ -390,6 +391,18 @@ pub(super) mod tests {
             executor: Arc<dyn Executor>,
             offered: Vec<Offered>,
         ) -> Peer {
+            self.peer_with(name, executor, offered, Access::ReadOnly)
+                .await
+        }
+
+        /// [`Self::peer`], with `access` to its `data` folder.
+        pub(crate) async fn peer_with(
+            &self,
+            name: &str,
+            executor: Arc<dyn Executor>,
+            offered: Vec<Offered>,
+            access: Access,
+        ) -> Peer {
             let root = tempfile::tempdir().unwrap();
             let data = root.path().join("data");
             std::fs::create_dir(&data).unwrap();
@@ -398,14 +411,14 @@ pub(super) mod tests {
             config.network = Network::Local;
             config.bind = Some("127.0.0.1:0".parse().unwrap());
             config.shares = ShareStore::with_data(data);
+            config.shares.shares[0].max_access = access;
             config.worktrees_dir = root.path().join("worktrees");
             config.executor = Some(executor);
             config.audit = Some(Arc::new(AuditLog::new(audit.clone())));
-            config.trust.allow(trusted(
-                "boss",
-                self.agent.id(),
-                vec![DATA_SHARE.to_owned()],
-            ));
+            config.trust.allow(TrustedPeer {
+                access,
+                ..trusted("boss", self.agent.id(), vec![DATA_SHARE.to_owned()])
+            });
             let (agent, events) = Agent::bind(config).await.unwrap();
             agent.set_offers(Provider::Copilot, offered);
             self.agent.allow(trusted(name, agent.id(), Vec::new()));

@@ -46,26 +46,33 @@ export async function stopTrace(cdp, warnings, what) {
   return Array.isArray(parsed) ? parsed : parsed.traceEvents ?? [];
 }
 
-/** A page of text alone in the web UI's fonts (ui/app.css's --font and --mono), in the weights
- * it uses, with symbols that may come from another font. */
-function fontSample() {
-  const css = fs.readFileSync(new URL("../../ui/app.css", import.meta.url), "utf8");
+/** The web UI's page as its HTML and CSS alone draw it (ui/index.html, ui/app.css), without its
+ * scripts: the text, form controls and default fonts of the first layout. Then lines in its fonts
+ * (--font and --mono), in the weights it uses, with symbols its scripts draw that may come from
+ * another font. */
+function staticPage() {
+  const read = (name) => fs.readFileSync(new URL(`../../ui/${name}`, import.meta.url), "utf8");
+  const css = read("app.css");
+  const html = read("index.html").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+  const stylesheet = /<link rel="stylesheet"[^>]*>/;
+  if (!stylesheet.test(html) || !html.includes("</body>")) throw new Error("ui/index.html has no stylesheet link or no </body>");
   const samples = ["font", "mono"].map((name) => {
     const family = css.match(new RegExp(`^\\s*--${name}:\\s*([^;]+);`, "m"))?.[1];
     if (!family) throw new Error(`ui/app.css sets no --${name}`);
     return [400, 600, 700].map((weight) => `<p style='font: ${weight} 14px ${family}'>Proofkin 0123 … · › ▾ ▸ ✓ →</p>`).join("");
   });
-  return `<!doctype html><meta charset="utf-8">${samples.join("")}`;
+  return html.replace(stylesheet, () => `<style>${css}</style>`).replace("</body>", () => `${samples.join("")}</body>`);
 }
 
-/** Has `browser` find and load the fonts, once in its life, before a load is measured: else the
- * first page it lays out pays for that, whatever is on it, and later ones don't. It draws in a
- * context of its own and asks the agent for nothing, so the measured page still starts cold. */
-async function loadFonts(browser) {
-  const context = await browser.newContext();
+/** Has `browser` find and load what the page's first layout needs from the system, its fonts
+ * above all, before a load is measured: else the first page it lays out pays for that, and later
+ * ones don't. It draws in a context of its own, at the measured page's `viewport`, and asks the
+ * agent for nothing, so the measured page still starts cold and lays itself out in full. */
+async function loadFonts(browser, viewport) {
+  const context = await browser.newContext({ viewport });
   try {
     const page = await context.newPage();
-    await page.setContent(fontSample());
+    await page.setContent(staticPage());
     await page.evaluate(() => document.body.getBoundingClientRect().height);
   } finally {
     await context.close();
@@ -75,7 +82,7 @@ async function loadFonts(browser) {
 /** From the link in a fresh context through the first draw and its quiet window.
  * Wait for late API calls too, including ones started during the five seconds. */
 export async function coldLoad(page, agent, warnings, label) {
-  await loadFonts(page.context().browser());
+  await loadFonts(page.context().browser(), page.viewportSize());
   await page.clock.setFixedTime(agent.nowMs);
   await page.addInitScript(shown);
   const cdp = await page.context().newCDPSession(page);

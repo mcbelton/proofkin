@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "TOOL-CHECK-IN-SANDBOX-4895",
+      "area": "sandbox",
+      "claim": "A tool a model's shell needs is OK only when it said a version that will do in a Copilot CLI session with a full-access step's sandbox, and the CLI says the command ran in it. A run or a look beside the sandbox, a copy Proofkin just brought, or a host without a sandbox never makes a tool OK. A tool that can't be started in the sandbox is MISS with that reason, one that hangs is stopped after 60 seconds and is MISS, one whose version won't do is MISS and says which is needed, and another program of the same name isn't the tool (issue #4895).",
+      "tests": [
+        "lib::llm::copilot::step_shell::a_command_runs_in_a_session_with_a_full_access_steps_sandbox_and_tools",
+        "lib::llm::copilot::step_shell::only_a_run_the_cli_says_was_sandboxed_counts_as_one_and_no_sandbox_is_an_error",
+        "lib::llm::copilot::step_shell::a_command_that_hangs_is_stopped_after_the_limit",
+        "lib::llm::policy::tools::the_shell_check_lets_each_tool_say_its_version",
+        "lib::agent::tool_reports::only_the_check_in_the_sandbox_makes_a_tool_ok",
+        "lib::tool_check::a_tool_that_says_its_version_in_the_sandbox_is_ok_with_it",
+        "lib::tool_check::a_tool_that_cant_be_started_in_the_sandbox_is_missing_with_that_reason",
+        "lib::tool_check::a_run_beside_the_sandbox_is_never_ok_and_what_helps_is_the_sandboxs",
+        "lib::tool_check::a_tool_that_hung_is_missing_even_if_it_said_its_version",
+        "lib::tool_check::a_version_that_wont_do_is_missing_and_says_which_is_needed",
+        "lib::tool_check::another_program_of_a_tools_name_is_not_the_tool"
+      ]
+    },
+    {
+      "id": "TOOL-CHECK-DOCTOR-4895",
+      "area": "setup",
+      "claim": "proofkin doctor prints one line for each tool a model's shell needs: OK with its version, and the size of a copy Proofkin brought, or MISS with why, whether only Rust or Node.js work needs it, and the one command that helps. A missing tool that only Rust or Node.js work needs doesn't make the machine unready for other work (issue #4895).",
+      "tests": [
+        "lib::tool_check::doctor_has_a_line_a_tool_with_its_version_or_the_one_command_that_helps",
+        "lib::tool_check::a_missing_tool_that_only_rust_or_node_work_needs_stops_no_other_work"
+      ]
+    },
+    {
+      "id": "TOOL-CHECK-REPORTED-4895",
+      "area": "protocol",
+      "claim": "A worker checks its tools when it starts, again when one was brought, and when its machine has another PowerShell 7, and tells its boss in its load; one that went is told as missing without another check. A peer that this machine's readings are withheld from is told only whether there is a PowerShell 7 or one is on its way, and what helps, and the boss keeps a peer's report within bounds and without control, format or bidirectional characters (issue #4895).",
+      "tests": [
+        "lib::agent::tool_reports::a_worker_tells_its_boss_its_tools_at_its_start_and_again_when_one_was_brought",
+        "lib::agent::tool_reports::another_powershell_7_is_ok_only_once_checked_in_the_sandbox_and_a_gone_one_never",
+        "lib::agent::tool_reports::a_load_tells_the_tools_only_to_peers_that_get_the_machines_readings",
+        "lib::tool_check::a_peers_report_is_kept_within_bounds"
+      ]
+    }
+  ]
+}

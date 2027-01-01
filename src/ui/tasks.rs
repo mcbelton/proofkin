@@ -375,8 +375,8 @@ pub(super) fn start_task_with(
         },
         "auto" if !chat => {
             // A peer that allows the model and reasoning effort it asks for, if one does
-            // (their hello says), and takes its images if it has some; else the first, which
-            // says why it refuses.
+            // (their hello says), takes its images if it has some, and has the PowerShell 7 its
+            // model's shell needs (#4895); else the first, which says why it refuses.
             let admits = |p: &PeerInfo| {
                 crate::models::choice(&p.models, body.provider)
                     .admits(task.model.as_deref(), task.effort.as_deref())
@@ -411,7 +411,10 @@ pub(super) fn start_task_with(
                 serving
                     .iter()
                     .filter(|p| refused(p).is_none() && signed_out(p).is_none())
-                    .min_by_key(|p| (p.pause().is_some(), !takes(p), !admits(p)))
+                    .min_by_key(|p| {
+                        let lacks_shell = p.lacks_shell_for(&task);
+                        (p.pause().is_some(), lacks_shell, !takes(p), !admits(p))
+                    })
                     .cloned()
                     .ok_or_else(|| {
                         let allowed = serving.iter().filter(|p| refused(p).is_none());
@@ -1300,6 +1303,46 @@ fn chosen_tasks(tasks: &[TaskView], chosen: &ClearTasksBody) -> Result<HashSet<u
 mod tests {
     use super::super::tests::task;
     use super::*;
+
+    /// Auto passes over a peer that says it has no PowerShell 7 for the shell the task's model
+    /// would get there (#4895), which would refuse it, but not for a task Claude runs.
+    #[tokio::test]
+    async fn auto_prefers_a_peer_whose_model_gets_its_shell() {
+        use super::super::images::tests::{Recorder, boss, model};
+        let boss = boss().await;
+        let peer = |name| {
+            let offered = vec![model("sees", true)];
+            boss.peer_with(name, Arc::new(Recorder::default()), offered, Access::Full)
+        };
+        let lacking = peer("a-lacking").await;
+        let _has_it = peer("b-has-it").await;
+        lacking.agent.note_brought(crate::protocol::ToolReport {
+            name: "PowerShell 7".into(),
+            bringing: true,
+            ..Default::default()
+        });
+        let edits = LlmTask::new(Provider::Copilot, "Fix it");
+        let lacks = || {
+            let peers = boss.agent.peers();
+            let peer = peers.iter().find(|peer| peer.name == "a-lacking").unwrap();
+            let claudes = LlmTask::new(Provider::Claude, "Fix it");
+            (peer.lacks_shell_for(&edits), peer.lacks_shell_for(&claudes))
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !lacks().0 {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the boss learns it");
+        assert!(!lacks().1, "Claude brings its own shell");
+
+        let sent = serde_json::json!({
+            "provider": "copilot", "prompt": "Fix it", "target": "auto",
+        });
+        let (status, view) = boss.post("/api/tasks", sent).await;
+        assert_eq!((status, &view["target"]), (200, &"b-has-it".into()));
+    }
 
     #[test]
     fn the_oldest_finished_tasks_go_first_and_a_plans_steps_together() {

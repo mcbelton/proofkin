@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use iroh::EndpointId;
 
-use super::{Agent, HOUR, Inner, dial};
+use super::{Agent, HOUR, Inner, TaskRun, dial};
 use crate::llm::LlmTask;
 use crate::protocol::{CountedStep, Message, Origin, TaskQuota};
 use crate::trust::TrustStore;
@@ -92,6 +92,15 @@ impl TaskWindow {
         }
     }
 
+    /// Takes back the task of `step` counted at `at`.
+    fn take_back(&mut self, step: Option<&StepKey>, at: Instant) {
+        let mut admitted = self.admitted.iter();
+        let counted = admitted.position(|(when, of)| *when == at && of.as_ref() == step);
+        if let Some(index) = counted {
+            self.admitted.remove(index);
+        }
+    }
+
     /// The quota of `per_hour` tasks as it stands at `now`.
     pub(super) fn report(&mut self, per_hour: u32, now: Instant) -> TaskQuota {
         self.prune(now);
@@ -143,6 +152,18 @@ impl Inner {
             Some(window) => window.report(entry.tasks_per_hour, now),
             None => TaskWindow::default().report(entry.tasks_per_hour, now),
         })
+    }
+
+    /// Takes back what admitting `run`, a task of `peer`'s, counted toward its hourly quota, as it
+    /// is refused after all and nothing of it ran (#4895), and tells `peer` where that stands.
+    pub(super) fn uncount(&self, peer: &EndpointId, run: &mut TaskRun) {
+        let Some((entry, at)) = run.in_quota.take() else {
+            return;
+        };
+        if let Some(window) = self.task_log.lock().unwrap().get_mut(&entry) {
+            window.take_back(run.step.as_ref(), at);
+        }
+        self.announce_load_to(&self.slots.lock().unwrap(), peer);
     }
 
     /// The quota the answer to `peer`'s task carries: marked as what refused it when
@@ -201,7 +222,7 @@ mod tests {
     use crate::agent::connections::tests::connected_peer;
     use crate::agent::tests::{grant, local_peer};
     use crate::agent::workspace::Leftovers;
-    use crate::agent::{Event, Served, TaskRun};
+    use crate::agent::{Event, Served};
     use crate::evidence::{Evidence, EvidenceKind};
     use crate::llm::Provider;
     use crate::shares::{DATA_SHARE, ShareStore};
@@ -243,6 +264,7 @@ mod tests {
             counted: None,
             sessions: None,
             step,
+            in_quota: None,
             left: std::sync::Arc::default(),
         }
     }

@@ -22,6 +22,7 @@ use super::{
 };
 use crate::check_slots::machine_id;
 use crate::evidence::sha256_hex;
+use crate::llm::policy::tools::no_powershell;
 use crate::llm::{LlmTask, Usage};
 use crate::machine_link::link;
 use crate::protocol::{ALPN, Message, Origin, Phase, Progress, write_message};
@@ -2074,6 +2075,7 @@ async fn run_connection(
         load: None,
         machine: None,
         housekeeping: None,
+        tools: None,
         models: clean_models(models),
         private_chat,
         exact_effort,
@@ -2700,7 +2702,9 @@ async fn run_connection(
                     queue_holds,
                     check_holds,
                     quota,
+                    tools,
                 } => {
+                    let tools = tools.map(crate::tool_check::cleaned);
                     let mut moved = false;
                     if let Some(handle) = inner.peers.lock().unwrap().get_mut(&peer_id)
                         && handle.conn_id == conn_id
@@ -2722,8 +2726,12 @@ async fn run_connection(
                         handle.queue = queue;
                         handle.queue_holds = queue_holds;
                         handle.check_holds = check_holds;
-                        let reported = requeued || handle.housekeeping != housekeeping;
+                        let reported = requeued
+                            || handle.housekeeping != housekeeping
+                            || handle.tools != tools;
+                        let no_powershell = no_powershell(tools.as_deref());
                         handle.housekeeping = housekeeping;
+                        handle.tools = tools;
                         let load = Some(PeerLoad {
                             running,
                             queued,
@@ -2735,6 +2743,7 @@ async fn run_connection(
                             room,
                             machine_withheld,
                             quota: None,
+                            no_powershell,
                         });
                         let machine = machine.and_then(|mut report| {
                             report.id = machine_id(&report.id)?;
@@ -3218,6 +3227,7 @@ pub(super) mod tests {
                 load: None,
                 machine: None,
                 housekeeping: None,
+                tools: None,
                 models: Default::default(),
                 offers: Default::default(),
                 private_chat: false,

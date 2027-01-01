@@ -344,6 +344,16 @@ pub enum Message {
         /// not delegate to it. Older agents omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quota: Option<TaskQuota>,
+        /// The tools a model's shell needs, as the sender's sandbox runs them (#4895, see
+        /// [`crate::tool_check`]). None says nothing of them: from older agents, and before the
+        /// first check ends. While the sender's machine's readings are withheld it holds only
+        /// whether there is a PowerShell 7, and what helps.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "readable"
+        )]
+        tools: Option<Vec<ToolReport>>,
     },
     /// What the sender's machine used since its last report, a sample every 15 seconds
     /// (see [`crate::telemetry`]): sent every 30 seconds while it serves, and at once when
@@ -1754,6 +1764,48 @@ impl ShareTool {
         !self.failing.is_empty()
             && (checks.is_empty() || checks.iter().any(|c| self.failing.contains(c)))
     }
+}
+
+/// A tool a model's shell needs (a row of [`crate::llm::policy::tools::TOOLS`]), as a worker
+/// tells its boss it has it ([`Message::Load`], #4895). Never a path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolReport {
+    pub name: String,
+    /// OK: it has a version that will do. Else MISS.
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether Proofkin brought it. Else it is the machine's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub brought: bool,
+    /// The disk space of a brought one, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Whether Proofkin is bringing it now, or, when it is OK, a newer version of its copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bringing: bool,
+    /// Why Proofkin couldn't bring it, or, when it is OK, a newer version of its copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
+    /// Why it is MISS. Older agents omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The command or sentence that helps when it is missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    /// It is MISS only because the check got no answer of it in the sandbox, though the machine
+    /// has one that will do or has no sandbox at all: no work is refused for that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
+    /// The host has no sandbox, so its models get no shell and need none of the tools: whether
+    /// the machine has this one says nothing then. Kept on the machine itself, not sent.
+    #[serde(skip)]
+    pub no_sandbox: bool,
+    /// The check got no answer of it in the sandbox, whether or not the machine has one. Kept on
+    /// the machine itself, not sent.
+    #[serde(skip)]
+    pub no_answer: bool,
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -3496,6 +3548,7 @@ mod tests {
                 queue_holds: Vec::new(),
                 check_holds: Vec::new(),
                 quota: None,
+                tools: None,
             }
         );
         let empty_json = serde_json::to_value(empty).unwrap();
@@ -3522,6 +3575,7 @@ mod tests {
             queue_holds: Vec::new(),
             check_holds: Vec::new(),
             quota: None,
+            tools: None,
         };
         let json = serde_json::to_value(&with_waits).unwrap();
         assert_eq!(
@@ -3529,6 +3583,51 @@ mod tests {
             serde_json::json!({"github": 2, "owner": 1, "team": 3})
         );
         assert_eq!(serde_json::from_value::<Message>(json).unwrap(), with_waits);
+    }
+
+    /// Issue #4895: a load without a tools report, as older peers send, says nothing of them;
+    /// one with a report goes whole, and one this release can't read leaves the load readable.
+    #[test]
+    fn a_loads_tools_report_is_optional_and_one_it_cant_read_keeps_the_load() {
+        let load = |tools: &str| {
+            let json = format!(r#"{{"type":"load","running":1,"queued":0,"slots":2{tools}}}"#);
+            serde_json::from_str::<Message>(&json).unwrap()
+        };
+        let reported = |message: &Message| match message {
+            Message::Load {
+                slots: 2, tools, ..
+            } => tools.clone(),
+            other => panic!("a load: {other:?}"),
+        };
+        let older = load("");
+        assert_eq!(reported(&older), None);
+        let sent = serde_json::to_value(&older).unwrap();
+        assert!(sent.get("tools").is_none(), "{sent}");
+
+        let whole = load(
+            r#","tools":[{"name":"PowerShell 7","ok":true,"version":"7.7.1","brought":true,"size":256,"new":1},{"name":"Git","ok":false,"why":"not found","help":"install Git"}]"#,
+        );
+        let tools = [
+            ToolReport {
+                name: "PowerShell 7".into(),
+                ok: true,
+                version: Some("7.7.1".into()),
+                brought: true,
+                size: Some(256),
+                ..ToolReport::default()
+            },
+            ToolReport {
+                name: "Git".into(),
+                why: Some("not found".into()),
+                help: Some("install Git".into()),
+                ..ToolReport::default()
+            },
+        ];
+        assert_eq!(reported(&whole).as_deref(), Some(&tools[..]));
+        let sent = serde_json::to_string(&whole).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&sent).unwrap(), whole);
+
+        assert_eq!(reported(&load(r#","tools":{"PowerShell 7":"ok"}"#)), None);
     }
 
     #[test]

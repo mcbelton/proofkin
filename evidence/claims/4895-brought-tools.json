@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "TOOLS-BROUGHT-CHECKED",
+      "area": "security",
+      "claim": "A tool Proofkin brings is downloaded over HTTPS only, redirects included, and unpacked only when the SHA-256 of the whole archive is the one this release names. An archive entry that could leave the tool's folder (`..`, an absolute path, a drive, another data stream, a device name, a link) is refused, and so is an archive with too many entries or bytes. A download that breaks off, and what an interrupted unpacking left, is never used. The error says whether the network, a block, the checksum or the disk's space is the reason (issue #4895).",
+      "tests": [
+        "lib::brought_tools::a_download_with_the_wrong_checksum_is_not_unpacked",
+        "lib::brought_tools::a_download_that_breaks_off_is_never_used",
+        "lib::brought_tools::without_a_network_or_when_blocked_the_error_says_so",
+        "lib::brought_tools::a_full_disk_is_told_apart_from_a_folder_that_cannot_be_written",
+        "lib::brought_tools::an_archive_entry_that_could_leave_the_folder_is_refused"
+      ]
+    },
+    {
+      "id": "TOOLS-BROUGHT-OWN-FOLDER",
+      "area": "security",
+      "claim": "Where the folder of a brought tool or of its version is a link, or the version's is a folder Proofkin didn't make, nothing there is used, granted to the sandbox, unpacked into or removed, nor anything where the link leads, and nothing is downloaded for it: the error names what is in the way (issue #4895).",
+      "tests": [
+        "lib::brought_tools::a_link_in_the_place_of_a_tools_folder_leads_nothing_elsewhere",
+        "lib::brought_tools::a_folder_proofkin_didnt_make_is_never_taken_for_a_version_it_brought",
+        "lib::llm::policy::tools::proofkins_copy_is_never_a_link_and_is_named_by_its_real_folder"
+      ]
+    },
+    {
+      "id": "TOOLS-BROUGHT-SHARED",
+      "area": "workspace",
+      "claim": "A brought tool's files, its license among them, are in `tools/<name>/<version>`, also when the archive keeps them in a folder of its own, and when the path has spaces or letters beyond ASCII. Two agents that start at once download it once and both use it. An older version stays while any step uses it and is removed after that; a newer one is left alone (issue #4895).",
+      "tests": [
+        "lib::brought_tools::a_tool_is_brought_into_a_folder_with_spaces_and_letters_beyond_ascii",
+        "lib::brought_tools::an_archives_own_folder_becomes_the_versions_folder",
+        "lib::brought_tools::two_agents_that_start_at_once_download_a_tool_once",
+        "lib::brought_tools::an_older_version_goes_only_once_no_step_uses_it"
+      ]
+    }
+  ]
+}

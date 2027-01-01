@@ -386,6 +386,9 @@ function workerNode(w) {
       release ? el("span", { class: "sub", text: `Runs release ${release.version} of factory agent ${release.agent}${release.state === "running" ? "" : ` (${release.state})`}` }) : null,
       el("span", { class: "sub", text: `${runs} · ${where}` }),
       workerHasNode(w),
+      // The tools its models' shell needs, as it reports them while it is connected (#4895).
+      peer ? peerNoShell(peer) : null,
+      peer ? peerTools(peer) : null,
       ...workerUnshared(w).map((f) => workerUnsharedNode(w, f, "row")),
       restarting ? el("span", { class: "sub", text: `Starts again at ${stamp(p.restart_at_ms)}, unless you take it offline` }) : null,
       phase === "exited" ? el("details", { class: "worker-log" },

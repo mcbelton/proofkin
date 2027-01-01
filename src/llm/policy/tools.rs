@@ -1,0 +1,1136 @@
+//! The one table of the tools a model's sandboxed shell needs ([`TOOLS`], #4895): for each, the
+//! versions that will do, whether Proofkin brings it, how it is found, the folders the sandbox
+//! may read and run, the one the shell's `PATH` starts with, and what helps when it is missing.
+//! [`BuildTools`] and [`RustToolchain`] hold what is found; their grants
+//! ([`RustToolchain::readable`]) and the Copilot CLI's `PATH` ([`BuildTools::first_on_path`])
+//! are read through the table.
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use tokio::io::AsyncReadExt;
+
+use super::{
+    BuildTools, RustToolchain, in_folder_named, is_within, nameable_folder, without_verbatim,
+};
+use crate::brought_tools::{self, InUse};
+use crate::github_events::tree::Tree;
+use crate::protocol::ToolReport;
+
+/// A version's first three numbers.
+pub type Version = [u64; 3];
+
+/// A row of [`TOOLS`]: a tool a model's shell needs.
+pub struct Tool {
+    pub name: &'static str,
+    /// The work that can't do without it.
+    pub needed_for: NeededFor,
+    /// Only a Windows worker's shell needs it.
+    pub windows_only: bool,
+    /// The oldest version that will do. None: any that answers.
+    pub oldest: Option<Version>,
+    pub found_by: FoundBy,
+    /// Proofkin's own copy for a Windows machine without one that will do. None: the machine
+    /// must have it.
+    pub brought: Option<Brought>,
+    /// The folders the sandbox may read and run for it, never write.
+    pub(super) folders: fn(&RustToolchain, &BuildTools) -> Vec<PathBuf>,
+    /// The folder the shell's `PATH` starts with for it.
+    pub(super) first_on_path: fn(&BuildTools) -> Option<&FoundTool>,
+    /// The command that has it say its version in a model's shell ([`crate::tool_check`]).
+    pub version_command: &'static str,
+    /// What comes before the version in the line that says it. Another program of the same
+    /// name, such as the `link` that Git for Windows has, says something else.
+    pub before_version: &'static str,
+    /// Whether that command fails even when it says the version.
+    pub version_fails: bool,
+    /// The command or sentence that helps when it is missing.
+    pub help: &'static str,
+}
+
+/// The work that can't do without a [`Tool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeededFor {
+    /// All work in a shell.
+    AllWork,
+    /// Work that runs Node.js.
+    NodeWork,
+    /// Work that builds Rust.
+    RustWork,
+}
+
+/// How a [`Tool`] is found on the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoundBy {
+    /// Installed for all users: `program`, in a folder of `folder` in Program Files. An install
+    /// from the Microsoft Store or for one user isn't there: the sandbox can't start those.
+    ProgramFiles {
+        folder: &'static str,
+        program: &'static str,
+    },
+    /// The first program on `PATH` with one of these names, the earlier name first in a folder.
+    Path(&'static [&'static str]),
+    /// As [`RustToolchain::locate`] finds it.
+    RustHomes,
+    /// As [`super::FoundLinker`]'s discovery finds it.
+    Msvc,
+}
+
+/// The copy of a tool that Proofkin brings, always in one fixed version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Brought {
+    /// Its folder's name in [`tools_folder`].
+    pub name: &'static str,
+    pub version: &'static str,
+    /// Its program, right in the copy's folder ([`Self::folder`]).
+    pub program: &'static str,
+    /// Its archive for each Windows architecture.
+    pub archives: [Archive; 2],
+}
+
+/// The archive of a [`Brought`] tool for one Windows architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Archive {
+    /// As [`std::env::consts::ARCH`] names it.
+    pub arch: &'static str,
+    pub name: &'static str,
+    pub url: &'static str,
+    pub sha256: &'static str,
+    /// The folder in the archive that holds the tool. What is in it goes right in the copy's
+    /// folder ([`Brought::folder`]). None: the archive has the tool at its top.
+    pub root: Option<&'static str>,
+}
+
+impl Brought {
+    /// The copy's folder in `tools` ([`tools_folder`]): `<name>/<version>`.
+    pub fn folder(&self, tools: &Path) -> PathBuf {
+        tools.join(self.name).join(self.version)
+    }
+
+    pub fn archive(&self, arch: &str) -> Option<&Archive> {
+        self.archives.iter().find(|archive| archive.arch == arch)
+    }
+
+    /// Whether `found` is a copy of another version, which another release brought: it is used
+    /// while the named one isn't there.
+    pub(crate) fn is_other(&self, found: &FoundTool) -> bool {
+        found.brought && found.folder.file_name() != Some(OsStr::new(self.version))
+    }
+}
+
+/// How Node.js is named on `PATH`: on Windows a version manager may have only a script there.
+pub(crate) const NODE_NAMES: &[&str] = if cfg!(windows) {
+    &["node.exe", "node.cmd"]
+} else {
+    &["node"]
+};
+const GIT_NAMES: &[&str] = if cfg!(windows) {
+    &["git.exe"]
+} else {
+    &["git"]
+};
+
+/// The tools, in the order their folders go on the shell's `PATH`.
+pub static TOOLS: [&Tool; 6] = [&POWERSHELL, &NODE, &GIT, &RUST, &MSVC, &WINDOWS_SDK];
+
+/// Windows PowerShell 5.1 never counts: it takes what a program writes to its error stream
+/// under `2>&1` for a failure.
+pub static POWERSHELL: Tool = Tool {
+    name: "PowerShell 7",
+    needed_for: NeededFor::AllWork,
+    windows_only: true,
+    oldest: Some([7, 4, 0]),
+    found_by: FoundBy::ProgramFiles {
+        folder: "PowerShell",
+        program: "pwsh.exe",
+    },
+    brought: Some(Brought {
+        name: "powershell",
+        version: "7.7.1",
+        program: "pwsh.exe",
+        archives: [
+            Archive {
+                arch: "x86_64",
+                name: "PowerShell-7.7.1-win-x64.zip",
+                url: "https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip",
+                sha256: "8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48",
+                root: None,
+            },
+            Archive {
+                arch: "aarch64",
+                name: "PowerShell-7.7.1-win-arm64.zip",
+                url: "https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-arm64.zip",
+                sha256: "b0717912547d5ec7c1cf02ab61543fe1034ac6d1e91a4bba96d317cab5b9fe42",
+                root: None,
+            },
+        ],
+    }),
+    folders: |_, tools| folder(&tools.powershell),
+    first_on_path: |tools| tools.powershell.as_ref(),
+    // The shell says what it is itself: `pwsh --version` answers in Windows PowerShell too.
+    version_command: "'PowerShell ' + $PSVersionTable.PSVersion",
+    before_version: "PowerShell ",
+    version_fails: false,
+    help: "winget install --id Microsoft.PowerShell -e --source winget --installer-type wix",
+};
+
+/// The machine's own is on `PATH` already, and stays the one used whatever its version: work may
+/// need that one. Only the one Proofkin brought, where the machine has none, goes first there.
+pub static NODE: Tool = Tool {
+    name: "Node.js",
+    needed_for: NeededFor::NodeWork,
+    windows_only: false,
+    oldest: Some([18, 0, 0]),
+    found_by: FoundBy::Path(NODE_NAMES),
+    brought: Some(Brought {
+        name: "node",
+        version: "26.15.1",
+        program: "node.exe",
+        archives: [
+            Archive {
+                arch: "x86_64",
+                name: "node-v26.15.1-win-x64.zip",
+                url: "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip",
+                sha256: "d2547f11d5f9b9d227c73ae32ce7c47ea9acfdf1fe77421268909c5e0c37de1e",
+                root: Some("node-v26.15.1-win-x64"),
+            },
+            Archive {
+                arch: "aarch64",
+                name: "node-v26.15.1-win-arm64.zip",
+                url: "https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-arm64.zip",
+                sha256: "41319cc1ed09ff2ec785fcc23343867d03e9479c5ebed3546a7fa50fb220729a",
+                root: Some("node-v26.15.1-win-arm64"),
+            },
+        ],
+    }),
+    folders: |_, tools| folder(&tools.node),
+    first_on_path: |tools| tools.node.as_ref().filter(|node| node.brought),
+    version_command: "node --version",
+    before_version: "v",
+    version_fails: false,
+    help: "install Node.js 18 or later (https://nodejs.org)",
+};
+
+/// The Copilot CLI's own grants cover it.
+pub static GIT: Tool = Tool {
+    name: "Git",
+    needed_for: NeededFor::AllWork,
+    windows_only: false,
+    oldest: None,
+    found_by: FoundBy::Path(GIT_NAMES),
+    brought: None,
+    folders: |_, _| Vec::new(),
+    first_on_path: |_| None,
+    version_command: "git --version",
+    before_version: "git version ",
+    version_fails: false,
+    help: "install Git (https://git-scm.com)",
+};
+
+pub static RUST: Tool = Tool {
+    name: "Rust",
+    needed_for: NeededFor::RustWork,
+    windows_only: false,
+    oldest: None,
+    found_by: FoundBy::RustHomes,
+    brought: None,
+    folders: |rust, _| rust.own_paths(),
+    first_on_path: |_| None,
+    version_command: "rustc --version",
+    before_version: "rustc ",
+    version_fails: false,
+    help: "install Rust with rustup (https://rustup.rs)",
+};
+
+/// Its environment names the Windows SDK's folders too, so its grants hold them.
+pub static MSVC: Tool = Tool {
+    name: "MSVC",
+    needed_for: NeededFor::RustWork,
+    windows_only: true,
+    oldest: None,
+    found_by: FoundBy::Msvc,
+    brought: None,
+    folders: |_, tools| tools.msvc_folders.clone(),
+    first_on_path: |_| None,
+    // Without a file to link it says its version and fails.
+    version_command: "link",
+    before_version: "Microsoft (R) Incremental Linker Version ",
+    version_fails: true,
+    help: "install Visual Studio Build Tools with the C++ workload (Desktop development with C++)",
+};
+
+pub static WINDOWS_SDK: Tool = Tool {
+    name: "Windows SDK",
+    needed_for: NeededFor::RustWork,
+    windows_only: true,
+    oldest: None,
+    found_by: FoundBy::Msvc,
+    brought: None,
+    folders: |_, tools| {
+        let folders = tools.msvc_folders.iter();
+        folders.filter(|folder| in_sdk(folder)).cloned().collect()
+    },
+    first_on_path: |_| None,
+    // `rc /?` would name a path, which the shell check refuses.
+    version_command: "rc -?",
+    before_version: "Microsoft (R) Windows (R) Resource Compiler Version ",
+    version_fails: false,
+    help: "install a Windows SDK with Visual Studio's installer",
+};
+
+/// Whether `folder` is one of the Windows SDK's.
+pub(super) fn in_sdk(folder: &Path) -> bool {
+    in_folder_named(folder, |name| name == "windows kits")
+}
+
+fn folder(found: &Option<FoundTool>) -> Vec<PathBuf> {
+    found.iter().map(|tool| tool.folder.clone()).collect()
+}
+
+/// The folders each row of [`TOOLS`] has the sandbox read and run, before any is refused.
+pub(super) fn folders(rust: &RustToolchain, tools: &BuildTools) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    for folder in TOOLS.iter().flat_map(|tool| (tool.folders)(rust, tools)) {
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// A tool found ([`Tool::search`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundTool {
+    /// Its own folder, links followed.
+    pub folder: PathBuf,
+    pub version: Version,
+    /// Whether it is Proofkin's copy, not the machine's.
+    pub brought: bool,
+}
+
+/// What a Windows worker lacks when its report says so ([`no_powershell`]), after its name.
+pub(crate) const NO_POWERSHELL: &str = "has no PowerShell 7 that starts in the sandbox";
+
+/// Why a Windows worker reports no PowerShell 7 for its models' shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoPowershell {
+    /// The machine has none that will do.
+    Missing,
+    /// Proofkin is bringing it there.
+    Bringing,
+    /// What its report says, such as a sandbox that doesn't start.
+    Other,
+}
+
+impl NoPowershell {
+    /// What its owner does about it. Never in the words of the report, which are a peer's.
+    pub(crate) fn help(self) -> String {
+        match self {
+            Self::Missing => format!("run `{}` on it", POWERSHELL.help),
+            Self::Bringing => "Proofkin is bringing it there".to_owned(),
+            Self::Other => "its tools on the Peers page say what helps".to_owned(),
+        }
+    }
+}
+
+/// Why `reports`, an agent's, have no PowerShell 7 for its models' shell. None when they have one
+/// or don't say, as when the machine has one that the check got no answer of in the sandbox
+/// ([`ToolReport::unchecked`]).
+pub(crate) fn no_powershell(reports: Option<&[ToolReport]>) -> Option<NoPowershell> {
+    let mut lines = reports.into_iter().flatten();
+    let missing = lines.find(|tool| tool.name == POWERSHELL.name && !tool.ok && !tool.unchecked)?;
+    Some(if missing.bringing {
+        NoPowershell::Bringing
+    } else if missing.help.as_deref() == Some(POWERSHELL.help) {
+        NoPowershell::Missing
+    } else {
+        NoPowershell::Other
+    })
+}
+
+/// What an agent that withholds its machine's readings still says of its tools' `reports`:
+/// whether it has the PowerShell 7 its models' shell needs, whether that is on its way, and what
+/// helps. No version, reason or size.
+pub(crate) fn powershell_only(reports: Vec<ToolReport>) -> Option<Vec<ToolReport>> {
+    let mut lines = reports.into_iter();
+    let line = lines.find(|tool| tool.name == POWERSHELL.name)?;
+    Some(vec![ToolReport {
+        name: line.name,
+        ok: line.ok,
+        bringing: line.bringing,
+        help: line.help,
+        unchecked: line.unchecked,
+        ..ToolReport::default()
+    }])
+}
+
+/// Whether `search` finds the PowerShell 7 a model's shell on Windows needs, beside the sandbox:
+/// without one there is none in it either. It says nothing elsewhere.
+pub fn look(search: &Search) -> Option<Vec<ToolReport>> {
+    if !search.windows {
+        return None;
+    }
+    let found = POWERSHELL.search(search);
+    let numbers = |tool: &FoundTool| tool.version.map(|number| number.to_string()).join(".");
+    Some(vec![ToolReport {
+        name: POWERSHELL.name.to_owned(),
+        ok: found.is_some(),
+        version: found.as_ref().map(numbers),
+        brought: found.as_ref().is_some_and(|tool| tool.brought),
+        why: found.is_none().then(|| "not found".to_owned()),
+        help: found.is_none().then(|| POWERSHELL.help.to_owned()),
+        ..ToolReport::default()
+    }])
+}
+
+/// Where to search for tools.
+#[derive(Clone)]
+pub struct Search<'a> {
+    pub windows: bool,
+    /// Where Windows installs programs for all users.
+    pub program_files: Option<PathBuf>,
+    pub path: Option<OsString>,
+    /// Where Proofkin's copies are ([`tools_folder`]).
+    pub tools: Option<PathBuf>,
+    /// What a program says of its version, if it answers.
+    pub version: &'a (dyn Fn(&Path) -> Option<String> + Sync),
+    /// The program a version manager's script `node.cmd` really runs, if it says.
+    pub behind: &'a (dyn Fn(&Path) -> Option<PathBuf> + Sync),
+}
+
+impl Search<'static> {
+    /// This machine, as this process sees it.
+    pub fn here() -> Self {
+        Self {
+            windows: cfg!(windows),
+            program_files: std::env::var_os("ProgramFiles").map(PathBuf::from),
+            path: std::env::var_os("PATH"),
+            tools: tools_folder(),
+            version: &installed_version,
+            behind: &node_behind,
+        }
+    }
+}
+
+/// Where Proofkin's copies of tools are: `tools`, beside the installed program.
+pub fn tools_folder() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("tools"))
+}
+
+/// A program that may do, and its own folder, links followed.
+struct Candidate {
+    program: PathBuf,
+    folder: PathBuf,
+}
+
+impl Candidate {
+    fn new(program: PathBuf) -> Option<Self> {
+        let real = without_verbatim(std::fs::canonicalize(&program).ok()?);
+        let folder = real.parent()?;
+        (folder.parent().is_some() && nameable_folder(folder)).then(|| Self {
+            folder: folder.to_path_buf(),
+            program,
+        })
+    }
+}
+
+impl Tool {
+    /// The tool to use: the machine's, else, on Windows, Proofkin's copy. Of those installed for
+    /// all users that is the newest that will do; the one on `PATH` is what a command runs, so it
+    /// is used whatever its version. None for the tools [`RustToolchain`] and
+    /// [`super::FoundLinker`] find.
+    pub fn search(&self, search: &Search) -> Option<FoundTool> {
+        if self.windows_only && !search.windows {
+            return None;
+        }
+        let candidates = match self.found_by {
+            FoundBy::ProgramFiles { folder, program } => search
+                .program_files
+                .as_deref()
+                .map(|root| for_all_users(root, folder, program))
+                .unwrap_or_default(),
+            FoundBy::Path(names) => search
+                .path
+                .as_deref()
+                .and_then(|path| on_path(path, names))
+                .and_then(|program| {
+                    // The sandbox needs the folder of the one it runs, not the script's.
+                    let script = program.extension().is_some_and(|ext| ext == "cmd");
+                    Candidate::new(if script {
+                        (search.behind)(&program)?
+                    } else {
+                        program
+                    })
+                })
+                .into_iter()
+                .collect(),
+            FoundBy::RustHomes | FoundBy::Msvc => return None,
+        };
+        let any = matches!(self.found_by, FoundBy::Path(_));
+        candidates
+            .into_iter()
+            .filter_map(|found| {
+                let said = (search.version)(&found.program)?;
+                let version = version_in(&said)?;
+                let will_do = self.will_do(version) && !self.is_preview(&said);
+                (any || will_do).then_some(FoundTool {
+                    folder: found.folder,
+                    version,
+                    brought: false,
+                })
+            })
+            .max_by_key(|found| found.version)
+            .or_else(|| self.brought_copy(search))
+    }
+
+    pub fn will_do(&self, version: Version) -> bool {
+        self.oldest.is_none_or(|oldest| version >= oldest)
+    }
+
+    /// Whether what it `said` is the version of a preview, which never counts for a tool that is
+    /// installed for all users, whatever its folder is named.
+    pub(crate) fn is_preview(&self, said: &str) -> bool {
+        matches!(self.found_by, FoundBy::ProgramFiles { .. })
+            && version_word(said)
+                .and_then(|word| word.split('+').next())
+                .is_some_and(|version| version.contains('-'))
+    }
+
+    /// `found`, a copy Proofkin brought, held for use, so that no agent removes it meanwhile.
+    /// None when one is removing it, or did.
+    pub(super) fn hold(&self, found: &FoundTool) -> std::io::Result<Option<InUse>> {
+        let version = found.folder.file_name().and_then(OsStr::to_str);
+        let tools = found.folder.parent().and_then(Path::parent);
+        let (Some(brought), Some(version), Some(tools)) = (&self.brought, version, tools) else {
+            return Ok(None);
+        };
+        brought_tools::hold(brought.name, version, tools)
+    }
+
+    /// Proofkin's copy: of the version this release names, else, until that one is there, the
+    /// newest that will do of those other releases brought.
+    fn brought_copy(&self, search: &Search) -> Option<FoundTool> {
+        let brought = self.brought.as_ref().filter(|_| search.windows)?;
+        let tools = search.tools.as_deref()?;
+        let copy = |version: &str| brought_version(brought, version, tools);
+        copy(brought.version).or_else(|| {
+            std::fs::read_dir(tools.join(brought.name))
+                .ok()?
+                .flatten()
+                .filter_map(|entry| copy(entry.file_name().to_str()?))
+                .filter(|found| self.will_do(found.version))
+                .max_by_key(|found| found.version)
+        })
+    }
+}
+
+/// The copy of `brought` in `version` that Proofkin brought to `tools`: never a link in its place,
+/// or in its program's, which could have the sandbox read and run another folder.
+fn brought_version(brought: &Brought, version: &str, tools: &Path) -> Option<FoundTool> {
+    if !version.starts_with(|first: char| first.is_ascii_digit())
+        || !brought_tools::is_there(brought.name, version, tools)
+    {
+        return None;
+    }
+    let folder = tools.join(brought.name).join(version);
+    let program = std::fs::symlink_metadata(folder.join(brought.program));
+    if !program.is_ok_and(|program| program.is_file()) {
+        return None;
+    }
+    let folder = without_verbatim(std::fs::canonicalize(&folder).ok()?);
+    nameable_folder(&folder).then_some(FoundTool {
+        folder,
+        version: version_in(version)?,
+        brought: true,
+    })
+}
+
+/// Each release of a tool installed for all users: `program` in a folder of `folder` in
+/// `program_files`. Not a preview, nor a link that leads out of Program Files or to a
+/// Microsoft Store install.
+fn for_all_users(program_files: &Path, folder: &str, program: &str) -> Vec<Candidate> {
+    let Ok(root) = std::fs::canonicalize(program_files).map(without_verbatim) else {
+        return Vec::new();
+    };
+    std::fs::read_dir(program_files.join(folder))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            !name.contains("preview")
+        })
+        .filter_map(|entry| Candidate::new(entry.path().join(program)))
+        .filter(|found| {
+            is_within(&found.folder, &root)
+                && !in_folder_named(&found.folder, |name| name == "windowsapps")
+        })
+        .collect()
+}
+
+/// The first program on `path` with one of `names`, the earlier name first in a folder. Not one
+/// in a relative folder, which is another wherever the agent starts: a shared one, say, where
+/// a step could put a program for the agent to run outside the sandbox.
+fn on_path(path: &OsStr, names: &[&str]) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|program| program.is_file())
+}
+
+/// How long a program may take to say its version and close its output.
+const VERSION_LIMIT: Duration = Duration::from_secs(10);
+
+/// What programs said of their versions, by their files and when those changed: each session's
+/// sandbox needs them again. One that said none is asked again.
+static VERSIONS: Mutex<Option<HashMap<(PathBuf, SystemTime), String>>> = Mutex::new(None);
+
+/// What `program --version` says, asked once for each file.
+fn installed_version(program: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(program).ok()?;
+    let changed = real.metadata().ok()?.modified().ok()?;
+    let key = (real, changed);
+    let known = |versions: &Option<HashMap<_, String>>| versions.as_ref()?.get(&key).cloned();
+    if let Some(version) = known(&VERSIONS.lock().unwrap()) {
+        return Some(version);
+    }
+    let said = answer(program, &["--version"], VERSION_LIMIT)?;
+    version_in(&said)?;
+    VERSIONS
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(key, said.clone());
+    Some(said)
+}
+
+/// The Node.js that `script`, a version manager's `node.cmd`, really runs. It is asked each time:
+/// another version may be set without a change of the script.
+fn node_behind(script: &Path) -> Option<PathBuf> {
+    let said = answer(script, &["-p", "process.execPath"], VERSION_LIMIT)?;
+    let real = PathBuf::from(said.trim());
+    (real.is_absolute() && real.is_file()).then_some(real)
+}
+
+/// The most of a program's answer that is read.
+const MAX_ANSWER: u64 = 64 * 1024;
+
+/// What `program` prints with `args`, if it succeeds. None when it hasn't ended within `limit`
+/// with its output closed, which a process it started may hold open. All of them end either way.
+fn answer(program: &Path, args: &[&str], limit: Duration) -> Option<String> {
+    let asked = async {
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut tree = Tree::spawn(&mut command).ok()?;
+        let mut out = tree.child().stdout.take()?.take(MAX_ANSWER);
+        let mut said = Vec::new();
+        out.read_to_end(&mut said).await.ok()?;
+        let ended = tree.wait().await.ok()?;
+        let said = String::from_utf8_lossy(&said).into_owned();
+        ended.success().then_some(said)
+    };
+    // The caller's thread may be a Tokio runtime's, which can't block on another one.
+    let ask = || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().ok()?;
+        let said = runtime.block_on(async { tokio::time::timeout(limit, asked).await });
+        // A read that nothing ends isn't waited for.
+        runtime.shutdown_background();
+        said.ok()?
+    };
+    std::thread::scope(|scope| scope.spawn(ask).join().ok()?)
+}
+
+fn version_word(said: &str) -> Option<&str> {
+    said.split_whitespace()
+        .map(|word| word.trim_start_matches('v'))
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The version in `PowerShell 7.7.1`, `v26.15.1` or `git version 2.47.1.windows.1`.
+pub(crate) fn version_in(said: &str) -> Option<Version> {
+    let mut numbers = version_word(said)?
+        .split(['.', '-', '+'])
+        .map_while(|part| part.parse().ok());
+    Some([
+        numbers.next()?,
+        numbers.next().unwrap_or(0),
+        numbers.next().unwrap_or(0),
+    ])
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// `tool`, whose archive for this machine is at `url`, with the tool in its folder `root`.
+    pub(crate) fn brought_from(
+        tool: &Tool,
+        url: &'static str,
+        sha256: &'static str,
+        root: Option<&'static str>,
+    ) -> &'static Tool {
+        let brought = tool.brought.unwrap();
+        let archives = brought.archives.map(|archive| Archive {
+            arch: std::env::consts::ARCH,
+            url,
+            sha256,
+            root,
+            ..archive
+        });
+        Box::leak(Box::new(Tool {
+            brought: Some(Brought {
+                archives,
+                ..brought
+            }),
+            ..*tool
+        }))
+    }
+
+    /// A machine whose programs' files hold what they say their version is.
+    pub(crate) struct FakeMachine {
+        pub root: tempfile::TempDir,
+        pub path: Vec<PathBuf>,
+    }
+
+    impl FakeMachine {
+        pub(crate) fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(root.path().join("Program Files")).unwrap();
+            Self {
+                root,
+                path: Vec::new(),
+            }
+        }
+
+        /// The folder `at`, links followed.
+        pub(crate) fn folder(&self, at: &str) -> PathBuf {
+            let real = self.root.path().join(at).canonicalize().unwrap();
+            without_verbatim(real)
+        }
+
+        pub(crate) fn install(&self, at: &str, program: &str, says: &str) -> PathBuf {
+            std::fs::create_dir_all(self.root.path().join(at)).unwrap();
+            let folder = self.folder(at);
+            std::fs::write(folder.join(program), says).unwrap();
+            folder
+        }
+
+        /// Puts a Node.js in the folder `at`, on `PATH`.
+        pub(crate) fn node_on_path(&mut self, at: &str, says: &str) -> PathBuf {
+            let program = format!("node{}", std::env::consts::EXE_SUFFIX);
+            let folder = self.install(at, &program, says);
+            self.path.push(folder.clone());
+            folder
+        }
+
+        /// Proofkin's copy of `tool`.
+        pub(crate) fn bring(&self, tool: &Tool) -> PathBuf {
+            self.bring_version(tool, tool.brought.unwrap().version)
+        }
+
+        /// The copy of `tool` that a release naming `version` brought.
+        pub(crate) fn bring_version(&self, tool: &Tool, version: &str) -> PathBuf {
+            let brought = tool.brought.unwrap();
+            let at = format!("proofkin/tools/{}/{version}", brought.name);
+            let folder = self.install(&at, brought.program, "");
+            std::fs::write(folder.with_file_name(format!("{version}.lock")), "").unwrap();
+            folder
+        }
+
+        pub(crate) fn search(&self, windows: bool) -> Search<'static> {
+            let root = without_verbatim(self.root.path().canonicalize().unwrap());
+            Search {
+                windows,
+                program_files: Some(self.folder("Program Files")),
+                path: Some(std::env::join_paths(&self.path).unwrap()),
+                tools: Some(root.join("proofkin").join("tools")),
+                version: &|program| std::fs::read_to_string(program).ok(),
+                behind: &node_behind,
+            }
+        }
+
+        fn found(&self, tool: &Tool) -> Option<(PathBuf, Version, bool)> {
+            let found = tool.search(&self.search(true))?;
+            Some((found.folder, found.version, found.brought))
+        }
+    }
+
+    /// Issue #4895: a later release's start doesn't remove the copies a Copilot CLI's shell
+    /// uses, as long as they are held for it.
+    #[tokio::test]
+    async fn the_copies_held_for_a_copilot_cli_stay_until_it_lets_them_go() {
+        let mut machine = FakeMachine::new();
+        let folder = machine.bring(&POWERSHELL);
+        machine.node_on_path("nodejs", "v22.1.0");
+        let search = machine.search(true);
+        let look = move || BuildTools::locate(None, Some(&search));
+        let (_, held) = BuildTools::held(look).await.unwrap();
+        assert_eq!(held.len(), 1, "the machine's own Node.js needs none");
+        let tools = folder.parent().unwrap().parent().unwrap();
+        let upgrade = || brought_tools::remove_older("powershell", "999.0.0", tools).unwrap();
+        assert!(upgrade().removed.is_empty() && folder.exists());
+        drop(held);
+        assert_eq!(upgrade().removed.len(), 1);
+        assert!(!folder.exists());
+    }
+
+    /// The remover has its lock before its folder goes.
+    #[tokio::test]
+    async fn a_copy_that_is_being_removed_is_never_used_and_another_takes_its_place() {
+        let machine = FakeMachine::new();
+        let older = machine.bring_version(&POWERSHELL, "7.5.0");
+        let going = machine.bring(&POWERSHELL);
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(going.with_file_name("7.7.1.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let search = machine.search(true);
+        let find = move || BuildTools::locate(None, Some(&search));
+        let (tools, held) = BuildTools::held(find.clone()).await.unwrap();
+        assert!(tools.powershell.is_none() && held.is_empty());
+
+        let looks = Arc::new(AtomicUsize::new(0));
+        let counted = looks.clone();
+        let look = move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+                std::fs::remove_dir_all(&going).unwrap();
+            }
+            find()
+        };
+        let (tools, held) = BuildTools::held(look).await.unwrap();
+        assert_eq!(tools.powershell.map(|found| found.folder), Some(older));
+        assert_eq!((held.len(), looks.load(Ordering::SeqCst)), (1, 2));
+    }
+
+    /// The look asks programs their version, which may take seconds each.
+    #[tokio::test]
+    async fn the_runtimes_other_tasks_run_while_the_tools_to_hold_are_looked_for() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let told = Mutex::new(told);
+        let look = move || {
+            let heard = told.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            heard.expect("the runtime's one thread is free for the other task");
+            BuildTools::default()
+        };
+        tokio::spawn(async move { tell.send(()) });
+        let (tools, held) = BuildTools::held(look).await.unwrap();
+        assert_eq!((tools, held.len()), (BuildTools::default(), 0));
+    }
+
+    #[test]
+    fn powershell_7_is_the_machines_newest_for_all_users_that_will_do_else_proofkins_copy() {
+        let mut machine = FakeMachine::new();
+        machine.install(
+            "Windows/System32/WindowsPowerShell/v1.0",
+            "powershell.exe",
+            "5.1.0",
+        );
+        assert_eq!(
+            machine.found(&POWERSHELL),
+            None,
+            "Windows PowerShell never counts"
+        );
+
+        // From the Microsoft Store, for one user, a preview and one that is too old.
+        let store = "Program Files/WindowsApps/Microsoft.PowerShell_7.6.0.0_x64__8wekyb3d8bbwe";
+        let user = "Users/ann/AppData/Local";
+        for (at, says) in [
+            (store.to_owned(), "PowerShell 7.6.0"),
+            (format!("{user}/Microsoft/WindowsApps"), "PowerShell 7.6.0"),
+            (format!("{user}/Microsoft/PowerShell/7"), "PowerShell 7.6.0"),
+        ] {
+            let folder = machine.install(&at, "pwsh.exe", says);
+            machine.path.push(folder);
+        }
+        for (at, says) in [
+            ("7-preview", "7.8.0-preview.1"),
+            ("7", "PowerShell 7.8.0-rc.1"),
+            ("7.3", "7.3.12"),
+        ] {
+            machine.install(&format!("Program Files/PowerShell/{at}"), "pwsh.exe", says);
+        }
+        assert_eq!(machine.found(&POWERSHELL), None);
+        let copy = machine.bring(&POWERSHELL);
+        assert_eq!(machine.found(&POWERSHELL), Some((copy, [7, 7, 1], true)));
+
+        let seven = machine.install("Program Files/PowerShell/7", "pwsh.exe", "PowerShell 7.4.0");
+        assert_eq!(machine.found(&POWERSHELL), Some((seven, [7, 4, 0], false)));
+        let newer = machine.install("Program Files/PowerShell/7.10", "pwsh.exe", "7.10.2");
+        assert_eq!(machine.found(&POWERSHELL), Some((newer, [7, 10, 2], false)));
+        assert_eq!(POWERSHELL.search(&machine.search(false)), None);
+    }
+
+    #[test]
+    fn a_look_beside_the_sandbox_says_only_whether_the_machine_has_a_powershell_7() {
+        let machine = FakeMachine::new();
+        let told = |windows: bool| look(&machine.search(windows));
+        let missing = ToolReport {
+            name: "PowerShell 7".into(),
+            why: Some("not found".into()),
+            help: Some(POWERSHELL.help.into()),
+            ..ToolReport::default()
+        };
+        assert_eq!(told(true), Some(vec![missing.clone()]));
+        assert_eq!(told(false), None, "Linux and macOS need none");
+        machine.install("Program Files/PowerShell/7", "pwsh.exe", "PowerShell 7.4.0");
+        let there = ToolReport {
+            name: "PowerShell 7".into(),
+            ok: true,
+            version: Some("7.4.0".into()),
+            ..ToolReport::default()
+        };
+        assert_eq!(told(true), Some(vec![there.clone()]));
+
+        // What a boss makes of each line. None says nothing, as an older worker's.
+        let why = |line: &ToolReport| no_powershell(Some(std::slice::from_ref(line)));
+        assert_eq!(why(&there), None);
+        assert_eq!(why(&missing), Some(NoPowershell::Missing));
+        let bringing = ToolReport {
+            bringing: true,
+            ..missing.clone()
+        };
+        assert_eq!(why(&bringing), Some(NoPowershell::Bringing));
+        let no_sandbox = ToolReport {
+            help: Some("update the Copilot CLI".into()),
+            ..missing
+        };
+        assert_eq!(why(&no_sandbox), Some(NoPowershell::Other));
+        assert_eq!(no_powershell(None), None);
+    }
+
+    /// The shell check of a step sees them as it sees a model's commands: one it refused would
+    /// never answer, and its tool be MISS everywhere.
+    #[test]
+    fn the_shell_check_lets_each_tool_say_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::llm::policy::Workspace::new(dir.path()).unwrap();
+        for tool in TOOLS {
+            let refused = workspace.check_command(tool.version_command);
+            assert_eq!(refused, None, "{}", tool.name);
+        }
+    }
+
+    /// A link in the place of Proofkin's copy, or of its program, isn't the copy it checked, nor
+    /// is a folder it didn't make; a link on the way to all of its copies is followed, as the
+    /// sandbox needs the folder it leads to.
+    #[test]
+    fn proofkins_copy_is_never_a_link_and_is_named_by_its_real_folder() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = FakeMachine::new();
+        let copy = machine.bring(&POWERSHELL);
+        let elsewhere = machine.install("elsewhere/7.7.1", "pwsh.exe", "");
+        std::fs::write(elsewhere.with_file_name("7.7.1.lock"), "").unwrap();
+        let tools = copy.parent().unwrap().parent().unwrap().to_path_buf();
+        let found = |tools: &Path| {
+            let mut search = machine.search(true);
+            search.tools = Some(tools.to_path_buf());
+            POWERSHELL.search(&search).map(|found| found.folder)
+        };
+        let linked = machine.root.path().join("linked");
+        link_dir(&tools, &linked);
+        assert_eq!(found(&linked), Some(copy.clone()));
+
+        let lock = copy.with_file_name("7.7.1.lock");
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(found(&tools), None, "a folder Proofkin didn't make");
+        std::fs::write(lock, "").unwrap();
+        std::fs::remove_dir_all(&copy).unwrap();
+        link_dir(&elsewhere, &copy);
+        assert_eq!(found(&tools), None, "a version that is a link");
+        let named = machine.root.path().join("named");
+        std::fs::create_dir(&named).unwrap();
+        link_dir(elsewhere.parent().unwrap(), &named.join("powershell"));
+        assert_eq!(found(&named), None, "a tool's folder that is a link");
+    }
+
+    /// A link in Program Files to an install for one user or from the Store isn't one for all
+    /// users.
+    #[test]
+    fn a_link_in_program_files_doesnt_make_an_install_one_for_all_users() {
+        let machine = FakeMachine::new();
+        let user = machine.install("Users/ann/pwsh", "pwsh.exe", "7.6.0");
+        let store = machine.install("Program Files/WindowsApps/pwsh", "pwsh.exe", "7.6.0");
+        std::fs::create_dir(machine.root.path().join("Program Files/PowerShell")).unwrap();
+        let installs = machine.folder("Program Files/PowerShell");
+        crate::llm::policy::tests::link_dir(&user, &installs.join("7"));
+        crate::llm::policy::tests::link_dir(&store, &installs.join("8"));
+        assert_eq!(machine.found(&POWERSHELL), None);
+    }
+
+    /// Until the version this release names is there, the newest copy that will do of those
+    /// other releases brought is used, and held by its own version.
+    #[test]
+    fn an_older_copy_that_will_do_is_used_and_held_until_the_named_version_is_there() {
+        let machine = FakeMachine::new();
+        machine.bring_version(&POWERSHELL, "7.3.9");
+        assert_eq!(machine.found(&POWERSHELL), None, "too old");
+        machine.bring_version(&POWERSHELL, "7.4.10");
+        let older = machine.bring_version(&POWERSHELL, "7.5.0");
+        let used = Some((older.clone(), [7, 5, 0], true));
+        assert_eq!(machine.found(&POWERSHELL), used);
+        let found = POWERSHELL.search(&machine.search(true)).unwrap();
+        let held = POWERSHELL.hold(&found).unwrap().unwrap();
+
+        let named = machine.bring(&POWERSHELL);
+        assert_eq!(machine.found(&POWERSHELL), Some((named, [7, 7, 1], true)));
+        let tools = older.parent().unwrap().parent().unwrap();
+        let upgrade = || brought_tools::remove_older("powershell", "7.7.1", tools).unwrap();
+        assert_eq!(upgrade().kept, [("7.5.0".into(), "in use".into())]);
+        drop(held);
+        assert_eq!(upgrade().removed, ["7.5.0"]);
+    }
+
+    /// Work may need the Node.js the machine has, whatever its version: Proofkin's takes the
+    /// place of none.
+    #[test]
+    fn node_is_the_machines_whatever_its_version_else_on_windows_proofkins_copy() {
+        let mut machine = FakeMachine::new();
+        assert_eq!(machine.found(&NODE), None);
+        let copy = machine.bring(&NODE);
+        assert_eq!(machine.found(&NODE), Some((copy, [26, 15, 1], true)));
+        assert_eq!(NODE.search(&machine.search(false)), None);
+
+        // Only the first on PATH counts: it is the one a command runs.
+        let first = machine.node_on_path("nodejs", "v16.20.2");
+        machine.node_on_path("other", "v22.1.0");
+        assert_eq!(machine.found(&NODE), Some((first, [16, 20, 2], false)));
+    }
+
+    /// A version manager may put only a script on `PATH`: the sandbox gets the folder of the
+    /// Node.js that one runs, and neither Proofkin's copy nor a later one takes its place.
+    #[cfg(windows)]
+    #[test]
+    fn a_node_cmd_on_path_is_the_machines_node_it_runs_unless_a_node_exe_is_beside_it() {
+        let mut machine = FakeMachine::new();
+        let copy = machine.bring(&NODE);
+        let real = machine.install("versions/22", "node.exe", "v22.1.0");
+        let script = format!("@echo {}\r\n", real.join("node.exe").display());
+        let shims = machine.install("shims", "node.cmd", &script);
+        machine.path.push(shims.clone());
+        machine.node_on_path("later", "v24.1.0");
+        assert_eq!(machine.found(&NODE), Some((real, [22, 1, 0], false)));
+
+        std::fs::write(shims.join("node.exe"), "v20.1.0").unwrap();
+        let beside = Some((shims.clone(), [20, 1, 0], false));
+        assert_eq!(machine.found(&NODE), beside);
+
+        // A script that runs no Node.js is none.
+        std::fs::remove_file(shims.join("node.exe")).unwrap();
+        std::fs::write(shims.join("node.cmd"), "@exit /b 1\r\n").unwrap();
+        assert_eq!(machine.found(&NODE), Some((copy, [26, 15, 1], true)));
+    }
+
+    /// As a version manager's script may that starts an updater and ends.
+    #[test]
+    fn a_program_whose_output_stays_open_has_no_version_and_what_it_started_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join(NODE_NAMES[NODE_NAMES.len() - 1]);
+        #[cfg(windows)]
+        {
+            let waits =
+                "@powershell -NoProfile -Command Start-Sleep 3\r\n@echo late>\"%~dp0late\"\r\n";
+            std::fs::write(dir.path().join("waits.cmd"), waits).unwrap();
+            let starts = "@echo v22.1.0\r\n@start /b cmd /c \"%~dp0waits.cmd\"\r\n";
+            std::fs::write(&program, starts).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let starts = "#!/bin/sh\necho v22.1.0\n(sleep 5; echo late >\"${0%/*}/late\") &\n";
+            std::fs::write(&program, starts).unwrap();
+            let runs = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, runs).unwrap();
+        }
+        let said = answer(&program, &["--version"], Duration::from_secs(1));
+        assert_eq!(said, None);
+        std::thread::sleep(Duration::from_secs(7));
+        assert!(!dir.path().join("late").exists(), "what it started ran on");
+    }
+
+    /// As that script may with an updater whose output goes elsewhere. On Windows the job ends it.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_program_that_said_its_version_left_running_ends_with_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("node");
+        let starts = "#!/bin/sh\necho v22.1.0\n\
+                      (sleep 3; echo late >\"${0%/*}/late\") >/dev/null 2>&1 &\n";
+        std::fs::write(&program, starts).unwrap();
+        let runs = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, runs).unwrap();
+        let said = answer(&program, &["--version"], VERSION_LIMIT);
+        assert_eq!(said.as_deref().map(str::trim), Some("v22.1.0"));
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(!dir.path().join("late").exists(), "what it started ran on");
+    }
+
+    #[test]
+    fn a_program_in_a_relative_folder_on_path_is_never_the_machines() {
+        // This test's own program, whose folder is known by both its paths where it was built in
+        // the folder it runs in.
+        let program = std::env::current_exe().unwrap();
+        let name = program.file_name().unwrap().to_str().unwrap();
+        let folder = program.parent().unwrap();
+        assert!(on_path(folder.as_os_str(), &[name]).is_some());
+        if let Ok(relative) = folder.strip_prefix(std::env::current_dir().unwrap()) {
+            assert!(relative.join(name).is_file());
+            assert!(on_path(relative.as_os_str(), &[name]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_tools_version_is_read_from_what_it_says() {
+        for (said, version) in [
+            ("PowerShell 7.7.1\r\n", Some([7, 7, 1])),
+            ("PowerShell 7.7.0-preview.1", Some([7, 7, 0])),
+            ("v26.15.1\n", Some([26, 15, 1])),
+            ("git version 2.47.1.windows.1", Some([2, 47, 1])),
+            ("Volta error: Node is not available.", None),
+        ] {
+            assert_eq!(version_in(said), version, "{said}");
+        }
+    }
+
+    /// What the PowerShell 7 row is for: Windows PowerShell 5.1 takes a program that writes to
+    /// its error stream under `2>&1` for a failure, whatever it ends with. Without a PowerShell 7
+    /// it is skipped, but not in CI, whose machines have one.
+    #[cfg(windows)]
+    #[test]
+    fn in_powershell_7_only_a_programs_exit_code_makes_it_fail_whatever_it_writes_to_stderr() {
+        let Some(pwsh) = POWERSHELL.search(&Search::here()) else {
+            assert!(std::env::var_os("CI").is_none(), "{}", POWERSHELL.help);
+            eprintln!("skipped: no PowerShell 7 here: {}", POWERSHELL.help);
+            return;
+        };
+        for (code, succeeded) in [(0, "True"), (101, "False")] {
+            let script = format!(
+                "$ErrorActionPreference = 'Stop'; \
+                 cmd /d /c 'echo a note 1>&2& exit {code}' 2>&1; \
+                 \"succeeded: $?, code: $LASTEXITCODE\"; exit $LASTEXITCODE"
+            );
+            let out = std::process::Command::new(pwsh.folder.join("pwsh.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            let told = format!("succeeded: {succeeded}, code: {code}");
+            assert!(said.contains("a note") && said.contains(&told), "{out:?}");
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+        }
+    }
+}

@@ -59,6 +59,7 @@ mod repo_links;
 mod saved_changes;
 mod slots;
 mod tasks;
+mod tool_reports;
 mod upgrade_holds;
 mod workspace;
 pub(crate) use approvals::ApprovalSteps;
@@ -299,6 +300,14 @@ pub struct AgentConfig {
     /// Python, Go, the .NET SDK...) are looked up there and told to peers in their share info
     /// (see [`crate::check_tools::share_tools`]). None: it tells none.
     pub tool_path: Option<std::ffi::OsString>,
+    /// Checks in the sandbox the tools a model's shell needs, when the agent starts and when it
+    /// has another one, told to its peers. A task whose model gets a shell is refused while it
+    /// finds no PowerShell 7 on Windows. None: it tells only of those that `shell_tools` misses.
+    pub tool_check: Option<Arc<dyn crate::tool_check::ToolCheck>>,
+    /// Looks beside the sandbox for the tools a model's shell needs (see
+    /// [`crate::llm::policy::tools::look`]), often: one that isn't there isn't in the sandbox
+    /// either. None: it looks for none.
+    pub shell_tools: Option<ShellToolsProbe>,
     /// Reviews pull requests for peers its owner opts in for (see
     /// [`crate::pulls::peer_review`]). None: it reviews for no one.
     pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
@@ -408,7 +417,9 @@ impl AgentConfig {
             publisher: None,
             standin: None,
             rust_tools: None,
+            shell_tools: None,
             tool_path: None,
+            tool_check: None,
             reviewer: None,
             accounts: None,
             peer_usage: None,
@@ -744,6 +755,10 @@ fn stopped_on_purpose(stopped: &str) -> bool {
         .is_some_and(crate::profile::name_ok)
 }
 
+/// Looks beside the sandbox for the tools a model's shell needs, blocking (see
+/// [`AgentConfig::shell_tools`]). None: it has nothing to say of them, as off Windows.
+pub type ShellToolsProbe = Arc<dyn Fn() -> Option<Vec<crate::protocol::ToolReport>> + Send + Sync>;
+
 /// How busy a peer says it is with other agents' tasks (see [`Message::Load`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PeerLoad {
@@ -772,6 +787,11 @@ pub struct PeerLoad {
     /// counted there already, when it doesn't hold the step back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota: Option<QuotaStand>,
+    /// It is a Windows worker that reports no PowerShell 7 for its models' shell (#4895), and
+    /// why: it refuses each Copilot task whose model gets one. None when it has one or doesn't
+    /// say, as older peers don't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_powershell: Option<crate::llm::policy::tools::NoPowershell>,
 }
 
 impl PeerLoad {
@@ -939,6 +959,9 @@ struct PeerHandle {
     /// What its work keeps on disk and its last cleanup, as its load last said (#1614); none
     /// from older agents, or while it withholds its machine's readings from this agent.
     housekeeping: Option<crate::housekeeping::Report>,
+    /// The tools a model's shell needs there, as its load last said (#4895); none from older
+    /// agents, and only its PowerShell 7 while it withholds its machine's readings.
+    tools: Option<Vec<crate::protocol::ToolReport>>,
     models: crate::models::Models,
     offers: crate::models::Offers,
     private_chat: bool,
@@ -1448,6 +1471,9 @@ struct TaskRun {
     /// The pull request step it is, whose rounds count once toward its requester's hourly
     /// quota (see [`quota::StepKey`]).
     step: Option<quota::StepKey>,
+    /// The allowlist entry whose hourly quota it counted toward, and when: none for a round of a
+    /// step counted before (see [`Inner::uncount`]).
+    in_quota: Option<(EndpointId, Instant)>,
     /// What its worktree hands on of the work it keeps once its requester stops it (#4837).
     left: Arc<crate::worktree::Handover>,
 }
@@ -1547,6 +1573,11 @@ struct Inner {
     /// [`Inner::watch_toolchains`]), and what was last found of them, by folder.
     tool_path: Option<std::ffi::OsString>,
     share_tools: Mutex<BTreeMap<String, Vec<crate::protocol::ShareTool>>>,
+    /// See [`AgentConfig::shell_tools`], held while it looks so that what an earlier look found
+    /// never replaces what a later one did.
+    shell_tools: Option<tokio::sync::Mutex<ShellToolsProbe>>,
+    /// Whether it checks them in the sandbox (see [`AgentConfig::tool_check`]).
+    checks_tools: bool,
     /// Asks GitHub about its linked repositories (see [`Inner::watch_github_policy`]).
     github_policy: Option<Arc<dyn crate::github_policy::GithubPolicy>>,
     /// What GitHub last answered, by folder: the repository checked, when it was asked, and
@@ -1590,6 +1621,8 @@ struct Inner {
     served_finished: Notify,
     /// Wakes its housekeeping when one of its tasks ends (see [`AgentConfig::housekeeping`]).
     housekeeping_due: Notify,
+    /// Wakes [`Inner::watch_tools`] when the tools need another check.
+    tools_due: Notify,
     /// What its bosses' runs still need of its tasks' branches (#4182).
     heard: branch_needs::Heard,
     /// Its runs going on that resume others, but the web UI's (see
@@ -1893,6 +1926,8 @@ impl Agent {
             toolchains: Mutex::default(),
             tool_path: config.tool_path,
             share_tools: Mutex::default(),
+            shell_tools: config.shell_tools.map(tokio::sync::Mutex::new),
+            checks_tools: config.tool_check.is_some(),
             github_policy: config.github_policy,
             repo_checks: Mutex::default(),
             github_recheck: config.github_recheck,
@@ -1914,6 +1949,7 @@ impl Agent {
             served: Mutex::default(),
             served_finished: Notify::new(),
             housekeeping_due: Notify::new(),
+            tools_due: Notify::new(),
             heard: branch_needs::Heard::new(config.housekeeping.clone()),
             resuming: watch::Sender::default(),
             announced: Mutex::new(HashSet::new()),
@@ -2009,6 +2045,12 @@ impl Agent {
         }
         if inner.rust_tools.is_some() || inner.tool_path.is_some() {
             tokio::spawn(inner.clone().watch_toolchains());
+        }
+        if let Some(tools) = config.tool_check {
+            tokio::spawn(inner.clone().watch_tools(tools));
+        }
+        if inner.shell_tools.is_some() {
+            tokio::spawn(inner.clone().watch_shell_tools());
         }
         if inner.github_policy.is_some() && inner.repos_path.is_some() {
             tokio::spawn(inner.clone().watch_github_policy());
@@ -2478,12 +2520,16 @@ impl Agent {
     }
 
     /// First connected peer (by name) that serves `provider`, preferring one not paused, then
-    /// one whose sign-in to it hasn't failed.
+    /// one whose sign-in to it hasn't failed, then, for Copilot, one that doesn't say it has no
+    /// PowerShell 7 for its models' shell (#4895).
     pub fn find_peer(&self, provider: Provider) -> Option<PeerInfo> {
+        let no_shell = |p: &PeerInfo| {
+            provider == Provider::Copilot && p.load.is_some_and(|load| load.no_powershell.is_some())
+        };
         self.peers()
             .into_iter()
             .filter(|p| p.capabilities.contains(&provider))
-            .min_by_key(|p| (p.pause().is_some(), p.signed_out(provider)))
+            .min_by_key(|p| (p.pause().is_some(), p.signed_out(provider), no_shell(p)))
     }
 
     /// The current allowlist.

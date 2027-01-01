@@ -1,0 +1,92 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-UNCHECKED-4895",
+      "area": "sandbox",
+      "claim": "A check of a model's shell that got no answer, because a command ran beside the sandbox or hung, reports PowerShell 7 as MISS but refuses no work and keeps no step away while the look beside the sandbox finds one that will do. Without one there, the worker still refuses. A host without a sandbox gives its models no shell, so it refuses nothing with or without a PowerShell 7 (issue #4895).",
+      "tests": [
+        "lib::tool_check::a_host_without_a_sandbox_refuses_no_work_with_or_without_a_powershell_7",
+        "lib::tool_check::a_command_beside_the_sandbox_refuses_no_work_while_the_machine_has_powershell_7",
+        "lib::tool_check::a_check_that_hung_refuses_no_work_while_the_machine_has_powershell_7",
+        "lib::agent::tool_reports::a_powershell_7_that_is_there_serves_while_the_check_or_a_download_says_nothing_of_it"
+      ]
+    },
+    {
+      "id": "TOOLS-BRING-AGAIN-4895",
+      "area": "workspace",
+      "claim": "A tool whose download failed for a reason that may pass is tried again with a growing wait while the worker runs, until it is there or bring_tools is turned off, which is read before each try (issue #4895).",
+      "tests": [
+        "lib::workers::tools::a_failed_download_is_tried_again_while_the_worker_runs_until_it_works",
+        "lib::workers::tools::a_failed_download_is_not_tried_again_once_bring_tools_is_off"
+      ]
+    },
+    {
+      "id": "TOOLS-OLDER-COPY-4895",
+      "area": "workspace",
+      "claim": "Until the version this release names is there, a model's shell gets the newest other copy Proofkin brought that will do, which is held while a Copilot CLI uses it, and the named version is still brought (issue #4895).",
+      "tests": [
+        "lib::llm::policy::tools::an_older_copy_that_will_do_is_used_and_held_until_the_named_version_is_there",
+        "lib::brought_tools::missing::an_older_copy_serves_until_the_named_version_is_brought"
+      ]
+    },
+    {
+      "id": "SHELL-COPILOT-ONLY-4895",
+      "area": "plans",
+      "claim": "A worker without PowerShell 7 takes Claude's tasks and the pull request steps whose rounds Claude runs there, and the boss places those steps on it. Only what Copilot runs is refused and placed elsewhere (issue #4895).",
+      "tests": [
+        "lib::agent::refusals::a_worker_without_powershell_7_takes_claudes_tasks_and_rounds",
+        "lib::plan::placement::claudes_steps_and_rounds_go_to_a_worker_without_powershell_7"
+      ]
+    },
+    {
+      "id": "SHELL-OTHER-PERSONS-WORKER-4895",
+      "area": "plans",
+      "claim": "A step pinned to another person's worker that withholds its machine's readings waits while that worker brings PowerShell 7, and runs once it is there (issue #4895).",
+      "tests": [
+        "lib::agent::tool_reports::a_step_waits_for_another_persons_worker_to_bring_powershell_7_then_runs"
+      ]
+    },
+    {
+      "id": "SHELL-AUTO-4895",
+      "area": "plans",
+      "claim": "Run task on Auto and /delegate without a name prefer, for a Copilot task whose model gets a shell, a peer that doesn't report that it has no PowerShell 7 (issue #4895).",
+      "tests": [
+        "lib::ui::tasks::auto_prefers_a_peer_whose_model_gets_its_shell",
+        "bin::agent::delegate_without_a_name_prefers_a_peer_whose_model_gets_its_shell"
+      ]
+    },
+    {
+      "id": "SHELL-CHECK-REASONS-4895",
+      "area": "sandbox",
+      "claim": "In the check of a model's shell, a tool whose command said its version but failed is MISS, as is a preview of PowerShell, and a shell that didn't start is blamed on the sandbox only when the host has none (issue #4895).",
+      "tests": [
+        "lib::tool_check::a_version_said_by_a_command_that_failed_or_by_a_preview_is_missing",
+        "lib::tool_check::a_shell_that_didnt_start_is_blamed_on_the_sandbox_only_when_the_host_has_none"
+      ]
+    },
+    {
+      "id": "SHELL-GRANTS-OWN-TOOLS-4895",
+      "area": "sandbox",
+      "claim": "The sandbox of a run grants the PowerShell 7 and Node.js its Copilot CLI started with, also when the machine has others by now and no other CLI starts (issue #4895).",
+      "tests": [
+        "lib::llm::copilot::renewal::a_run_on_a_cli_from_before_new_tools_came_is_granted_that_clis_own"
+      ]
+    },
+    {
+      "id": "TOOLS-HELD-OR-LEFT-4895",
+      "area": "workspace",
+      "claim": "A Copilot CLI never starts with a copy of a tool that an agent is removing: it takes another one that will do, or none (issue #4895).",
+      "tests": [
+        "lib::llm::policy::tools::a_copy_that_is_being_removed_is_never_used_and_another_takes_its_place"
+      ]
+    },
+    {
+      "id": "TOOLS-LOCK-LINK-4895",
+      "area": "workspace",
+      "claim": "A link in the place of a lock in the tools folder is never followed: a version with one isn't used, and nothing is brought, removed or made through one (issue #4895).",
+      "tests": [
+        "lib::brought_tools::a_link_in_the_place_of_a_lock_leads_nothing_elsewhere"
+      ]
+    }
+  ]
+}
