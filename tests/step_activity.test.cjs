@@ -218,6 +218,14 @@ for (const passed of [true, false]) {
   assert.ok(node.textContent.includes(`check changed ${passed ? "passed" : "failed"}; ${warning}`));
 }
 const partial = line(10, `check changed passed; ${warning}`, { kind: "check", ok: true });
+// Left to CI, with its activity line gone and then still there.
+const unrunCard = { left_to_ci: ["changed", "test"], left_to_ci_warning: warning };
+const unrun = sandbox.taskNode(step({ status: "done", card: unrunCard }));
+assert.ok(unrun.textContent.includes(`check changed left to CI; ${warning}`), unrun.textContent);
+assert.match(unrun.textContent, /Checks left to CI: test/);
+assert.doesNotMatch(unrun.textContent, /passed|✓/);
+const unrunLogged = sandbox.taskNode(step({ status: "done", card: { ...unrunCard, activity: { latest: [partial], rounds: [] } } }));
+assert.equal(unrunLogged.textContent.split(warning).length, 2);
 assert.equal(sandbox.activityCheckResult(partial, ["changed"]).text, `check changed left to CI; ${warning}`);
 sandbox.state.peers = [];
 

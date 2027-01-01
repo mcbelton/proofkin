@@ -549,6 +549,12 @@ pub struct Evidence {
     /// whose build timed out. Absent when there were none, so other records sign as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_to_ci: Vec<String>,
+    /// For a check changed in [`Evidence::left_to_ci`]: the files whose tests it couldn't leave
+    /// to that CI by name, as no Cargo target is known to hold them. Only for requesters that
+    /// know it ([`crate::llm::LlmTask::left_to_ci_warnings`]); absent when there were none, so
+    /// other records sign as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_to_ci_warning: Option<String>,
     /// Checks the worker didn't run because the step's change touches none of their files
     /// (#2884, see [`crate::llm::LlmTask::skips_unaffected`]); absent when there were none, so
     /// other records sign as before.
@@ -630,6 +636,7 @@ impl Evidence {
             attempts: 0,
             checks: Vec::new(),
             left_to_ci: Vec::new(),
+            left_to_ci_warning: None,
             not_affected: Vec::new(),
             git: None,
             approved: None,

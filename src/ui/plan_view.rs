@@ -62,6 +62,9 @@ pub(super) struct StepCard {
     /// Checks left for CI to decide, not local passes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) left_to_ci: Vec<String>,
+    /// For `changed` in `left_to_ci`: the files whose tests no Cargo target is known to hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) left_to_ci_warning: Option<String>,
     /// Its checks its signed record has as not affected by its change, unrun, each with why
     /// (#2884), once it ended: never among `checks`, never as passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -558,6 +561,8 @@ impl StepCard {
             })
             .collect();
         self.left_to_ci.clone_from(&evidence.left_to_ci);
+        self.left_to_ci_warning
+            .clone_from(&evidence.left_to_ci_warning);
         self.not_affected = evidence.not_affected.clone();
     }
 }
@@ -1324,6 +1329,14 @@ mod tests {
             assert_eq!(checks[0]["passed"], passed);
             assert!(checks[1].get("warning").is_none());
         }
+        evidence.checks.clear();
+        evidence.left_to_ci = vec!["changed".into()];
+        evidence.left_to_ci_warning = Some(note.into());
+        let mut card = StepCard::default();
+        card.ended(Some(&evidence));
+        let card = json!(card);
+        assert_eq!(card["left_to_ci"], json!(["changed"]));
+        assert_eq!(card["left_to_ci_warning"], note);
     }
 
     #[test]

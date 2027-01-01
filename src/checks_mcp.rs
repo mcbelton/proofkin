@@ -1496,7 +1496,18 @@ fn named_test(dir: &Path, item: &str, targets: &mut TestTargets) -> Result<Named
     let named = if item.ends_with(".test.cjs") || item.ends_with(".test.mjs") {
         Named::Node(item.to_owned())
     } else if item.ends_with(".rs") {
-        let Some((Target::Test(target), ..)) = target_of(dir, item, targets) else {
+        // A file beside a target's main.rs runs that target, even if nothing seems to load it.
+        let beside_main = || match parts.as_slice() {
+            ["tests", name, _, ..] if dir.join("tests").join(name).join("main.rs").is_file() => {
+                Some((*name).to_owned())
+            }
+            _ => None,
+        };
+        let loaded = match target_of(dir, item, targets) {
+            Some((Target::Test(target), ..)) => Some(target),
+            _ => None,
+        };
+        let Some(target) = loaded.or_else(beside_main) else {
             let why = "is in no test target: a target's file is tests/NAME.rs, one in \
                        tests/NAME/ beside its main.rs, or one either loads by mod or include!";
             return Err(why.to_owned());

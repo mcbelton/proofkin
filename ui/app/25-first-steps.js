@@ -1412,9 +1412,13 @@ function checkToolchainText(tools) {
 }
 
 /** A build timeout can leave the tests to CI and still have a signed attempt.
- * Keep its warning, time and versions instead of listing the check twice. */
-function signedCheckResults(checks = [], leftToCi = []) {
-  const left = leftToCi.filter((name) => !checks.some((c) => c.name === name && c.timed_out_to_ci));
+ * Keep its warning, time and versions instead of listing the check twice.
+ * `leftWarning` is the signed warning of a `changed` that left its tests to CI. */
+function signedCheckResults(checks = [], leftToCi = [], leftWarning = null) {
+  const left = leftToCi.filter((name) => !checks.some((c) => c.name === name && c.timed_out_to_ci)).map((name) => {
+    const warning = name === "changed" ? leftWarning : null;
+    return { name, warning, text: `${name} left to CI` + (warning ? `; ${warning}` : "") };
+  });
   const results = checks.filter((c) => c.timed_out_to_ci || !leftToCi.includes(c.name)).map((c) => ({
     text: `${c.name} ${c.timed_out_to_ci ? "timed out on this worker; CI decides" : c.passed ? "passed" : "failed"}`
       + (c.warning ? `; ${c.warning}` : ""),
@@ -2115,7 +2119,7 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
   const difference = ciRustDifference(t.card?.activity?.rounds?.at(-1), t);
   if (difference) node.append(el("p", { class: "task-meta warn-text", text: difference }));
   // A signed result can outlast its entry in the three latest events.
-  const signed = signedCheckResults(t.card?.checks, t.card?.left_to_ci);
+  const signed = signedCheckResults(t.card?.checks, t.card?.left_to_ci, t.card?.left_to_ci_warning);
   for (const { text, versions, warning } of signed.results) {
     if (!versions && !warning) continue;
     const result = `check ${text}`;
@@ -2123,10 +2127,15 @@ function taskNode(t, planGoing = false, unstarted = t.plan == null && workNotSta
       && line.text.startsWith(result) && checkToolchainText(line.toolchain) === versions)) continue;
     node.append(el("p", { class: "task-meta", text: result + versions }));
   }
-  const left = signed.left.filter((name) => !t.card.activity?.latest?.some((line) =>
-    line.kind === "check" && (line.text.startsWith(`check ${name} passed`) || line.text.startsWith(`check ${name} left to `))));
-  if (left.length) {
-    node.append(el("p", { class: "task-meta", text: `Checks left to CI: ${left.join(", ")}` }));
+  const left = signed.left.filter(({ name, warning }) => !t.card.activity?.latest?.some((line) =>
+    line.kind === "check" && (line.text.startsWith(`check ${name} passed`) || line.text.startsWith(`check ${name} left to `))
+      && (!warning || line.text.includes(warning))));
+  for (const { text } of left.filter((c) => c.warning)) {
+    node.append(el("p", { class: "task-meta", text: `check ${text}` }));
+  }
+  const plain = left.filter((c) => !c.warning).map((c) => c.name);
+  if (plain.length) {
+    node.append(el("p", { class: "task-meta", text: `Checks left to CI: ${plain.join(", ")}` }));
   }
   // What became of it when the boss restarted while its run waited for it at a peer (#1991).
   const restart = stepRestartWords(t);

@@ -253,9 +253,13 @@ For integration tests, `changed` follows `mod` declarations (including `#[path]`
 `include!` from `tests/NAME.rs` or `tests/NAME/main.rs` into files under `tests/`. For
 example, if `tests/ui.rs` declares `#[path = "ui/pages.rs"] mod pages;`, an edit to
 `loads` there runs `pages::loads` in `ui`. If several targets load a shared module, the
-check runs its edited tests just once, in the first target by name. If it can't find a
-target for a changed file with tests, the step card names the file and says why its tests
-didn't run. The result still reflects the tests that ran.
+check runs its edited tests just once, in the first target by name. A declaration whose
+`cfg` is off, also one a `cfg_attr` adds, loads nothing. Where a `cfg` the check can't
+evaluate, such as a feature, decides in every target whether it loads the file, the check
+tries those targets in turn until one's test harness lists the test. If it can't find a
+target for a changed file with tests, such as one no `mod` declares, the step card names
+the file and says why its tests didn't run, also when `changed` leaves its other tests to
+CI. The result still reflects the tests that ran.
 
 A change to core files can select most of the suite, more than a worker runs in the checks'
 time limit (issue #2790). Where the step's work goes to a pull request whose CI runs the

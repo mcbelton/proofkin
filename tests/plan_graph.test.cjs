@@ -918,6 +918,13 @@ function unaffectedCases() {
         checks: [{ name: "changed", passed: true, millis: 1000, warning }],
       },
     }),
+    task(56, "unrun", "done", {
+      shape: { checks: ["changed"] }, finished_ms: ago(1),
+      card: {
+        kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(2),
+        left_to_ci: ["changed"], left_to_ci_warning: warning,
+      },
+    }),
   ];
   const { box, laid, card, said } = liveBox(tasks);
   assert.deepEqual(tasks.map((t) => [said(t.step, "checks"), said(t.step, "unaffected")]), [
@@ -927,6 +934,7 @@ function unaffectedCases() {
     ["Checks: fmt passed (1.0 s) · rustc 1.100.1, clippy failed (5.0 s) · rustc 1.100.1, clippy 0.1.100, test left to CI", ""],
     ["Checks: changed timed out on this worker; CI decides (30 min), claims timed out on this worker; CI decides (30 min) · rustc 1.100.1", ""],
     [`Checks: changed passed; ${warning} (1.0 s)`, ""],
+    [`Checks: changed left to CI; ${warning}`, ""],
   ]);
   const line = card("forced").querySelector('text[data-role="unaffected"]');
   assert.equal(line.getAttribute("class"), "pg-line pg-unaffected");
