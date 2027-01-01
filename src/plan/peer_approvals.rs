@@ -642,7 +642,22 @@ impl ChooseJob {
                 });
             }
         };
-        let offering = self.covering(self.agent.review_peers());
+        // A work repository's pull request goes to no peer whose machine isn't company-managed
+        // (#2311): the card names each that approves there, and why it isn't asked.
+        let work = crate::work_guard::WorkAccounts::or_strict(&self.profile);
+        let trust = self.agent.trusted();
+        let kept_off = |id: &EndpointId| {
+            super::managed::reviewer_refusal(&work, &trust, &self.host, &self.slug, id)
+        };
+        let mut offering = self.covering(self.agent.review_peers());
+        // Those aren't among the peers that can review.
+        let mut left_out = self.covering(self.agent.review_offers());
+        left_out.retain(|(id, candidate)| {
+            asks_mode(self.approvers, candidate.mode)
+                && offering.iter().all(|(of, _)| of != id)
+                && kept_off(id).is_some()
+        });
+        offering.extend(left_out);
         if offering.is_empty() {
             return Ok(Chosen {
                 head: None,
@@ -694,13 +709,7 @@ impl ChooseJob {
             }
         }
         let needs = needs_of(&self.approvals, &approved, &members);
-        // A work repository's pull request goes to no peer whose machine isn't company-managed
-        // (#2311): those are left out, each with why.
-        let work = crate::work_guard::WorkAccounts::or_strict(&self.profile);
-        let trust = self.agent.trusted();
-        let (offering, skipped) = approvers_around(offering, |id| {
-            super::managed::reviewer_refusal(&work, &trust, &self.host, &self.slug, id)
-        });
+        let (offering, skipped) = approvers_around(offering, kept_off);
         let candidates: Vec<ApproverCandidate> = offering.iter().map(|(_, c)| c.clone()).collect();
         // GitHub counts no approval by the author or the last pusher, nor a second one.
         let mut excluded: Vec<String> = [

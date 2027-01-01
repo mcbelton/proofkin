@@ -177,6 +177,17 @@ impl WorkAccounts {
     pub fn reason_of(&self, repo: &RepoRef) -> Option<WorkReason> {
         self.reason(&repo.host, &repo.slug)
     }
+
+    /// Whether the owner reaches repository `slug` on `host` with an account: one it is connected
+    /// to, or the profile's GitHub account, on its host. True when that can't be read.
+    pub(crate) fn reaches(&self, host: &str, slug: &str) -> bool {
+        let on_host = |(on, _): &(String, String)| on.eq_ignore_ascii_case(host);
+        self.unreadable.is_some()
+            || self.default.as_ref().is_some_and(on_host)
+            || self.connected.iter().any(|c| {
+                c.repo.host.eq_ignore_ascii_case(host) && c.repo.slug.eq_ignore_ascii_case(slug)
+            })
+    }
 }
 
 /// A machine that is `management`, in words, when it gets no work that stays on managed

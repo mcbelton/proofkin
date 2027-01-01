@@ -986,6 +986,7 @@ fn signed_work(
             pull: _,
             built_on: _,
             repo: _,
+            handed_on_by: _,
         } = states.get(&id)?
         else {
             return None;
@@ -1212,6 +1213,9 @@ fn prepare_with(
                 .and(states.get(&target))
                 .and_then(StepState::built_on)
                 .cloned();
+            let made_by = (patch.as_ref().and(states.get(&target)))
+                .map(StepState::makers)
+                .unwrap_or_default();
             let rework = redo.entry(target).or_insert_with(|| Rework {
                 signoff: name.clone(),
                 by: peer.to_owned(),
@@ -1221,6 +1225,7 @@ fn prepare_with(
                 previous_answer: None,
                 found: Vec::new(),
                 built_on,
+                made_by,
             });
             rework.labels = union_labels(&rework.labels, &labels);
             rework.found.push(Found {
@@ -2968,6 +2973,7 @@ mod tests {
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             ),
             ("ship".to_owned(), StepState::Waiting),
@@ -3245,6 +3251,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let stopped = StepState::failed(Some("w".into()), "w stopped".into());
         let skipped = StepState::Skipped {
@@ -3511,6 +3518,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let failed = StepState::failed(Some("w".into()), "broke".into());
         let skipped = StepState::Skipped {
@@ -3606,6 +3614,7 @@ mod tests {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             // Older runs marked the model step done even though the boss had no work to send.
             let failed = StepState::failed(None, "step impl left no work to use".into());
@@ -3691,6 +3700,7 @@ review after impl @w:app apply=impl check it";
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             (id.to_owned(), state)
         };
@@ -3715,6 +3725,7 @@ review after impl @w:app apply=impl check it";
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let missing = StepState::failed(None, "step docs left no patch to apply".into());
         let states = BTreeMap::from([
@@ -3742,6 +3753,7 @@ review after impl @w:app apply=impl check it";
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let failed = StepState::failed(Some("w3".into()), "broke".into());
         saved(
@@ -3935,6 +3947,7 @@ review after impl @w:app apply=impl check it";
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let timed_out = TimedOut {
             timeout: 900,
@@ -4299,6 +4312,7 @@ review after impl @w:app apply=impl check it";
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let failed = StepState::failed(None, "worker holds the branch from step review".into());
@@ -4359,6 +4373,7 @@ review after impl @w:app apply=impl check it";
                 pull: None,
                 built_on: Some(from),
                 repo: None,
+                handed_on_by: Vec::new(),
             }
         };
         let core_from = BTreeMap::from([("core".to_owned(), crate::evidence::sha256_hex(b"C"))]);

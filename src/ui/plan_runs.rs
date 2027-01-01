@@ -3253,6 +3253,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let states = ["fix", "ship", "live"].map(|step| (step.to_owned(), done.clone()));
         let states = BTreeMap::from(states);
@@ -3656,6 +3657,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let mut run = RunRecord::new(
             "boss",
@@ -3708,6 +3710,7 @@ mod tests {
             reviewed_declines: Default::default(),
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
             work: SentWork::Task {
                 task: Box::new(LlmTask::new(Provider::Copilot, "Build the ui")),
                 origin: None,

@@ -593,6 +593,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 
@@ -862,6 +863,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         states.insert("ok".into(), signed);
         assert_eq!(taking(&states, &none, ""), hold);

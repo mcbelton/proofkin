@@ -49,11 +49,13 @@
 - Connections are encrypted and authenticated (QUIC/TLS with each agent's ed25519 key).
   Only allowlisted keys can use the peer protocol; everyone else is refused before any
   peer message is read. The separate invite protocol answers one request and closes.
-- A peer's GitHub account counts only once the peer proves it, and its proof holds only for
+- A peer's GitHub account counts only once the peer proves it, but for
+  [reviews by your own peers](internet-p2p.md#reviews-by-your-own-peers) as one of your own
+  accounts. Its proof holds only for
   that pair of endpoint IDs, for 5 minutes ([Proven GitHub accounts](internet-p2p.md#proven-github-accounts)):
   it signs a challenge naming both endpoint IDs with an SSH signing key registered to the
   account, checked against the keys GitHub lists for it. No token is sent to a peer.
-  Review requests use only proven accounts, and a typed login that disagrees is flagged and
+  Other review requests use only proven accounts, and a typed login that disagrees is flagged and
   not used. Proofs are renewed on every reconnect and daily; when GitHub no longer finds the
   account, reports it suspended, or the proof fails, the peer is paused until it proves
   its account again: its shares and grants stop, and the feed and the audit log say why.

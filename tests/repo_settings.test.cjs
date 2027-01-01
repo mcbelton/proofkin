@@ -10,7 +10,9 @@
 //   with its repositories; each repository shows its one account with Change, which offers only
 //   its host's accounts and a token, says "Checking access…" while the agent checks it, shows a
 //   refusal inline in the agent's words keeping what was picked and changing nothing, and sends
-//   an Azure Repos repository as its URL.
+//   an Azure Repos repository as its URL. On the Merging card (#4770), each repository says
+//   whether its merges wait for a worker's review of the head, and Change sets it and its limit,
+//   shown only while it is on; an agent that doesn't report the setting shows none of it.
 // trackers:   each tracker shows with the repositories mapped to it, the profile's link as the
 //   tracker of the repositories on its host without one of their own; each repository's tracker
 //   (own, a shared tracker, Azure Boards, off, the profile's, none) with Change; a privacy guard
@@ -44,6 +46,7 @@ Element.prototype.reset = function reset() {
 mountSettings(index);
 mount(index, "dialog", 'id="repo-account-dialog"');
 mount(index, "dialog", 'id="repo-tracker-dialog"');
+mount(index, "dialog", 'id="repo-review-dialog"');
 mount(index, "textarea", 'id="composer-input"');
 mount(index, "div", 'id="plan-problems"');
 
@@ -80,7 +83,7 @@ const sandbox = Object.assign(loadApp({
   window: { addEventListener: (type, fn, options) => hashListeners.push({ type, fn, options }) },
 });
 vm.runInContext(read("plan-text.js"), sandbox, { filename: "plan-text.js" });
-vm.runInContext('initRepoAccounts(); guardDialog($("#repo-account-dialog")); guardDialog($("#repo-tracker-dialog"));', sandbox);
+vm.runInContext('initRepoAccounts(); guardDialog($("#repo-account-dialog")); guardDialog($("#repo-tracker-dialog")); guardDialog($("#repo-review-dialog"));', sandbox);
 const R = vm.runInContext("({ loadRepoAccounts, checkPlan, repoSettings })", sandbox);
 
 // ---------- helpers ----------
@@ -277,6 +280,120 @@ async function accountsCases() {
   assert.equal(toasts.length, toasted);
 }
 
+// ---------- merging after a worker's review (#4770) ----------
+async function workerReviewCases() {
+  const app = "github.com/octo/app";
+  const site = "github.com/octo/site";
+  const box = $("#repo-reviews");
+  assert.ok($('[data-setting="merge"]').contains(box), "on the Merging card");
+
+  // An older agent doesn't report the setting: the card stays as it was.
+  answers.set("GET /api/repo-accounts", settings);
+  await R.loadRepoAccounts();
+  assert.equal(box.hidden, true);
+  assert.equal(box.childNodes.length, 0);
+
+  // Each linked repository says what it does now; the others aren't listed.
+  const now = settings();
+  Object.assign(now.repos.find((r) => r.repo === app), { merge_after_peer_review: false, peer_review_limit_minutes: 60 });
+  Object.assign(now.repos.find((r) => r.repo === site), { folder: "my site", merge_after_peer_review: true, peer_review_limit_minutes: 1 });
+  answers.set("GET /api/repo-accounts", () => now);
+  await R.loadRepoAccounts();
+  assert.equal(box.hidden, false);
+  assert.deepEqual(box.querySelectorAll("li.repo-settings-row").map((li) => li.dataset.repo), [app, site]);
+  const said = (repo) => words(row("#repo-reviews", repo).querySelector(".repo-settings-now"));
+  assert.equal(said(app), "Off: merges don't wait for a worker's review");
+  assert.equal(said(site), "On: a merge waits up to 1 minute for a worker's review of the head");
+  assert.equal(change("#repo-reviews", app).getAttribute("aria-label"), `Change worker reviews of ${app}`);
+
+  // Off, the dialog hides the limit; on, it shows it, 60 minutes to start with.
+  const dialog = $("#repo-review-dialog");
+  await fire(change("#repo-reviews", app), "click");
+  assert.ok(dialog.open);
+  const on = $("#repo-review-on");
+  const limit = $("#repo-review-limit");
+  const field = $("#repo-review-limit-field");
+  assert.equal(words(on.closest("label")), "Merge only after a worker reviewed the head");
+  assert.equal(document.activeElement, on);
+  assert.deepEqual([on.checked, field.hidden], [false, true]);
+  const toggle = async (checked) => {
+    on.checked = checked;
+    await fire(on, "change");
+  };
+  await toggle(true);
+  assert.deepEqual([field.hidden, limit.value], [false, "60"]);
+
+  // A limit that isn't a whole number of minutes is caught before anything is sent.
+  const before = sent().length;
+  for (const bad of ["", "0", "1.5"]) {
+    limit.value = bad;
+    await fire($("#repo-review-form"), "submit");
+    assert.equal(sent().length, before, `"${bad}" isn't sent`);
+    assert.equal(limit.getAttribute("aria-invalid"), "true");
+    assert.equal(document.activeElement, limit);
+  }
+  assert.equal(words($("#repo-review-limit-problem")), "Limit in minutes: enter a whole number, 1 or more.");
+
+  // A refusal shows in the agent's words and keeps what was typed.
+  const put = "PUT /api/repos/app/merge-after-review";
+  answers.set(put, refuse("The limit is at most 1440 minutes"));
+  limit.value = "2000";
+  await fire($("#repo-review-form"), "submit");
+  assert.ok(dialog.open);
+  assert.equal($("#repo-review-error").textContent, "The limit is at most 1440 minutes");
+  assert.equal($("#repo-review-error").getAttribute("role"), "alert");
+  assert.deepEqual([on.checked, limit.value], [true, "2000"]);
+
+  // Saved, the row says what the agent answered, and a read that began before the change doesn't
+  // bring the old setting back. The focus goes back to its Change, drawn again.
+  let readOld;
+  answers.set("GET /api/repo-accounts", () => new Promise((resolve) => { readOld = resolve; }));
+  const reading = R.loadRepoAccounts();
+  await tick();
+  const old = JSON.parse(JSON.stringify(now));
+  answers.set(put, (change) => {
+    Object.assign(now.repos.find((r) => r.repo === app), change);
+    return change;
+  });
+  limit.value = "90";
+  await fire($("#repo-review-form"), "submit");
+  assert.deepEqual(sent().at(-1), { at: put, body: { merge_after_peer_review: true, peer_review_limit_minutes: 90 } });
+  readOld(old);
+  await reading;
+  answers.set("GET /api/repo-accounts", () => now);
+  assert.equal(dialog.open, false);
+  assert.equal(said(app), "On: a merge waits up to 90 minutes for a worker's review of the head");
+  assert.equal(document.activeElement, change("#repo-reviews", app));
+
+  // Turned off, a limit half typed doesn't stop it: the one kept is sent.
+  await fire(change("#repo-reviews", app), "click");
+  assert.deepEqual([on.checked, field.hidden, limit.value], [true, false, "90"]);
+  limit.value = "";
+  await toggle(false);
+  assert.equal(field.hidden, true);
+  await fire($("#repo-review-form"), "submit");
+  assert.deepEqual(sent().at(-1).body, { merge_after_peer_review: false, peer_review_limit_minutes: 90 });
+  assert.equal(said(app), "Off: merges don't wait for a worker's review");
+
+  // The folder's name goes in the address, whatever it is.
+  const other = "PUT /api/repos/my%20site/merge-after-review";
+  answers.set(other, (change) => change);
+  await fire(change("#repo-reviews", site), "click");
+  await fire($("#repo-review-form"), "submit");
+  assert.equal(sent().at(-1).at, other);
+
+  // Drawn again by a live update, the focused Change keeps the focus; Cancel sends nothing.
+  change("#repo-reviews", site).focus();
+  await R.loadRepoAccounts();
+  assert.equal(document.activeElement, change("#repo-reviews", site));
+  const saved = sent().length;
+  await fire(change("#repo-reviews", site), "click");
+  await fire($("#repo-review-cancel"), "click");
+  assert.equal(dialog.open, false);
+  assert.equal(sent().length, saved);
+  assert.equal(document.activeElement, change("#repo-reviews", site));
+}
+
 // ---------- trackers ----------
 async function trackersCases() {
   await R.loadRepoAccounts();
@@ -425,7 +542,7 @@ async function planCheckCases() {
   assert.deepEqual(developBox.querySelectorAll("li button").map(words), ["Change its tracker in Settings"]);
 }
 
-const cases = { accounts: accountsCases, trackers: trackersCases, "plan-check": planCheckCases };
+const cases = { accounts: () => accountsCases().then(workerReviewCases), trackers: trackersCases, "plan-check": planCheckCases };
 cases[part]().then(() => console.log(`ok: ${part}`)).catch((err) => {
   console.error(err);
   process.exit(1);

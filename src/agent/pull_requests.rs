@@ -31,7 +31,10 @@ use crate::pulls::maintenance::{
     KeptOn, KeptReply, KeptRound, MachineStop, PushFailed, RetryRound, RetryWait, ReviewChanges,
     Stop, ThreadChanges, WorkFailed, branch_moved, why_failed,
 };
-use crate::pulls::reviews::{self, Actions, Ask, Decision, MaintenanceRounds, ReviewThread};
+use crate::pulls::peer_review::FixCheck;
+use crate::pulls::reviews::{
+    self, ALREADY_FIXED_IN, Actions, Ask, Decision, FIXED_IN, MaintenanceRounds, ReviewThread,
+};
 use crate::pulls::{
     CheckedWork, CommitStatus, Conflict, CopilotReview, FailedCheck, Opened, PullHead,
     PullRequestAsk, PullRequests, Resumed, ReviewThreads, RoundRequest, Updated,
@@ -444,9 +447,6 @@ async fn shown_fixed(
     })
 }
 
-/// How a review round's reply to a thread it fixed begins, before its commit's short id.
-const FIXED_IN: &str = "Fixed in `";
-
 /// A review round's checked work `result` on the pull request's head `tip`, kept for the
 /// round's later tries until it ends (#1588): its commit if it fixed a thread, built on
 /// `merged` (the base merged in first) or the head, and its reply to each of `threads`.
@@ -550,7 +550,7 @@ pub(super) async fn kept_review(
                     .replace('`', "'");
                 (
                     format!(
-                        "Already fixed in `{}`, as `{}` shows: {reply}",
+                        "{ALREADY_FIXED_IN}{}`, as `{}` shows: {reply}",
                         &on_branch[..7],
                         check.trim(),
                     ),
@@ -586,6 +586,7 @@ pub(super) async fn kept_review(
             resolve,
             replied: false,
             resolved: false,
+            checked: false,
             answered: false,
             followed_up: false,
             dropped: false,
@@ -1486,6 +1487,7 @@ impl Inner {
         let mut rules_read = false;
         let mut rules_unreadable: Vec<String> = Vec::new();
         let mut rules_sent: Vec<crate::protocol::MergeRule> = Vec::new();
+        let mut fix_checks_sent: Vec<FixCheck> = Vec::new();
         // The merge method its card was last sent.
         let mut method_sent: Option<Box<str>> = None;
         let plan_reviewers: Vec<String> = crate::pulls::reviewers_to_ask(ask)
@@ -2003,6 +2005,7 @@ impl Inner {
             };
             let mut asked = Vec::new();
             if let Some(snapshot) = &mut snapshot {
+                snapshot.note_peer_reviews(&asks.peer_reviews());
                 rounds.sync(snapshot);
                 asks.restore_grants(|| rounds.grants(&opened.url, &workers));
                 if ask.lessons.is_some() {
@@ -2035,6 +2038,7 @@ impl Inner {
                         .collect();
                     snapshot.hold_others(&self.review_from(id, &share.name, ask, &asked));
                 }
+                snapshot.hold_checking(&asks.fix_checkers(), &head);
             }
             // What came of the head's unrelated failures that ran again (#4664), before a fix of
             // them or a merge.
@@ -3107,6 +3111,22 @@ impl Inner {
                     )),
                 }
             }
+            // The threads whose reviewer checks the fix itself (#4770).
+            let mut fix_checks: Vec<FixCheck> = Vec::new();
+            for (peer, _) in snapshot.iter().flat_map(|reviews| &reviews.checking) {
+                if fix_checks.iter().any(|check| check.peer == *peer) {
+                    continue;
+                }
+                let short: String = head.chars().take(7).collect();
+                waiting.push((
+                    format!("{peer} to check the fix on `{short}`"),
+                    Waiting::Github,
+                ));
+                fix_checks.push(FixCheck {
+                    peer: peer.clone(),
+                    head: head.clone(),
+                });
+            }
             if let Some(why) = copilot_wait {
                 waiting.push((why, Waiting::Github));
             }
@@ -3169,7 +3189,11 @@ impl Inner {
                 // A merge queue blocks a direct merge: the boss adds the pull request to the
                 // queue, which merges it, so nothing else blocked it.
                 let queues = rules.rules.merge_queue;
-                if rule_items.is_empty() && !approvals_named && queues {
+                // The threads their reviewers check, which the wait names, block it.
+                let checking = !fix_checks.is_empty() && rules.conversations();
+                if checking {
+                    merge_wait = None;
+                } else if rule_items.is_empty() && !approvals_named && queues {
                     merge_wait = None;
                     queue_only = true;
                 } else if rule_items.is_empty() && !approvals_named {
@@ -3777,6 +3801,7 @@ impl Inner {
                     || address != address_sent
                     || rule_items != rules_sent
                     || method != method_sent
+                    || fix_checks != fix_checks_sent
                     || *asks.approval.lock().unwrap() != *asks.approval_sent.lock().unwrap()
                 {
                     needs_sent.clone_from(&progress.needs);
@@ -3803,6 +3828,8 @@ impl Inner {
                     rules_sent = rule_items;
                     progress.merge_method.clone_from(&method);
                     method_sent = method;
+                    progress.fix_checks.clone_from(&fix_checks);
+                    fix_checks_sent = fix_checks;
                     self.send_progress(id, task_id, progress);
                     last_wait = note;
                 }
@@ -4635,6 +4662,7 @@ impl Inner {
             tip,
             acts_on,
             skipped,
+            asks: self.pull_asks(id, task_id),
         };
         let mut reviewing: Vec<_> = pending.iter().map(|t| (*t).clone()).collect();
         let result = self
@@ -5315,6 +5343,16 @@ impl Inner {
             if still_allowed < kept.access {
                 bail!("the requester's access changed while addressing comments");
             }
+            // The peer that opened a thread checks its fix on the head the round leaves, unless
+            // it already reviewed that head or won't (#4770). The rest the round resolves.
+            if let (Some(current), Some(asks)) = (&current, &watch.asks) {
+                let checkers = asks.fix_checkers();
+                let head = kept.tip().unwrap_or(&tip.commit).clone();
+                for reply in kept.replies.iter_mut().filter(|reply| !reply.replied) {
+                    let checker = current.checker_of(&reply.thread.id, &checkers, &head);
+                    reply.checked = reply.resolve && checker.is_some();
+                }
+            }
             let changes = current.and_then(|current| kept.match_threads(&current).err());
             if retargeted || !matches!(checked, ReviewHead::Current) {
                 retry.review.left = changes.unwrap_or_default();
@@ -5477,8 +5515,13 @@ impl Inner {
             }
             let path = conflicts_named(std::slice::from_ref(&reply.thread.path));
             if !reply.replied {
+                let body = if reply.checked {
+                    reviews::unresolving_body(&reply.body)
+                } else {
+                    reply.body.clone()
+                };
                 let replied = retry_transient(Repeat::IfUnsent, || {
-                    pulls.reply_to_review(&share.name, &reply.thread.id, &reply.body)
+                    pulls.reply_to_review(&share.name, &reply.thread.id, &body)
                 })
                 .await;
                 if let Err(error) = replied {
@@ -5708,6 +5751,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let plan = Plan::parse(text).unwrap();
         let states = BTreeMap::from([("ship".to_owned(), ship)]);

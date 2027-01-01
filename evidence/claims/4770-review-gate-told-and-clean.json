@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-WAIT-CARRIED-ONLY-BY-A-CLEAN-MERGE-4770",
+      "area": "pull-requests",
+      "claim": "After GitHub was asked to merge the base branch into a head the boss went on with at the limit, the new head waits for no review only if the boss's own clone confirms it: the pull request's branch is at it, it merged a commit of the base branch, and it holds just what git's own merge of the two does. A merge of another branch, one with other changes in it and one that resolved a conflict wait for a review.",
+      "tests": [
+        "lib::github::git::only_a_clean_merge_of_the_base_branch_is_githubs_update",
+        "lib::github::pull_requests::the_updated_head_is_only_a_merge_on_the_head_it_was_asked_at",
+        "lib::plan::merges::the_hosts_update_of_a_head_the_boss_went_on_with_starts_no_new_wait"
+      ]
+    },
+    {
+      "id": "REVIEW-TOLD-WHATEVER-THE-ACCOUNT-4770",
+      "area": "pull-requests",
+      "claim": "The boss tells a step's worker of every review its peers posted on the step's pull request, not only of those posted with the pull request author's account, so the step's rounds can act on the threads of a reviewer whose account can't write to the repository.",
+      "tests": [
+        "lib::plan::peer_reviews::the_worker_is_told_of_a_review_by_an_account_that_isnt_the_authors"
+      ]
+    },
+    {
+      "id": "REVIEW-BY-AN-AGENT-WHOSE-WORK-WAS-HANDED-ON-4770",
+      "area": "pull-requests",
+      "claim": "An agent that stopped, and whose kept work another agent went on from, did work of the pull request: on the pull request step itself before the pull request opened, also after the boss restarts, on a step before it, and in an earlier run it starts from. Its review opens no merge.",
+      "tests": [
+        "lib::plan::peer_reviews::an_agent_whose_work_was_handed_on_before_the_pull_request_opened_did_work_of_it",
+        "lib::plan::peer_reviews::the_agents_of_the_earlier_runs_it_starts_from_did_work_of_it",
+        "agents::a_squad_step_continues_from_a_stopped_members_work"
+      ]
+    }
+  ]
+}

@@ -187,7 +187,9 @@ pub struct Change {
 }
 
 // An omitted field keeps its old value; an explicit null is not a valid setting.
-fn supplied<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn supplied<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 

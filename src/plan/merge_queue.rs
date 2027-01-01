@@ -48,6 +48,9 @@ const CHECKING_FOR: Duration = Duration::from_secs(2 * 60);
 /// How long the queues keep the pull request found to break a batch or train (see [`Broke`]).
 const BROKE_FOR: Duration = Duration::from_secs(60 * 60);
 
+/// What a card says of a pull request that waits for CI on its head.
+pub(super) const WAITS_FOR_CI: &str = "waiting for CI on its head";
+
 /// What a queued pull request waits for besides its turn (#3041), as its plan last saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,8 +58,8 @@ pub enum Waits {
     /// Its base branch merged in, by its agent, which may resolve a conflict in a round, or by
     /// its repository's host. It steps aside meanwhile.
     Update,
-    /// CI on its head, after its base branch was merged in. It keeps its place, and the next
-    /// ready ones may be tested on top of it in a train.
+    /// CI on its head, or a worker's review of it (#4770), after its base branch was merged in.
+    /// It keeps its place, and the next ready ones may be tested on top of it in a train.
     Ci,
     /// Something else, such as a round of its agent's: it steps aside meanwhile.
     Other,
@@ -89,9 +92,9 @@ pub struct Entry {
     /// passes to one before it, it may be tested with others again (#3041).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone_turn: bool,
-    /// Held while its repository's main is failing (#1879), or while a release merges its
-    /// version bump (#4743): it keeps its place, and the pull requests after it take their
-    /// turns, until it is released.
+    /// Held while its repository's main is failing (#1879), while a release merges its version
+    /// bump (#4743), or while it waits for a worker's review (#4770): it keeps its place, and
+    /// the pull requests after it take their turns, until it is released.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
     /// What it waits for besides its turn, if anything (#3041); see [`Waits`].
@@ -611,7 +614,7 @@ pub fn places_for_run(path: &Path, run: &str) -> Vec<(String, String)> {
 /// · CI on the batch, 4 min so far". A train's in [`train_words`].
 pub fn batch_words(batch: &Batch, run: &str, step: &str, now: u64) -> Option<String> {
     if batch.train {
-        return train_words(batch, run, step, "waiting for CI on its head", now);
+        return train_words(batch, run, step, WAITS_FOR_CI, now);
     }
     let index = batch
         .members

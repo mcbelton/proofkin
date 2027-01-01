@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "SHARE-REVIEWS-RUNNING-AGENT",
+      "area": "pull-requests",
+      "claim": "`proofkin share reviews`, on or off, has the profile's running agent take the change at once and tell its connected peers what it reviews for them now, over the connections they have, without a restart, and says that the agent took it. When no agent runs with the profile, it says that the change applies at its next start. When the running agent doesn't answer, as one of an earlier release, it says that the agent didn't confirm and that the change is saved (issue #4770).",
+      "tests": [
+        "control::sharing_reviews_reaches_a_connected_boss_from_the_running_agent",
+        "control::sharing_reviews_says_when_no_running_agent_took_it"
+      ]
+    }
+  ]
+}

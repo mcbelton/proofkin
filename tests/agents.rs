@@ -4090,6 +4090,7 @@ async fn a_kept_step_its_peer_stopped_right_after_a_restart_is_sent_again() {
             },
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         },
     );
     ctx.restarts = Some(RestartNotes({
@@ -4175,6 +4176,7 @@ async fn a_step_taken_up_again_after_a_restart_goes_on_with_its_kept_timeout_clo
             },
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         ctx.resume.sent.insert(step.into(), kept);
         // It had run 40 minutes there when the boss went away.
@@ -16221,6 +16223,7 @@ async fn a_peer_signoff_cannot_have_a_workiq_step_redone() {
             },
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         },
     );
     let review = async {
@@ -20039,6 +20042,7 @@ async fn a_squad_step_continues_from_a_stopped_members_work() {
         peer,
         evidence: Some(evidence),
         verified: true,
+        handed_on_by,
         ..
     } = &states["work"]
     else {
@@ -20048,6 +20052,12 @@ async fn a_squad_step_continues_from_a_stopped_members_work() {
         );
     };
     assert_eq!(peer, "m2");
+    // Its result names whose work it went on from: m1's review of it opens no merge (#4770).
+    let m1 = proofkin::plan::Maker {
+        peer: "m1".into(),
+        id: Some(first.id()),
+    };
+    assert_eq!(*handed_on_by, [m1]);
     assert_eq!(evidence.signer_id, next.id().to_string());
     assert_eq!(
         evidence
@@ -20550,6 +20560,7 @@ fn save_checked_run(runs: &std::path::Path, peer: &str, checks: &[(&str, u64, Op
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     } else {
         StepState::Failed {

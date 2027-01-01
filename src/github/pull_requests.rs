@@ -568,13 +568,23 @@ impl GithubCredentials {
     }
 
     pub(crate) async fn pull_request_diff(&self, slug: &str, number: u64) -> Result<String> {
+        self.diff_of(&format!("repos/{slug}/pulls/{number}")).await
+    }
+
+    /// What changed in `slug` from commit `since` to `head`, as a diff.
+    pub(crate) async fn compare_diff(&self, slug: &str, since: &str, head: &str) -> Result<String> {
+        self.diff_of(&format!("repos/{slug}/compare/{since}...{head}"))
+            .await
+    }
+
+    async fn diff_of(&self, endpoint: &str) -> Result<String> {
         let args = [
             "api",
             "--hostname",
             &self.host,
             "--header",
             "Accept: application/vnd.github.diff",
-            &format!("repos/{slug}/pulls/{number}"),
+            endpoint,
         ];
         let out = RAW_API
             .read(&args, |args| async move {
@@ -899,7 +909,7 @@ impl GithubCredentials {
             .context("GitHub didn't identify the pull request")?;
         if reviews::has_open_thread(self, slug, id, writer_only).await? {
             if writer_only {
-                bail!("a review thread from someone with write access is unresolved");
+                return Err(OpenReviewThread.into());
             }
             bail!("an open review thread needs to be resolved");
         }
@@ -1577,6 +1587,72 @@ pub(crate) async fn update_pull_branch(
     }
 }
 
+/// How often, and how many times, the boss looks for the merge GitHub's update-branch API makes.
+const UPDATED_HEAD_LOOKS: (Duration, u32) = (Duration::from_secs(2), 5);
+
+/// A merge commit that a pull request is at after GitHub was asked to merge its base branch in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdatedHead {
+    pub head: String,
+    /// The commit it merged into the earlier head.
+    pub merged: String,
+    /// The pull request's own branch, and the one it merges into.
+    pub branch: String,
+    pub base: String,
+}
+
+/// The head GitHub's update-branch API gave pull request `number` of `slug`, which was at `from`:
+/// a merge commit on `from`. None when it has another head, or still none after a few looks.
+/// Someone can push such a commit too: [`GithubCredentials::only_merged_base`] tells.
+pub(crate) async fn updated_head(
+    api: &dyn crate::release_publish::GitHub,
+    slug: &str,
+    number: u64,
+    from: &str,
+) -> Result<Option<UpdatedHead>> {
+    let (every, looks) = UPDATED_HEAD_LOOKS;
+    for look in 0..looks {
+        if look > 0 {
+            tokio::time::sleep(every).await;
+        }
+        let pull = api
+            .rest("GET", &format!("repos/{slug}/pulls/{number}"), None)
+            .await?;
+        let head = pull["head"]["sha"]
+            .as_str()
+            .filter(|head| full_commit_id(head))
+            .context("GitHub didn't report the pull request's head")?;
+        if head.eq_ignore_ascii_case(from) {
+            continue;
+        }
+        let commit = api
+            .rest("GET", &format!("repos/{slug}/commits/{head}"), None)
+            .await?;
+        let parents: Vec<&str> = (commit["parents"].as_array().into_iter().flatten())
+            .map(|parent| parent["sha"].as_str().unwrap_or_default())
+            .collect();
+        let [first, merged] = parents[..] else {
+            return Ok(None);
+        };
+        if !first.eq_ignore_ascii_case(from) || !full_commit_id(merged) {
+            return Ok(None);
+        }
+        let branch = |side: &str| {
+            (pull[side]["ref"].as_str())
+                .filter(|branch| safe_branch(branch))
+                .map(str::to_owned)
+                .context("GitHub didn't report the pull request's branches")
+        };
+        return Ok(Some(UpdatedHead {
+            head: head.to_owned(),
+            merged: merged.to_owned(),
+            branch: branch("head")?,
+            base: branch("base")?,
+        }));
+    }
+    Ok(None)
+}
+
 /// Whether a pull request is open, merged or closed without a merge (#2805).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PullState {
@@ -1628,6 +1704,18 @@ struct PlanPullInfo {
 
 /// What [`GithubCredentials::merge_plan_pull`] says when GitHub didn't answer in time.
 const MERGE_NO_ANSWER: &str = "GitHub didn't answer the merge request in 60 seconds";
+
+/// A review thread someone with write access opened is unresolved, so the boss doesn't merge.
+#[derive(Debug)]
+pub(crate) struct OpenReviewThread;
+
+impl std::fmt::Display for OpenReviewThread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a review thread from someone with write access is unresolved")
+    }
+}
+
+impl std::error::Error for OpenReviewThread {}
 
 /// GitHub refused the boss's merge request, or didn't answer it (#1132): what it said.
 #[derive(Debug)]
@@ -2003,6 +2091,78 @@ mod tests {
             reviewer_refusal("gh: Not Found (HTTP 404)", "acme/app"),
             "Not Found (HTTP 404)"
         );
+    }
+
+    /// GitHub as it answers for a pull request, at each of `heads` in turn and then at the last,
+    /// and for a commit, with `parents`.
+    struct Updated {
+        heads: std::sync::Mutex<std::collections::VecDeque<String>>,
+        parents: Vec<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::tracker::Api for Updated {
+        async fn graphql(&self, _: &str, _: serde_json::Value) -> Result<crate::tracker::Reply> {
+            anyhow::bail!("not asked")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::release_publish::GitHub for Updated {
+        async fn rest(
+            &self,
+            method: &str,
+            endpoint: &str,
+            _: Option<serde_json::Value>,
+        ) -> Result<serde_json::Value> {
+            assert_eq!(method, "GET");
+            if endpoint == "repos/acme/app/pulls/7" {
+                let mut heads = self.heads.lock().unwrap();
+                let head = match heads.len() {
+                    1 => heads[0].clone(),
+                    _ => heads.pop_front().unwrap(),
+                };
+                return Ok(serde_json::json!({
+                    "head": { "sha": head, "ref": "p2p/boss/1" },
+                    "base": { "ref": "main" },
+                }));
+            }
+            assert!(endpoint.starts_with("repos/acme/app/commits/"));
+            let parents = self.parents.iter();
+            let parents = parents.map(|sha| serde_json::json!({ "sha": sha }));
+            Ok(serde_json::json!({ "parents": parents.collect::<Vec<_>>() }))
+        }
+
+        async fn download(&self, _: &str) -> Result<Vec<u8>> {
+            anyhow::bail!("not asked")
+        }
+    }
+
+    /// Issue #4770: GitHub makes the merge its update-branch API was asked for a moment later.
+    /// Only a merge commit on the head it was asked at is that merge, not a commit someone pushed
+    /// meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn the_updated_head_is_only_a_merge_on_the_head_it_was_asked_at() {
+        let id = |digit: &str| digit.repeat(40);
+        let (from, new, main) = (id("a"), id("b"), id("c"));
+        let updated = async |heads: &[&String], parents: &[&String]| {
+            let api = Updated {
+                heads: std::sync::Mutex::new(heads.iter().map(|head| (*head).clone()).collect()),
+                parents: parents.iter().map(|parent| (*parent).clone()).collect(),
+            };
+            updated_head(&api, "acme/app", 7, &from).await.unwrap()
+        };
+        let moved = [&from, &from, &new];
+        let merge = UpdatedHead {
+            head: new.clone(),
+            merged: main.clone(),
+            branch: "p2p/boss/1".into(),
+            base: "main".into(),
+        };
+        assert_eq!(updated(&moved, &[&from, &main]).await, Some(merge));
+        assert_eq!(updated(&moved, &[&from]).await, None, "a push");
+        assert_eq!(updated(&moved, &[&main, &from]).await, None);
+        assert_eq!(updated(&[&from], &[&from, &main]).await, None, "none yet");
     }
 
     /// The merge checks' head-to-base comparison when gh's answer isn't JSON (#3351): a

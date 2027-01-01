@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::{Agent, ControlState, ControlStatus, Profile};
+use crate::agent::OfferReply;
 use crate::agent::peer_accounts::ANSWER_WAIT;
 use crate::protocol::ResourceLimits;
 use crate::workers::{Supervisor, worker_of};
@@ -81,6 +82,20 @@ struct SquadsCommand {
     gone: Option<String>,
     expires: u64,
 }
+
+/// Shares `proofkin share reviews` changed, for the running agent to take as they are saved
+/// and tell its connected peers (#4770), in a `.shares` file; it answers with what `peers` say
+/// of the reviews of `repo` it offers them.
+#[derive(Deserialize, Serialize)]
+struct SharesCommand {
+    repo: String,
+    peers: Vec<String>,
+    expires: u64,
+}
+
+/// How long the running agent waits for its peers to say whether they use its reviews, within
+/// [`COMMAND_WAIT`]: one of an earlier release never does.
+const REVIEW_REPLY_WAIT: Duration = Duration::from_secs(4);
 
 /// How long `proofkin peers revoke` waits for the running agent to tell the peer.
 const REVOKE_WAIT: Duration = Duration::from_secs(30);
@@ -253,6 +268,23 @@ impl Agent {
         ask_running(profile, "squads", &command, COMMAND_WAIT).await
     }
 
+    /// Asks the running profile to take its shares as they are saved now and tell its connected
+    /// peers (`proofkin share reviews`; see [`Agent::publish_shares`]): gives what each of
+    /// `peers`, by name, says of the reviews of `repo` it is offered. An agent from before
+    /// #4770 doesn't answer, and takes them when it next looks ([`Agent::watch_shares`]).
+    pub async fn request_running_shares(
+        profile: &Profile,
+        repo: &str,
+        peers: &[String],
+    ) -> Result<Vec<(String, OfferReply)>> {
+        let command = SharesCommand {
+            repo: repo.into(),
+            peers: peers.to_vec(),
+            expires: crate::runs::unix_now() + COMMAND_WAIT.as_secs(),
+        };
+        ask_running(profile, "shares", &command, COMMAND_WAIT).await
+    }
+
     pub fn watch_peer_control_commands(&self, profile: Profile, workers: Option<Arc<Supervisor>>) {
         let agent = self.clone();
         tokio::spawn(async move {
@@ -281,6 +313,7 @@ impl Agent {
                                 | "revoke"
                                 | "allowlist"
                                 | "squads"
+                                | "shares"
                         )
                     ) {
                         continue;
@@ -321,6 +354,28 @@ impl Agent {
                                 answer(&file, &result);
                             });
                         }
+                        continue;
+                    }
+                    if kind == Some("shares") {
+                        let Some(command) = serde_json::from_slice::<SharesCommand>(&bytes)
+                            .ok()
+                            .filter(|c| crate::runs::unix_now() <= c.expires)
+                        else {
+                            continue;
+                        };
+                        agent.forget_standings(&command.peers);
+                        if let Err(error) = agent.publish(|| profile.shares(), true) {
+                            answer(&file, &Err::<(), _>(format!("{error:#}")));
+                            continue;
+                        }
+                        // The next command doesn't wait for these peers.
+                        let agent = agent.clone();
+                        tokio::spawn(async move {
+                            let replies = agent
+                                .offer_replies(&command.repo, &command.peers, REVIEW_REPLY_WAIT)
+                                .await;
+                            answer(&file, &Ok(replies));
+                        });
                         continue;
                     }
                     if kind == Some("revoke") {

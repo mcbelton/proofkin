@@ -317,7 +317,10 @@ ship after ok pr @alice:shop
   optional reviewers, or required ones with a `!` after the email
   (`reviewers=ada@example.com,bo@example.com!`; see
   [Reviewers and tags](azure-devops.md#reviewers-and-tags)). The plan check
-  warns about each one it can't ask, saying why. The folder's agent
+  warns about each one it can't ask, saying why. For a repository on GitHub it also says
+  which named peers' agents can't [review it for you](#peers-that-review) and the step that is
+  missing, and warns when peers offer to review the repository's pull requests but none of
+  them can. The folder's agent
   asks GitHub for each one when it opens the pull request (never again for one it opened
   before); GitHub only asks the repository's collaborators, and never the pull request's
   author (the agent's owner). The step's result says who was asked, and who wasn't and
@@ -478,7 +481,7 @@ ship after ok pr @alice:shop
   `lib::ui::plan_controls::the_approvals_a_pull_request_needs_are_shown_by_number_or_url`,
   `ui::the_pull_request_card_shows_what_it_still_needs_approved_and_by_whom` and
   `ui::proofkin_pr_approvals_needs_the_running_web_ui_of_the_profile`.
-- **Peers that review.** A teammate's agent can review a repository's pull requests for
+- <a id="peers-that-review"></a>**Peers that review.** A teammate's agent can review a repository's pull requests for
   you, with its own GitHub account, once its owner opts in. It is off by default, and on
   only for the peers and repository its owner names:
 
@@ -493,6 +496,20 @@ ship after ok pr @alice:shop
   named. The engine is a model with the built-in `code-review` skill (the default) or a
   custom skill, an agent role, or GitHub's Copilot code review requested with the peer's
   account; `--model` picks the model (empty: the peer's default).
+
+  The command, on or off, has the profile's running agent take the change and tell its
+  connected peers at once, without a restart, and says so. When no agent runs, it says the
+  change applies at the agent's next start. A running agent of an earlier release doesn't
+  answer: the command waits 8 seconds, then says the agent didn't confirm. The change is
+  saved all the same.
+
+  Turned on, it also prints, for each peer `--for` names, whether that peer can use these
+  reviews, as the peer's own agent answers, or the step that is missing, such as proving your
+  GitHub account. It waits a few seconds at most for the answers, and says so of a peer that
+  isn't connected, or that runs an earlier release, which doesn't answer. A peer's answer is
+  about your offer only: it doesn't say which accounts or other peers its owner has. (Claim
+  `PEER-REVIEW-STANDING-SAID-4770` in
+  [evidence/claims/4770-review-standing-said.json](../evidence/claims/4770-review-standing-said.json).)
 
   In the web UI, the form's fields work like this:
   - **Model** uses the task composer's picker for this agent's first provider.
@@ -520,8 +537,10 @@ ship after ok pr @alice:shop
 
   The peer tells each peer it allows which repositories it reviews, with what engine and
   its GitHub login (its `proofkin github login`); never a token. The boss takes the login
-  only once the peer proved that account to it, and none from a peer paused until it proves
-  its account again ([Proven GitHub accounts](internet-p2p.md#proven-github-accounts)). The boss's Peers card
+  only once the peer proved that account to it, or, for reviews by
+  [your own peers](internet-p2p.md#reviews-by-your-own-peers), when it is one of your own
+  accounts, and none from a peer paused until it proves its account again
+  ([Proven GitHub accounts](internet-p2p.md#proven-github-accounts)). The boss's Peers card
   badges such peers (**reviews PRs**, with the details in its title).
 
   When a `pr` step's pull request is open, the boss picks its reviewers among the peers
@@ -530,7 +549,8 @@ ship after ok pr @alice:shop
   It leaves out the agents whose work it is (the step's and the steps' before it) while
   another can review. It sends each a review request (the pull request, base, head
   commit, changed paths and their owners, the plan's evidence summary and a deadline) and
-  has GitHub request that peer's GitHub account's review.
+  has GitHub request that peer's GitHub account's review, except from the account that
+  opened the pull request ([below](#reviews-with-the-authors-account)).
 
   For all of this, and for approvals (below), the boss uses the pull request's own GitHub
   host, with the account its repository is connected to there, or else the profile's GitHub
@@ -539,28 +559,143 @@ ship after ok pr @alice:shop
   their logins there, and sends github.com nothing about it, so a repository with the same
   `owner/repo` on another host is never read or written. A peer reviews and approves only on
   the host of its profile's GitHub account (`proofkin github login`), so one whose account is
-  on another host isn't asked, and the card doesn't name it. Nor is a peer that hasn't proven
-  its account on that host, which the boss checks there with its own sign-in or a connected
-  repository's account. Without an account for the pull request's repository, or when its token
+  on another host isn't asked, and the card doesn't name it. Nor is a peer asked that hasn't
+  proven its account on that host, which the boss checks there with its own sign-in or a
+  connected repository's account, unless it is
+  [your own peer with one of your accounts](internet-p2p.md#reviews-by-your-own-peers). If the
+  boss would have asked it, the card names it with the reason and what to do, e.g. `ada hasn't
+  proven it signs in to GitHub as github.com/ada; on ada's machine, run for its profile:
+  proofkin github signing-key --add; then here: proofkin peers verify ada`. Without an account
+  for the pull request's repository, or when its token
   can't be read (gh signed it out, say), the boss asks no peer, and the step's card says so for
   each it would have asked, also one whose account it couldn't check, e.g.
   `the boss isn't signed in to GitHub on corp.ghe.com`: connect the repository with an
   account there, or sign that account in again. The boss then asks peers that have proven their
   account (`proofkin peers verify` checks one now) for approvals the next time it looks, within
-  minutes, but for reviews only when the step runs again.
+  minutes, but for reviews only when the step runs again, or within half a minute while a merge
+  [waits for one](#merge-only-after-a-workers-review).
 
   The peer checks that it reviews that repository for that boss, fetches the exact head,
   and reviews it with its engine. The diff and every text in the request are untrusted
   content in its prompt. It posts one review with its own account: a comment on the line
   for each finding (review threads) and `COMMENT` or `REQUEST_CHANGES`, never `APPROVE`.
-  It answers the boss with the outcome and the review's link, and its feed and audit log
+  GitHub takes comments only on lines the pull request's diff shows, so a finding on another
+  line goes on the nearest one shown and starts with `About line 90:`. A request for changes
+  that names no line opens one thread with the review's summary. A round answers each thread,
+  and the thread holds the merge.
+
+  A problem has no thread when the diff shows no line to comment on (only deleted, renamed or
+  binary files), or when GitHub refuses the comments (422). It is then in the review's text.
+  The peer tells the boss how many changes it requested without a thread, and a merge that
+  [waits for a worker's review](#merge-only-after-a-workers-review) is held for them. When
+  posting fails for a moment (a 502, a rate limit, a timeout), the peer tries again with the
+  comments, after it looked whether GitHub took the review after all.
+
+  A peer reads up to 120,000 characters of a diff. Of a longer one it reads whole files up to
+  that size, and the review names the files it didn't read, as does the card. Its findings are
+  posted all the same, but it isn't a review of the head: a merge that waits for one goes on
+  waiting, and the next review reads the whole diff again.
+
+  The peer answers the boss with the outcome and the review's link, and its feed and audit log
   record the review.
+
+  <a id="reviews-with-the-authors-account"></a>**Reviews with the author's account.** A worker
+  of yours often signs in with the same GitHub account that opened the pull request. GitHub
+  takes no review request for that account and lets it only comment, so:
+  - the boss asks the worker directly, and requests nothing on GitHub;
+  - the worker posts its review as `COMMENT`. If it finds changes are needed, the review starts
+    with **Changes requested.** It ends with a line that says which agent wrote it: ``Reviewed
+    by the Proofkin agent `ada`, which uses the pull request author's account.``;
+  - the review never counts as an approval: not for the merge rules, nor for the approvals the
+    step still needs, nor on the card;
+  - the step's rounds act on its threads as on another reviewer's. They know them by the boss's
+    record of the review the worker posted, which the boss sends to the step's peer. The login
+    and the line above aren't enough, since anyone who can comment can copy that line. The
+    record needs this release on the step's peer; the boss keeps it in its profile's
+    `peer-reviews.json`, also when it restarts.
 
   The step's review rounds then handle the threads as for anyone's review. After a round
   pushes, the boss asks the same reviewer to look at the new head, once per round, within
-  the rounds' limit. The step's card shows each reviewer and where it stands, e.g.
-  `belton-devbox reviewing (claude-opus-5.5, code-review), 3 min`, then
+  the rounds' limit. A head that a merge or the check of a fix waits for is asked about past
+  that limit too. Before each request the boss looks again whether the peer can review, so one
+  paused for its account since isn't asked. A peer whose connection drops while it reviews is
+  asked about the same head again once it is connected, and answers with the review it runs or
+  posted, not a second one. The step's card shows each reviewer and where it
+  stands, e.g. `belton-devbox reviewing (claude-opus-5.5, code-review), 3 min`, then
   `reviewed: changes requested, 2 comments` with a link to the review.
+
+  <a id="the-reviewer-checks-the-fix"></a>**The reviewer checks the fix.** When a round
+  answers a peer reviewer's finding as fixed, it replies in the thread but doesn't resolve it.
+  The peer that opened the thread checks the fix on the new head:
+  - that holds for the threads of a review that still runs, too: the boss tells the step's peer of
+    it before it has the review's answer;
+  - only a reply by the pull request's author, or by an account that can write to the repository,
+    starts the check: a step that moved to another worker answers with that worker's account. A
+    copy of the reply by anyone else starts nothing. GitHub tells who can write only to an account
+    that can itself, so a reviewer whose account can't takes only the author's reply;
+  - it posts what else it found first. If that fails, its threads stay as they are;
+  - if the fix is right, the peer resolves its thread;
+  - if not, it replies `Not fixed yet:` with what is still missing, and the next round answers
+    that. It writes only in threads its own reviews opened, never in another reviewer's or a
+    person's;
+  - the check is also its review of that head. It reads what changed in the pull request since
+    the head it reviewed last, files renamed or put back as they were included, not all of it
+    again, and the request names both heads. If GitHub can't compare the two, or the new head
+    isn't built on the other, as after a force push, it reads the whole diff;
+  - each head is asked about once, also after the boss restarts;
+  - meanwhile the thread stays open and the step waits, e.g. `belton-devbox to check the fix on
+    1a2b3c4`. If the peer isn't connected, the card says so, and the boss asks it once it is
+    back. Meanwhile it asks the step's other reviewers as usual;
+  - the boss waits up to 30 minutes for a peer that isn't connected, and no longer for one taken
+    off the allowlist. The card then says why, and the thread stays open for a person;
+  - if the check fails, or the peer can't review any more, a thread already answered stays open
+    for a person.
+
+  This needs this release on the boss, the reviewer and the step's peer. With an older one, or
+  when GitHub's Copilot code review is the engine, the round resolves the thread itself.
+
+  A review that only comments lists what it found without a line of the diff in its own text.
+  Each review carries a hidden mark of its own, so when GitHub's answer to it is lost, the peer
+  finds that very review again and posts no second one.
+
+  A reviewer that requested changes with an account of its own only comments on later heads,
+  as it never approves. Where the branch requires reviews, GitHub keeps that request until the
+  reviewer approves or someone dismisses its review, and the card says that the step waits for
+  the reviewers who requested changes.
+
+  **Who can review.** A peer reviews for the boss only with a GitHub account that the boss
+  knows is its own:
+  - **Your own peers** need no proof for that: a digital worker you run, or a peer you marked
+    as your own (`proofkin peers own <peer> on`), that offers reviews with one of your GitHub
+    accounts. Those are the account the boss's profile signs in with, those `proofkin peers
+    mine` lists, and those `gh` signed in that you
+    [connected](repository-accounts.md) a repository to. The worker needs no signing key
+    registered to the account, so you change nothing on GitHub.
+  - **Another person's peer** has to
+    [prove its account](internet-p2p.md#proven-github-accounts), as does your own with any other
+    account. One that hasn't isn't asked, and the step's card says why.
+
+  Only the boss's own records make a peer your own, never what the peer says about itself
+  ([trust](trust.md#compliance)). An approval always takes a proven account, whoever owns the
+  peer. A [work repository's](work-repositories.md#what-makes-a-repository-a-work-repository)
+  pull request goes only to a peer on a company-managed machine.
+
+  **When a peer can't review**, the reason and the missing step are said in four places, by the
+  one rule that picks reviewers:
+  - **`proofkin share reviews … on`**, on the reviewer's machine, prints what each peer it names
+    answers: that it can use the reviews, or what is missing. That is to prove your GitHub
+    account (`proofkin github signing-key --add`, then `proofkin peers verify` on the boss), or
+    to put the account in order when the peer paused you. Your own boss also says that it isn't
+    signed in to GitHub on the repository's host, or that the repository's work stays on managed
+    machines. Another person's keeps those two to itself, as they tell about its accounts.
+  - The boss's **Peers card** says **can't review some pull requests yet** on that peer. Its
+    **Details** list each repository it offers to review, with the reason and the step.
+  - The **plan check** warns of each peer that `reviewers=` names and that can't review, and
+    when no peer that offers to review the step's repository can.
+  - The **step's card** names each peer the boss would have asked and why it didn't. While a
+    merge waits for a review, the card also says what each peer that `reviewers=` names misses,
+    such as `w1 wasn't asked (w1 isn't connected; …)`.
+
   Tests: `lib::pulls::peer_review::*`, `lib::plan::peer_reviews::*`,
   `ui::the_pull_request_reviews_setting_opts_in_per_repository_and_peer`,
   `ui::the_peers_card_badges_peers_that_review_pull_requests`,
@@ -571,8 +706,123 @@ ship after ok pr @alice:shop
   `pull_reviews::a_boss_on_another_host_proves_and_asks_peers_with_the_repositorys_connected_account`,
   `pull_reviews::a_pull_request_of_the_same_name_and_number_on_the_boss_host_is_left_alone`,
   `pull_reviews::without_an_account_on_the_pull_requests_host_no_peer_is_asked_and_the_card_says_why`,
-  `pull_reviews::without_an_account_there_the_card_names_a_peer_the_boss_couldnt_check` and
-  `pull_reviews::when_gh_signed_out_the_connected_account_the_card_says_so`.
+  `pull_reviews::without_an_account_there_the_card_names_a_peer_the_boss_couldnt_check`,
+  `pull_reviews::when_gh_signed_out_the_connected_account_the_card_says_so` and
+  `pull_reviews::the_card_says_what_to_do_when_a_peers_machine_keeps_a_work_repository_off`.
+  Reviews with the
+  author's account, and a peer with no proven one:
+  `pull_reviews::an_own_worker_with_the_authors_account_reviews_by_comments_and_approves_nothing`,
+  `pull_reviews::the_bosss_record_of_a_review_tells_its_threads_from_the_workers_own_replies` and
+  `pull_reviews::another_persons_peer_with_no_proven_account_isnt_asked_and_the_card_says_why`.
+  The reviewer's check of a fix:
+  `pull_reviews::a_right_fix_is_checked_once_and_resolved_by_the_reviewer_that_asked_for_it`,
+  `pull_reviews::an_incomplete_fix_gets_a_reply_that_the_next_round_answers`,
+  `pull_reviews::a_reviewer_with_the_authors_account_checks_the_fixes_of_its_findings`,
+  `pull_reviews::a_later_head_is_reviewed_for_what_changed_since_the_reviewed_one`,
+  `pull_reviews::while_the_reviewer_is_away_its_thread_stays_open_and_the_card_waits_for_it` and
+  `lib::plan::peer_reviews::a_reviewer_that_is_away_holds_up_no_other_reviewers_checks`. A
+  connection that drops meanwhile:
+  `lib::agent::peer_reviews::a_review_answered_after_the_connection_dropped_still_reaches_the_boss`.
+- <a id="merge-only-after-a-workers-review"></a>**Merge only after a worker's review.** A linked
+  repository's pull requests can wait for a peer's review of their newest commit before they
+  merge (#4770). It is off by default:
+
+  ```
+  proofkin repo merge-after-review on [--limit MINUTES] --repo R --profile P
+  ```
+
+  or, in the boss's web UI, **Settings › Merging › Worker reviews before merging**, for each
+  linked GitHub repository. A repository linked as several folders has one setting.
+
+  With it on, a ready pull request isn't merged by the boss, nor shown as yours to merge, until
+  a peer that [reviews the repository](#peers-that-review) has reviewed its current head:
+  - a review of an earlier head doesn't count, not even after a push that only merges the base
+    branch in. For a new head, the peer reviews what changed since the head it reviewed last;
+  - nor does GitHub's Copilot code review, which a peer with the `copilot-review` engine asks for.
+    Once its owner gives it another engine, the boss asks it about the same head again;
+  - nor does a review posted with another account than the one the peer offered when it was asked;
+  - nor does a review by an agent that did the work, in this step or an earlier one whose work
+    the pull request has, one of an earlier run that `base=` names included. An agent that
+    stopped, and whose kept work another went on from, did that work too, also when it stopped
+    before the pull request opened. The review is posted, but the merge waits as when no peer can
+    review, and the card says `only the agent that did the work can
+    review it`. The boss's profile keeps those agents in its `peer-reviews.json` and never takes
+    one out, so this holds after the step moved to another worker and after the boss restarts;
+  - nor does a review that read only a part of a long diff. It names the first files it didn't
+    read, and how many more there are;
+  - a review that requests a change without a review thread holds the merge of that head, past
+    the limit too. The card says so with the review's link, and the merge waits for a new head or
+    for you to merge, so the step shows under what needs you and you are notified. A reviewer on
+    an earlier version doesn't say which changes have a thread, so any changes it requests hold the
+    merge the same way;
+  - the card says whom it waits for, e.g. `ready but for a review; waiting for ada's review of
+    this head`, or why no peer can review it. While it has no reviewer to ask, the boss looks for
+    one again every 30 seconds. One that failed or refused isn't asked about that head again
+    while the plan runs, nor is another in its place: the card says why, and the merge waits for
+    the limit or a new head;
+  - the wait has a limit, 60 minutes unless you set another with `--limit`. It counts from when
+    the peer takes the request, not from when the boss asks, so a request that waits for a busy
+    peer doesn't use it up. While no peer can take the request, as when the one asked lost its
+    connection before it took it, the limit counts from the ask. It starts again for each new
+    head, except one that only merged the base branch into a head the boss went on with at the
+    limit: that one waits for no review either. Where GitHub made the merge, the boss makes it
+    again in its own clone, and a head that holds anything else waits. This needs this release on
+    the step's peer where that one made the merge, and isn't so in Azure Repos. A head that comes
+    back after another one waits anew too;
+  - at the limit the boss goes on, and the card says so and why, e.g. `the boss went on without a
+    worker's review of this head: ada took it and posted none in 60 minutes`;
+  - the limit ends only the wait for the review. While a review thread from someone with write
+    access is unresolved, or one a worker's review opened, whatever its account may do, the boss
+    doesn't merge, and checks again on a later pass. That holds for the threads of a review whose
+    answer the boss doesn't have yet, too. The step's rounds act on all of these;
+  - in the [merge queue](plans.md#the-merge-queue), a pull request that waits for a review lets
+    the others go first. It keeps its turn only while a worker reviews the head that the queue's
+    own update of its branch made, so that it isn't put behind again and again. A batch leaves it
+    out. If it is in GitHub's own merge queue when it has to wait, as when you turn the setting on
+    or a worker opens a thread, the boss takes it out;
+  - the wait and its start survive a restart of the boss;
+  - the review never replaces an approval the branch's rules need, and sign-offs, merge holds and
+    `merge=owner` work as they do without it.
+
+  The setting holds for the pull requests of a plan's steps. Those the boss merges outside a
+  plan, such as lessons pull requests, dependency bots' and the release flow's version bump,
+  follow their own rules and don't wait.
+
+  A step with `reviewers=none`, or in Azure Repos, asks no peer, so its merge waits for the whole
+  limit. A reviewer on an earlier version doesn't say when it takes a request, so for one the
+  limit counts from the ask. Nor does it say when it read only a part of a long diff, so its
+  review is posted but doesn't count: the merge waits up to the limit, and the card says that the
+  reviewer's version is too old. The boss's profile keeps the
+  setting in `merge-after-review.json`, a file of its own, so an older version that changes other
+  settings of the repository leaves it on. The web UI's API is `GET`/`PUT
+  /api/repos/{name}/merge-after-review` with `{"merge_after_peer_review": true,
+  "peer_review_limit_minutes": 60}`; a field left out stays as it was. Each repository in `GET
+  /api/repo-accounts` that has the setting carries both fields. Tests:
+  `lib::repo_settings::a_repository_linked_as_several_folders_has_one_setting_to_merge_after_a_review`,
+  `pull_reviews::a_merge_waits_for_a_workers_review_of_the_head_also_after_a_restart`,
+  `pull_reviews::a_pull_request_its_owner_merges_is_theirs_only_after_the_workers_review`,
+  `pull_reviews::the_boss_merges_once_the_review_is_in_and_its_threads_are_resolved`,
+  `pull_reviews::a_new_head_needs_a_new_review_and_starts_the_limit_again`,
+  `pull_reviews::the_review_limit_counts_from_when_the_reviewer_takes_the_request`,
+  `pull_reviews::the_review_limit_counts_from_the_ask_while_no_reviewer_can_take_it`,
+  `pull_reviews::a_repository_sets_how_long_its_merges_wait_for_a_review`,
+  `pull_reviews::an_open_thread_holds_the_merge_after_the_review_limit`,
+  `pull_reviews::a_reviewers_thread_holds_the_merge_also_when_its_account_cant_write`,
+  `lib::plan::review_wait::*`,
+  `lib::pulls::review_records::*`,
+  `lib::plan::merges::a_batch_merges_no_member_that_waits_for_a_workers_review`,
+  `lib::plan::merges::a_pull_request_that_waits_for_a_review_leaves_githubs_merge_queue`,
+  `lib::pulls::reviews::rounds_act_on_a_recorded_review_by_an_account_that_cant_write_and_on_no_other`,
+  `lib::plan::merges::a_pull_request_keeps_its_turn_while_the_queues_own_update_of_it_is_reviewed`,
+  `lib::plan::merges::a_merge_held_for_a_change_without_a_thread_needs_a_person`,
+  `lib::plan::merges::the_hosts_update_of_a_head_the_boss_went_on_with_starts_no_new_wait`,
+  `lib::github::pull_requests::the_updated_head_is_only_a_merge_on_the_head_it_was_asked_at`,
+  `lib::github::git::only_a_clean_merge_of_the_base_branch_is_githubs_update`,
+  `lib::plan::peer_reviews::the_worker_is_told_of_a_review_by_an_account_that_isnt_the_authors`,
+  `lib::plan::peer_reviews::an_agent_whose_work_was_handed_on_before_the_pull_request_opened_did_work_of_it`,
+  `lib::repo_settings::a_repositorys_file_an_older_version_wrote_leaves_the_review_setting_on`,
+  `pull_reviews::without_the_setting_a_merge_doesnt_wait_for_a_review` and
+  `ui::merging_after_a_review_round_trips_between_the_web_ui_and_the_cli`.
 - **Peers that approve.** Where a repository requires approving reviews (a count, code
   owners per path, an approval of the last push), a teammate's agent can approve for you,
   with its own GitHub account, on rules its owner sets. It is off by default and comes on
@@ -793,7 +1043,9 @@ ship after ok pr @alice:shop
   access to the repository, or by Copilot's code reviewer, and on a bot's thread once
   someone with that access replies in it (see below). A thread is new if its latest
   comment is from one of those accounts and isn't a reply marked by Proofkin. The owner
-  and workers can share one GitHub account.
+  and workers can share one GitHub account. A comment in a review the boss recorded as a
+  peer's is never taken for such a reply
+  ([Reviews with the author's account](#reviews-with-the-authors-account)).
   On threads without a marked reply, older unmarked replies from the step's account
   are still skipped if they immediately follow a comment a previous round recorded
   as tried. The step reports how many
@@ -1813,7 +2065,8 @@ ship after ok pr @alice:shop
   mergeable at that head, the head is green (at least one check other than `proofkin` ran
   on it, and all required checks, or all checks when none are required, passed), and no
   unresolved review thread from someone with write access is open. It also waits for the
-  checks its step's labels start ([the checks a label starts](#labeled-checks)). Earlier
+  checks its step's labels start ([the checks a label starts](#labeled-checks)) and, where
+  the repository asks for it, for [a worker's review](#merge-only-after-a-workers-review). Earlier
   versions of the folder's agent report a head ready as soon as GitHub reports `CLEAN`, so
   while the ready head's checks haven't started or finished, the boss checks it again every
   30 seconds for up to 30 minutes and merges once they pass. It stops waiting when the step

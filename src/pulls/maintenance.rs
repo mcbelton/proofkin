@@ -621,6 +621,8 @@ pub(crate) struct LateMerge {
     pub(crate) base: Option<String>,
     /// Timeouts left to CI: the first push signs them, and review replies name them.
     pub(crate) timed_out: Vec<crate::evidence::CheckResult>,
+    /// The merge conflicted, and the round resolved it.
+    pub(crate) resolved: bool,
 }
 
 /// A review round's reply to one of its threads, kept with its work ([`KeptRound`]).
@@ -632,6 +634,8 @@ pub(crate) struct KeptReply {
     pub(crate) resolve: bool,
     pub(crate) replied: bool,
     pub(crate) resolved: bool,
+    /// Whether the peer that opened the thread checks the fix, and resolves it itself (#4770).
+    pub(crate) checked: bool,
     /// Whether someone answered the round's reply, or resolved the thread, before the round
     /// resolved it: the round then leaves the thread as they left it.
     pub(crate) answered: bool,
@@ -645,7 +649,7 @@ pub(crate) struct KeptReply {
 impl KeptReply {
     /// Whether the round still resolves the thread once it replied.
     pub(crate) fn resolves(&self) -> bool {
-        self.resolve && !self.resolved && !self.answered
+        self.resolve && !self.resolved && !self.answered && !self.checked
     }
 }
 

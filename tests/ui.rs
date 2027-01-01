@@ -4507,6 +4507,7 @@ async fn indexed_evidence_runs(home: &std::path::Path, count: usize) -> (ChatPag
                     pull: None,
                     built_on: None,
                     repo: None,
+                    handed_on_by: Vec::new(),
                 },
             );
         }
@@ -4702,6 +4703,7 @@ async fn a_run_card_offers_its_work_for_a_pull_request_and_says_why_it_cannot_no
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         },
     )]
     .into_iter()
@@ -30654,6 +30656,7 @@ async fn squad_members_say_how_long_their_checks_typically_take() {
         pull: None,
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     };
     let states = std::collections::BTreeMap::from([("fix".to_owned(), state)]);
     let run = proofkin::runs::RunRecord::new("solo", "id", text, &plan, &states, 0);
@@ -52167,6 +52170,84 @@ async fn a_release_pauses_and_resumes_from_the_web_api_and_the_cli_with_a_confir
     agent.shutdown().await;
 }
 
+/// Issue #4770: merging only after a worker reviewed the head is off, with a limit of 60 minutes,
+/// until the owner changes either with the command or the web UI, which show the same, for that
+/// linked repository alone. The repositories that Settings reads say it too, and again once it
+/// was changed there.
+#[tokio::test]
+async fn merging_after_a_review_round_trips_between_the_web_ui_and_the_cli() {
+    let fixture = release_fixture();
+    let cli = async |args: &[&str]| {
+        fixture
+            .command(&["repo", "merge-after-review", "--repo", "app"])
+            .args(["--profile", "boss"])
+            .args(args)
+            .output()
+            .await
+            .unwrap()
+    };
+    let home = fixture.home.path().join("profiles");
+    let (agent, port, token) = ui_of(&home, "boss").await;
+    let path = "/api/repos/app/merge-after-review";
+    let call = |method, path, body| call_ui(port, Some(&token), method, path, body);
+    let settings = |on: bool, minutes: u32| json!({"merge_after_peer_review": on, "peer_review_limit_minutes": minutes});
+    let read = call("GET", path, Value::Null).await;
+    assert_eq!(read.status, 200, "{}", read.body);
+    assert_eq!(read.json(), settings(false, 60));
+
+    let on = cli(&["on"]).await;
+    assert!(on.status.success(), "{on:?}");
+    let read = call("GET", path, Value::Null).await;
+    assert_eq!(read.json(), settings(true, 60));
+    let limit = cli(&["--limit", "15"]).await;
+    assert!(limit.status.success(), "{limit:?}");
+    let read = call("GET", path, Value::Null).await;
+    assert_eq!(read.json(), settings(true, 15));
+    let shown = async || {
+        let state = settled_state(port, &token, "/api/repo-accounts").await;
+        let repos = state["repos"].as_array().unwrap().clone();
+        ["app", "web"].map(|folder| {
+            let row = repos.iter().find(|row| row["folder"] == folder).unwrap();
+            assert_eq!(row["repo"], format!("github.com/acme/{folder}"));
+            json!({
+                "merge_after_peer_review": row["merge_after_peer_review"],
+                "peer_review_limit_minutes": row["peer_review_limit_minutes"],
+            })
+        })
+    };
+    assert_eq!(shown().await, [settings(true, 15), settings(false, 60)]);
+
+    let body = json!({"peer_review_limit_minutes": 90});
+    let denied = call_ui(port, None, "PUT", path, body.clone()).await;
+    assert_eq!(denied.status, 401);
+    let saved = call("PUT", path, body).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.json(), settings(true, 90));
+    assert_eq!(shown().await, [settings(true, 90), settings(false, 60)]);
+    let shown = cli(&[]).await;
+    let said = String::from_utf8(shown.stdout).unwrap();
+    assert!(said.contains("90"), "{said}");
+    for body in [
+        json!({}),
+        json!({"peer_review_limit_minutes": 0}),
+        json!({"merge_after_peer_review": null}),
+        json!({"merge_after_review": true}),
+    ] {
+        let bad = call("PUT", path, body).await;
+        assert_eq!(bad.status, 400, "{}", bad.body);
+        assert!(bad.json()["error"].is_string());
+    }
+    assert!(!cli(&["--limit", "0"]).await.status.success());
+    let off = call("PUT", path, json!({"merge_after_peer_review": false})).await;
+    assert_eq!(off.json(), settings(false, 90));
+
+    let other = call("GET", "/api/repos/web/merge-after-review", Value::Null).await;
+    assert_eq!(other.json(), settings(false, 60));
+    let unknown = call("GET", "/api/repos/nope/merge-after-review", Value::Null).await;
+    assert_eq!(unknown.status, 404);
+    agent.shutdown().await;
+}
+
 /// [`release_fixture`] with the protected repository linked by its name (folder `real`) and by
 /// an old one (`alias`), which the fake GitHub answers with id 42, and `role` there.
 fn protected_fixture(role: Value) -> TrackerFixture {
@@ -52496,7 +52577,8 @@ async fn pr_retry_of_a_protected_releases_bump_asks_the_web_ui_only_outside_a_mo
 }
 
 /// #4742: only a session of the owner's own allows a protected repository through the web UI,
-/// or takes that back by name, and only with the role on GitHub.
+/// or takes that back by name, and only with the role on GitHub. The audit log names the account
+/// that changed a setting, not the agent's owner.
 #[tokio::test]
 async fn release_auto_route_allows_a_protected_repository_only_from_the_owners_own_session() {
     let fixture = protected_fixture(json!({"admin": false, "maintain": false}));
@@ -52620,6 +52702,18 @@ async fn release_auto_route_allows_a_protected_repository_only_from_the_owners_o
         .rfind(|line| line.contains("protected"))
         .unwrap();
     assert!(last.contains("bob") && !last.contains("alice"), "{last}");
+
+    // So does a change of whether its merges wait for a worker's review (#4770).
+    let wait = json!({"merge_after_peer_review": true});
+    let path = "/api/repos/real/merge-after-review";
+    let on = put(tunnel, Some(&bob), path, wait).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    let audit = std::fs::read_to_string(fixture.profile.audit_path()).unwrap();
+    let last = audit
+        .lines()
+        .rfind(|line| line.contains("only after a worker's review turned on"))
+        .unwrap();
+    assert!(last.contains("by bob from the web UI"), "{last}");
     child.kill().await.unwrap();
 }
 

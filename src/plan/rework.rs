@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{Plan, Step, StepState, Target, ancestors};
+use super::{Maker, Plan, Step, StepState, Target, ancestors};
 use crate::agent::{Delivered, PeerInfo};
 
 #[cfg(doc)]
@@ -40,6 +40,9 @@ pub struct Rework {
     /// [`StepState::built_on`]): done again from that work, the step keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_on: Option<BTreeMap<String, String>>,
+    /// The agents that did the earlier work (see [`StepState::makers`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made_by: Vec<Maker>,
 }
 
 /// What a failed step found in the work it built on (see [`Rework::found`]).

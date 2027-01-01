@@ -32,6 +32,7 @@ use crate::github::{
     PlanMergeCheck, Repo, ReviewPull, TaskBase, UnattendedPull, UnattendedSeen,
 };
 use crate::llm::Provider;
+use crate::profile::Profile;
 use crate::protocol::ReadyPullRequest;
 use crate::repo_account::{Cli, RepoHost};
 use crate::tracker::Api;
@@ -52,6 +53,8 @@ pub mod peer_approve;
 pub mod peer_review;
 pub(crate) mod reruns;
 pub mod retry;
+mod review_lines;
+pub(crate) mod review_records;
 pub(crate) mod reviews;
 pub(crate) mod round_model;
 pub use ci::{CiLog, FailedCheck, LogWait};
@@ -3650,6 +3653,19 @@ pub(crate) trait MergeHost: Send + Sync {
         ready: &ReadyPullRequest,
     ) -> Result<BranchUpdate>;
 
+    /// The head that [`Self::update_branch`] just gave the pull request `ready` of repository
+    /// `slug`: only the base branch merged into the ready head, as git's own merge in the clone
+    /// that `profile` links confirms. None where the host doesn't say, no clone is linked, or the
+    /// pull request has another head.
+    async fn updated_head(
+        &self,
+        _profile: &Profile,
+        _slug: &str,
+        _ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Reads pull request `pull` of repository `slug` on `host`, from step branch `branch`,
     /// which the boss follows and merges itself, its folder's agent gone: ready to merge at
     /// its head once its CI passed there and the head still contains the `signed` work.
@@ -3873,6 +3889,24 @@ impl MergeHost for GithubCredentials {
         ready: &ReadyPullRequest,
     ) -> Result<BranchUpdate> {
         self.update_plan_pull_branch(host, slug, ready).await
+    }
+
+    async fn updated_head(
+        &self,
+        profile: &Profile,
+        slug: &str,
+        ready: &ReadyPullRequest,
+    ) -> Result<Option<String>> {
+        let Some(repo) = crate::repo_settings::linked(profile, &self.host, slug)? else {
+            return Ok(None);
+        };
+        let api = crate::tracker::GhApi::new(self.clone());
+        let updated = crate::github::updated_head(&api, slug, ready.number, &ready.head).await?;
+        let Some(updated) = updated else {
+            return Ok(None);
+        };
+        let only_base = self.only_merged_base(&repo, &ready.head, &updated).await?;
+        Ok(only_base.then_some(updated.head))
     }
 
     async fn check_unattended(

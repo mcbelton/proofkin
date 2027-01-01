@@ -246,6 +246,7 @@ function peerReviewNode(r) {
   const again = r.round ? ` · re-review ${r.round}` : "";
   const text = {
     reviewing: `${r.peer} reviewing${how}, ${reviewMinutes(Date.now() - r.since_ms)}${again}`,
+    away: `waiting for ${r.peer}, which isn't connected, to check what changed since its review${again}`,
     commented: `${r.peer} reviewed${how}: commented${comments}${again}`,
     changes_requested: `${r.peer} reviewed${how}: changes requested${comments}${again}`,
     copilot_requested: `${r.peer} asked GitHub's Copilot code review${again}`,

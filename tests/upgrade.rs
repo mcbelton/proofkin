@@ -2550,6 +2550,7 @@ fn reviewed(boss: &Agent, key: &SecretKey, kept: bool) -> StepState {
         pull: None,
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     }
 }
 

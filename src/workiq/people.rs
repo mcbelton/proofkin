@@ -178,6 +178,9 @@ mod tests {
             signed_in(slow.path(), &[SLOW_CLI, slow.path().to_str().unwrap()]);
         let (starter, mut unready) =
             signed_in(starting.path(), &["-c", "import time; time.sleep(60)"]);
+        // On a busy machine Python can take longer to start than a search waits.
+        let ready = &reading.as_ref().unwrap().client;
+        ready.offered_tool("fetch").await.unwrap();
 
         let (read, started) = tokio::join!(
             search(&mut reading, &reader, "Ana"),

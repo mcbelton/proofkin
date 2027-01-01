@@ -11,6 +11,9 @@
 //! pair of endpoint IDs and for a few minutes, so it can't be shown to a third agent or kept
 //! for later. Enterprise Managed Users, who can't create public content, can register signing
 //! keys.
+//!
+//! For pull request reviews only, a peer that is the owner's own by the owner's records may
+//! also review with one of the owner's own accounts without a proof (see [`review_account`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::AuditLog;
 use crate::profile::{DEFAULT_GITHUB_HOST, GithubAuth, Profile};
 use crate::repo_account::{self, Cli};
-use crate::trust::GithubAccount;
+use crate::trust::{GithubAccount, TrustStore};
 
 /// How long a proof may be used after it was signed.
 pub const PROOF_TTL_MS: u64 = 5 * 60 * 1000;
@@ -544,6 +547,80 @@ pub struct AccountChecks {
     pub profile: Option<Profile>,
 }
 
+/// What an agent's own records say is its owner's, besides the marks on its allowlist: never
+/// what a peer says of itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnersRecords {
+    /// The owner's own GitHub accounts, each on its host.
+    pub accounts: Vec<GithubAccount>,
+    /// The digital workers this agent's owner runs.
+    pub workers: Vec<EndpointId>,
+}
+
+impl OwnersRecords {
+    /// Whether they say that `peer` is the owner's: a digital worker they run, or marked as their
+    /// own on `trust`, and not marked as another person's.
+    pub(crate) fn say_own(&self, trust: &TrustStore, peer: &EndpointId) -> bool {
+        trust.get(peer).is_some_and(|entry| {
+            !trust.is_other_person(&entry.id) && (entry.own || self.workers.contains(&entry.id))
+        })
+    }
+}
+
+/// How an agent knows the GitHub account a peer says it reviews pull requests with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KnownBy {
+    /// The peer proved it.
+    Proof,
+    /// The peer is the owner's own by their records, and the account is one of theirs. It
+    /// serves reviews only, never approvals.
+    OwnersRecords,
+}
+
+/// Why a peer can't review with the GitHub account it says it signs in with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountGap {
+    /// It is paused until it proves its account again, for this reason.
+    Paused(String),
+    /// It is the owner's own, but the account is none of theirs, and it hasn't proven it.
+    NotOwnersAccount,
+    /// It isn't the owner's own by their records, and hasn't proven the account.
+    /// `names_owners`: it names one of the owner's accounts, which proves nothing.
+    Unproven { names_owners: bool },
+}
+
+/// How `peer`'s `account` is known for reviewing pull requests on the account's host, or why it
+/// isn't. A peer that proved it reviews with it. So does, without a proof, a peer the owner's
+/// records say is theirs that names one of the owner's own accounts: a digital worker they run
+/// (`records`) or a peer they marked as their own on `trust`, unless it is marked as another
+/// person's. Having proven another of the owner's accounts isn't enough, though it makes a peer
+/// the owner's own elsewhere (see [`TrustStore::owns`]).
+pub fn review_account(
+    trust: &TrustStore,
+    records: &OwnersRecords,
+    peer: &EndpointId,
+    account: &GithubAccount,
+) -> Result<KnownBy, AccountGap> {
+    // A key a successor statement replaced goes as its successor.
+    let entry = trust.get(peer);
+    let hold = trust.hold_of(peer).or_else(|| trust.hold_of(&entry?.id));
+    if let Some(hold) = hold {
+        return Err(AccountGap::Paused(hold.reason.clone()));
+    }
+    if trust.reviews_as(peer, &account.host, &account.login) {
+        return Ok(KnownBy::Proof);
+    }
+    let owners = records
+        .accounts
+        .iter()
+        .any(|a| a.is(&account.host, &account.login));
+    match (records.say_own(trust, peer), owners) {
+        (true, true) => Ok(KnownBy::OwnersRecords),
+        (true, false) => Err(AccountGap::NotOwnersAccount),
+        (false, names_owners) => Err(AccountGap::Unproven { names_owners }),
+    }
+}
+
 /// SSH signatures (OpenSSH's PROTOCOL.sshsig), with ed25519 keys only.
 pub mod sshsig {
     use data_encoding::BASE64;
@@ -708,6 +785,8 @@ pub mod sshsig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::Access;
+    use crate::trust::TrustedPeer;
 
     /// Unix milliseconds of the tests' "now".
     const NOW: u64 = 1_800_000_000_000;
@@ -745,6 +824,110 @@ mod tests {
 
     fn account(spec: &str) -> GithubAccount {
         GithubAccount::parse(spec).unwrap()
+    }
+
+    /// Peer "ada" on an allowlist, marked as the owner's own or not, for an owner whose
+    /// accounts are github.com/octocat and corp.ghe.com/octo-corp.
+    fn ada(own: bool) -> (TrustStore, OwnersRecords, EndpointId) {
+        let id = SecretKey::generate().public();
+        let mut trust = TrustStore::default();
+        trust.allow(TrustedPeer {
+            name: "ada".into(),
+            id,
+            addrs: Default::default(),
+            can_delegate: true,
+            can_upgrade: false,
+            can_control: false,
+            paused: false,
+            tasks_per_hour: 10,
+            access: Access::ReadOnly,
+            shares: Vec::new(),
+            m365: None,
+            own,
+            github: None,
+            agents: Vec::new(),
+        });
+        let records = OwnersRecords {
+            accounts: vec![account("octocat"), account("corp.ghe.com/octo-corp")],
+            workers: Vec::new(),
+        };
+        (trust, records, id)
+    }
+
+    /// A digital worker the owner runs reviews with the owner's account and no proof, but not
+    /// while it is paused for its account, nor once marked as another person's.
+    #[test]
+    fn an_own_worker_reviews_with_the_owners_account_without_a_proof() {
+        let (mut trust, mut records, id) = ada(false);
+        records.workers.push(id);
+        let known = |trust: &TrustStore| review_account(trust, &records, &id, &account("OctoCat"));
+        assert_eq!(known(&trust), Ok(KnownBy::OwnersRecords));
+
+        trust.hold(&id, "GitHub reports it suspended", 1);
+        let paused = AccountGap::Paused("GitHub reports it suspended".into());
+        assert_eq!(known(&trust), Err(paused));
+        trust.release(&id);
+        trust.set_other_person(id, true);
+        let names_owners = true;
+        assert_eq!(known(&trust), Err(AccountGap::Unproven { names_owners }));
+    }
+
+    /// So does a peer the owner marked as their own, on each host with the owner's account there.
+    /// The account stays unproven for everything else, approvals among it.
+    #[test]
+    fn a_peer_marked_as_own_reviews_with_the_owners_account_without_a_proof() {
+        let (trust, records, id) = ada(true);
+        for taken in ["octocat", "corp.ghe.com/octo-corp"] {
+            let taken = account(taken);
+            assert_eq!(
+                review_account(&trust, &records, &id, &taken),
+                Ok(KnownBy::OwnersRecords)
+            );
+            assert!(!trust.reviews_as(&id, &taken.host, &taken.login));
+        }
+    }
+
+    /// The owner's own peer that signs in with another account proves it first, also when the
+    /// owner has an account of that name on another host.
+    #[test]
+    fn an_own_peer_with_a_foreign_account_has_to_prove_it() {
+        let (mut trust, records, id) = ada(true);
+        for foreign in ["ada-gh", "octo-corp", "corp.ghe.com/octocat"] {
+            assert_eq!(
+                review_account(&trust, &records, &id, &account(foreign)),
+                Err(AccountGap::NotOwnersAccount),
+                "{foreign}"
+            );
+        }
+        trust.prove(&id, &account("ada-gh"), NOW);
+        assert_eq!(
+            review_account(&trust, &records, &id, &account("ada-gh")),
+            Ok(KnownBy::Proof)
+        );
+    }
+
+    #[test]
+    fn another_persons_peer_without_a_proof_cant_review() {
+        let (mut trust, records, id) = ada(false);
+        let known = |trust: &TrustStore| review_account(trust, &records, &id, &account("ada-gh"));
+        let names_owners = false;
+        assert_eq!(known(&trust), Err(AccountGap::Unproven { names_owners }));
+        trust.prove(&id, &account("ada-gh"), NOW);
+        assert_eq!(known(&trust), Ok(KnownBy::Proof));
+    }
+
+    /// Naming the owner's account makes no peer the owner's own, nor does proving one of the
+    /// owner's accounts vouch for another.
+    #[test]
+    fn another_persons_peer_that_names_the_owners_account_has_to_prove_it() {
+        let (mut trust, records, id) = ada(false);
+        let known = |trust: &TrustStore| review_account(trust, &records, &id, &account("octocat"));
+        let unproven = Err(AccountGap::Unproven { names_owners: true });
+        assert_eq!(known(&trust), unproven);
+        trust.prove(&id, &account("corp.ghe.com/octo-corp"), NOW);
+        assert_eq!(known(&trust), unproven);
+        trust.prove(&id, &account("octocat"), NOW);
+        assert_eq!(known(&trust), Ok(KnownBy::Proof));
     }
 
     fn refused(checked: Checked) -> String {

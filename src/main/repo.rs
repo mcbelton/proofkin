@@ -309,6 +309,33 @@ examples:
   proofkin repo notify test --repo shop --json --profile alice
   proofkin repo notify ask https://github.com/acme/shop/pull/7 --send --profile alice")]
     Notify(Box<NotifyArgs>),
+    /// Merge a linked repository's pull requests only after a worker reviewed the head (on, off),
+    /// or, with neither on, off nor --limit, show the setting.
+    #[command(after_help = "\
+With on, the boss merges a plan's pull request only once a peer that offers reviews of the
+repository reviewed its newest commit. The boss waits for that review for up to --limit
+minutes (60 by default) from when the peer takes the request, or from when it asked while no
+peer can take it, and then goes on without it; the plan's card says so. A review by an agent
+that did the work doesn't count. Open review threads, requested changes that have no thread
+and the branch's own rules hold the merge past that limit too.
+
+examples:
+  proofkin repo merge-after-review on --repo shop --profile alice
+  proofkin repo merge-after-review on --limit 90 --repo acme/shop --profile alice
+  proofkin repo merge-after-review --repo shop --profile alice")]
+    MergeAfterReview {
+        /// on or off.
+        #[arg(value_enum)]
+        setting: Option<OnOff>,
+        /// The most minutes a merge waits for the review.
+        #[arg(long, value_name = "MINUTES")]
+        limit: Option<std::num::NonZeroU32>,
+        /// The linked repository: its folder name, or owner/name.
+        #[arg(long)]
+        repo: String,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
 }
 
 /// What `proofkin repo deps` does.
@@ -318,6 +345,13 @@ pub(super) enum DepsSetting {
     Off,
     /// Take over a bot's pull request now.
     Take,
+}
+
+/// Whether a setting is on.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum OnOff {
+    On,
+    Off,
 }
 
 /// What `proofkin repo lessons` changes.
@@ -1072,7 +1106,53 @@ pub(super) async fn run_repo(command: RepoCommand) -> Result<()> {
             }
         }
         RepoCommand::Notify(args) => run_notify(*args).await?,
+        RepoCommand::MergeAfterReview {
+            setting,
+            limit,
+            repo,
+            profile,
+        } => {
+            let profile = Profile::open(&profile.name)?;
+            let repo = linked_repo(&profile, &repo)?;
+            merge_after_review(&profile, &repo, setting, limit)?;
+        }
     }
+    Ok(())
+}
+
+/// Changes, as its owner asked from the command line, whether linked repository `repo`'s pull
+/// requests merge only after a worker's review and how long they wait for it, and says what is
+/// set now.
+fn merge_after_review(
+    profile: &Profile,
+    repo: &proofkin::github::Repo,
+    setting: Option<OnOff>,
+    limit: Option<std::num::NonZeroU32>,
+) -> Result<()> {
+    use proofkin::repo_settings::{MergeAfterReview, MergeAfterReviewChange};
+    let change = MergeAfterReviewChange {
+        merge_after_peer_review: setting.map(|s| s == OnOff::On),
+        peer_review_limit_minutes: limit,
+    };
+    let now = if change == MergeAfterReviewChange::default() {
+        MergeAfterReview::read(profile, repo)?
+    } else {
+        let by = proofkin::repo_lessons::By {
+            name: profile.name.clone(),
+            id: profile.identity()?.public().to_string(),
+        };
+        change.save(profile, repo, &by, "the command line")?
+    };
+    let limit = now.peer_review_limit_minutes;
+    let what = if now.merge_after_peer_review {
+        format!("on: a merge waits up to {limit} min for a worker's review of the head")
+    } else {
+        format!("off (its limit is {limit} min)")
+    };
+    println!(
+        "profile '{}': merging {} only after a worker's review is {what}",
+        profile.name, repo.slug
+    );
     Ok(())
 }
 

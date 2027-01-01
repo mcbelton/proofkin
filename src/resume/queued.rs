@@ -317,6 +317,7 @@ mod tests {
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         };
         let refused = |check: Option<&str>, ask: serde_json::Value| {
             let kept = json!({

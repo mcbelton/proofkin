@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use common::wait;
 use iroh::endpoint::presets;
+use proofkin::account_proof::{AccountChecks, AccountLookup, AccountStatus};
 use proofkin::audit::{AuditLog, AuditRecord};
 use proofkin::llm::Ran;
 use proofkin::plan::{self, Plan, SquadStore, StepState, run_plan};
@@ -13,8 +14,10 @@ use proofkin::protocol::{
     ALPN, ControlScope, ControlState, ControlStatus, LimitRanges, Message, Origin, PeerPauseReport,
     ResourceLimits, Waiting, write_message,
 };
+use proofkin::pulls::peer_review::ProfileReviewer;
 use proofkin::schedule::{Launch, Outcome, Schedule, ScheduleStore, Scheduler};
 use proofkin::shares::ShareStore;
+use proofkin::trust::GithubAccount;
 use proofkin::{
     Access, Agent, AgentConfig, Event, Executor, LlmTask, Network, Profile, Provider, SecretKey,
     TaskContext, TrustedPeer,
@@ -1584,6 +1587,201 @@ async fn standby_survives_restart_until_the_owner_brings_it_online() {
     .await;
     assert!(!mesh.profile.reload().unwrap().config.standby);
     mesh.stop().await;
+}
+
+/// What `proofkin share reviews acme/app <state> --for boss` prints for the profile `worker`
+/// kept under `home`.
+async fn share_reviews(home: &std::path::Path, state: &str) -> String {
+    share_reviews_for(home, state, "boss").await
+}
+
+/// [`share_reviews`] for the peers `names`.
+async fn share_reviews_for(home: &std::path::Path, state: &str, names: &str) -> String {
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"))
+        .args(["share", "reviews", "acme/app", state])
+        .args(["--for", names, "--profile", "worker"])
+        .env("PROOFKIN_HOME", home)
+        .env("PROOFKIN_SECRET_STORE", "file")
+        .output()
+        .await
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn sharing_reviews_reaches_a_connected_boss_from_the_running_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    profile.set_github("ada", "github.com").unwrap();
+    let (boss, mut boss_events) = Agent::bind(local("boss", SecretKey::generate()))
+        .await
+        .unwrap();
+    profile
+        .update_trust(|trust| {
+            trust.allow(grant("boss", boss.addr(), false));
+            Ok(())
+        })
+        .unwrap();
+    let mut config = local("worker", SecretKey::generate());
+    config.trust = profile.trust().unwrap();
+    config.shares = profile.shares().unwrap();
+    config.reviewer = Some(Arc::new(ProfileReviewer::new(profile.clone(), None)));
+    let (worker, _worker_events) = Agent::bind(config).await.unwrap();
+    let _running = profile.lock_instance().unwrap();
+    // Without `watch_shares`, only the command's request can tell the agent.
+    worker.watch_peer_control_commands(profile.clone(), None);
+    boss.allow(grant("worker", worker.addr(), false));
+    boss.connect(worker.addr()).await.unwrap();
+    until("the link", || {
+        worker.peers().len() == 1 && boss.peers().len() == 1
+    })
+    .await;
+    assert!(boss.review_offers().is_empty());
+    while boss_events.try_recv().is_ok() {}
+
+    let on = share_reviews(home.path(), "on").await;
+    until("the boss to hear of the reviews", || {
+        boss.review_offers().iter().any(|(id, _, infos)| {
+            *id == worker.id()
+                && infos
+                    .iter()
+                    .any(|i| i.repo == "acme/app" && i.login == "ada")
+        })
+    })
+    .await;
+    let off = share_reviews(home.path(), "off").await;
+    until("the boss to hear that they stopped", || {
+        boss.review_offers().is_empty()
+    })
+    .await;
+
+    // On the connection they had: nobody reconnected to learn it.
+    while let Ok(event) = boss_events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                Event::PeerConnected { .. } | Event::PeerDisconnected { .. }
+            ),
+            "{event:?}"
+        );
+    }
+    for said in [&on, &off] {
+        assert!(said.contains("The running agent took the change"), "{said}");
+    }
+    assert!(on.contains("  boss can use these reviews."), "{on}");
+    assert!(!off.contains("these reviews"), "{off}");
+    worker.shutdown().await;
+    boss.shutdown().await;
+}
+
+/// GitHub, for a boss that checks its peers' accounts: none of them proves one here.
+struct NoProof;
+
+#[async_trait::async_trait]
+impl AccountLookup for NoProof {
+    async fn status(&self, _: &GithubAccount) -> Result<AccountStatus, String> {
+        Err("not asked here".into())
+    }
+
+    async fn signing_keys(&self, _: &GithubAccount) -> Result<Vec<String>, String> {
+        Err("not asked here".into())
+    }
+}
+
+/// `share reviews` says of each peer it names what became of the offer: carol's agent checks
+/// accounts and has no proof of the worker's, away isn't connected, old runs a release that
+/// doesn't answer, and nobody isn't on the allowlist.
+#[tokio::test]
+async fn sharing_reviews_says_for_each_peer_what_is_missing_or_why_it_didnt_say() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    profile.set_github("ada", "github.com").unwrap();
+    let mut carol = local("carol", SecretKey::generate());
+    carol.accounts = Some(AccountChecks {
+        lookup: Some(Arc::new(NoProof)),
+        ..AccountChecks::default()
+    });
+    let (carol, _carol_events) = Agent::bind(carol).await.unwrap();
+    let old = SecretKey::generate();
+    let away = iroh::EndpointAddr::new(SecretKey::generate().public());
+    profile
+        .update_trust(|trust| {
+            trust.allow(grant("carol", carol.addr(), false));
+            trust.allow(grant("away", away, false));
+            trust.allow(grant("old", iroh::EndpointAddr::new(old.public()), false));
+            Ok(())
+        })
+        .unwrap();
+    let mut config = local("worker", SecretKey::generate());
+    config.trust = profile.trust().unwrap();
+    config.shares = profile.shares().unwrap();
+    config.reviewer = Some(Arc::new(ProfileReviewer::new(profile.clone(), None)));
+    let (worker, _worker_events) = Agent::bind(config).await.unwrap();
+    let _running = profile.lock_instance().unwrap();
+    worker.watch_peer_control_commands(profile.clone(), None);
+    carol.allow(grant("worker", worker.addr(), false));
+    carol.connect(worker.addr()).await.unwrap();
+    // It says hello, reads what it is sent and answers nothing.
+    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(old)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let conn = endpoint.connect(worker.addr(), ALPN).await.unwrap();
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let hello = serde_json::from_value(serde_json::json!({
+        "type": "hello", "name": "old", "version": "0.56.40", "addr": endpoint.addr(),
+    }))
+    .unwrap();
+    write_message(&mut send, &hello).await.unwrap();
+    let reading = tokio::spawn(async move {
+        let mut lines = BufReader::new(recv).lines();
+        while let Ok(Some(_)) = lines.next_line().await {}
+    });
+    until("the links", || worker.peers().len() == 2).await;
+
+    let said = share_reviews_for(home.path(), "on", "carol,away,old,nobody").await;
+    for line in [
+        "The running agent took the change and told its connected peers.",
+        "  carol can't use these reviews yet. It says: you haven't proven that you sign in to \
+         GitHub as github.com/ada; run for your profile: proofkin github signing-key --add; then \
+         ask this agent's owner to run proofkin peers verify for you",
+        "  away isn't connected, so it hasn't said whether it can use these reviews. Run this \
+         again once it is.",
+        "  old is connected, but didn't say whether it can use these reviews: an earlier release \
+         doesn't (it runs Proofkin 0.56.40).",
+        "  nobody isn't on this profile's allowlist.",
+    ] {
+        assert!(said.lines().any(|l| l == line), "{line}\n--\n{said}");
+    }
+    worker.shutdown().await;
+    carol.shutdown().await;
+    endpoint.close().await;
+    reading.abort();
+}
+
+#[tokio::test]
+async fn sharing_reviews_says_when_no_running_agent_took_it() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(&home.path().join("profiles"), "worker").unwrap();
+    let on = share_reviews(home.path(), "on").await;
+    assert!(
+        on.contains("No agent runs with this profile: the change applies at its next start."),
+        "{on}"
+    );
+    assert_eq!(profile.shares().unwrap().reviews.len(), 1);
+
+    // One of an earlier release runs: it doesn't know the request.
+    let _running = profile.lock_instance().unwrap();
+    let off = share_reviews(home.path(), "off").await;
+    assert!(
+        off.contains("The running agent didn't confirm that it took the change"),
+        "{off}"
+    );
+    assert!(profile.shares().unwrap().reviews.is_empty());
 }
 
 #[tokio::test]

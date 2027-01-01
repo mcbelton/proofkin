@@ -15,6 +15,9 @@
 //! A repository also saves whether its merges and its sign-offs stay with its owner (#4620, see
 //! [`crate::owner_keeps`]), in the owner's `repo-settings.json` ([`RepoKeeps`]). It holds for
 //! every plan that works in it, in a project or not.
+//!
+//! A linked repository's merges may also wait for a worker's review of the head
+//! ([`merge_after_review`], #4770).
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +31,9 @@ use crate::profile::Profile;
 use crate::project::{StepRepo, same_host};
 use crate::repo_account::{
     AZURE_HOST, Cli, CredentialStore, Reach, RepoAccount, RepoAccounts, RepoHost, RepoRef,
+};
+pub use crate::repo_lessons::merge_review::{
+    Change as MergeAfterReviewChange, Settings as MergeAfterReview,
 };
 use crate::tracker::ListedTracker;
 
@@ -88,6 +94,11 @@ pub struct RepoRow {
     pub tracker: String,
     /// Whether that tracker is a mapping of its own.
     pub tracker_mapped: bool,
+    /// Whether its merges wait for a worker's review, and how long (#4770), as
+    /// `merge_after_peer_review` and `peer_review_limit_minutes`. None where they can't, as it
+    /// isn't linked on this profile or isn't on GitHub, and where that can't be read.
+    #[serde(flatten)]
+    pub merge_after_review: Option<MergeAfterReview>,
 }
 
 /// What Settings shows of the owner's repositories.
@@ -247,13 +258,14 @@ pub fn read(profile: &Profile, gh: &[GhAccount], az: Option<&str>) -> Result<Rep
                 && default
                     .as_ref()
                     .is_some_and(|d| d.host.eq_ignore_ascii_case(&repo.host));
+            let link = linked
+                .iter()
+                .find(|l| l.host.eq_ignore_ascii_case(host) && l.slug.eq_ignore_ascii_case(slug));
             RepoRow {
-                folder: linked
-                    .iter()
-                    .find(|l| {
-                        l.host.eq_ignore_ascii_case(host) && l.slug.eq_ignore_ascii_case(slug)
-                    })
-                    .map(|l| l.name.clone()),
+                folder: link.map(|l| l.name.clone()),
+                merge_after_review: link
+                    .filter(|_| repo.host_kind() == RepoHost::Github)
+                    .and_then(|l| MergeAfterReview::read(profile, l).ok()),
                 account_label: account.as_ref().map(|a| a.describe(&repo)),
                 account,
                 by_default,
@@ -496,6 +508,28 @@ pub fn describe_keeps(profile: &Profile, repo: &RepoRef) -> String {
 pub const UNREADABLE: &str = "merges and sign-offs: owner, as the repositories' settings (repo-settings.json) couldn't be \
      read";
 
+/// Whether the pull requests of repository `slug` on `host` merge only after a worker reviewed
+/// the head, and how long they wait for it (#4770). One that isn't linked to `profile` has no
+/// setting: its merges don't wait.
+pub fn merge_after_review(profile: &Profile, host: &str, slug: &str) -> Result<MergeAfterReview> {
+    linked(profile, host, slug)?.map_or_else(
+        || Ok(MergeAfterReview::default()),
+        |repo| MergeAfterReview::read(profile, &repo),
+    )
+}
+
+/// Repository `slug` on `host` as `profile` links it, the first of its folders.
+pub(crate) fn linked(
+    profile: &Profile,
+    host: &str,
+    slug: &str,
+) -> Result<Option<crate::github::Repo>> {
+    let linked = crate::github::RepoStore::load(&profile.repos_path())?.repos;
+    Ok(linked
+        .into_iter()
+        .find(|l| l.host.eq_ignore_ascii_case(host) && l.slug.eq_ignore_ascii_case(slug)))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -737,6 +771,107 @@ mod tests {
         });
         assert_eq!(failed.unwrap_err().to_string(), "the disk is full");
         assert_eq!(RepoKeeps::load(&profile.dir).unwrap(), kept);
+    }
+
+    /// Issue #4770: a repository linked as several folders has one setting to merge only after a
+    /// review, which its merges and its row in Settings go by: changed for any of its folders, and
+    /// not undone by one linked later. A repository that isn't linked shows none.
+    #[test]
+    fn a_repository_linked_as_several_folders_has_one_setting_to_merge_after_a_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let bob = RepoAccount::GhAuth { user: "bob".into() };
+        connect(&profile, repo("github.com", "acme/away"), bob);
+        let folder = |name: &str| crate::github::Repo {
+            name: name.into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: dir.path().join(name),
+            branch: "main".into(),
+        };
+        let link = |names: &[&str]| {
+            let repos = names.iter().map(|name| folder(name)).collect();
+            let store = crate::github::RepoStore { repos };
+            store.save(&profile.repos_path()).unwrap();
+        };
+        let change = |name: &str, on: Option<bool>, minutes: Option<u32>| {
+            let by = crate::repo_lessons::By {
+                name: "boss".into(),
+                id: "id".into(),
+            };
+            MergeAfterReviewChange {
+                merge_after_peer_review: on,
+                peer_review_limit_minutes: minutes.and_then(std::num::NonZeroU32::new),
+            }
+            .save(&profile, &folder(name), &by, "the command line")
+            .unwrap()
+        };
+        let now = || {
+            let merges = merge_after_review(&profile, "GitHub.com", "Acme/App").unwrap();
+            let shown = read(&profile, &[], None).unwrap();
+            assert_eq!(row(&shown, "github.com/acme/away").merge_after_review, None);
+            let shown = serde_json::to_value(row(&shown, "github.com/acme/app")).unwrap();
+            let minutes = merges.peer_review_limit_minutes.get();
+            assert_eq!(
+                shown["merge_after_peer_review"],
+                merges.merge_after_peer_review
+            );
+            assert_eq!(shown["peer_review_limit_minutes"], minutes);
+            (merges.merge_after_peer_review, minutes)
+        };
+
+        link(&["app", "copy"]);
+        assert_eq!(now(), (false, 60));
+        let saved = change("copy", Some(true), None);
+        assert!(saved.merge_after_peer_review);
+        assert_eq!(now(), (true, 60));
+        link(&["later", "app", "copy"]);
+        assert_eq!(now(), (true, 60), "one linked later has it too");
+        change("later", None, Some(15));
+        assert_eq!(now(), (true, 15));
+        link(&["later", "copy"]);
+        assert_eq!(now(), (true, 15));
+        change("later", Some(false), None);
+        assert_eq!(now(), (false, 15));
+        link(&["newest", "later", "copy"]);
+        let saved = change("newest", Some(true), None);
+        assert_eq!(saved.peer_review_limit_minutes.get(), 15);
+        assert_eq!(now(), (true, 15), "one linked later keeps the limit");
+    }
+
+    /// Issue #4770: an older version drops the fields it doesn't know when it writes a linked
+    /// repository's own file. The setting isn't there, so its merges still wait for a review once
+    /// the boss is upgraded again.
+    #[test]
+    fn a_repositorys_file_an_older_version_wrote_leaves_the_review_setting_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = profile(dir.path());
+        let app = crate::github::Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: dir.path().join("app"),
+            branch: "main".into(),
+        };
+        let store = crate::github::RepoStore {
+            repos: vec![app.clone()],
+        };
+        store.save(&profile.repos_path()).unwrap();
+        let by = crate::repo_lessons::By {
+            name: "boss".into(),
+            id: "id".into(),
+        };
+        let on = MergeAfterReviewChange {
+            merge_after_peer_review: Some(true),
+            peer_review_limit_minutes: None,
+        };
+        on.save(&profile, &app, &by, "the command line").unwrap();
+        let lessons = profile.dir.join("repo-lessons");
+        std::fs::create_dir_all(&lessons).unwrap();
+        let older = r#"{"repository": "github.com/acme/app"}"#;
+        std::fs::write(lessons.join("app.json"), older).unwrap();
+        let now = merge_after_review(&profile, "github.com", "acme/app").unwrap();
+        assert!(now.merge_after_peer_review);
     }
 
     #[test]

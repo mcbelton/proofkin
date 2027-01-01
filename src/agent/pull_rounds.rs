@@ -68,6 +68,8 @@ pub(super) struct ReviewWatch<'a> {
     /// The accounts whose comments the round acts on, as its owner's settings say now.
     pub(super) acts_on: &'a (dyn Fn() -> Vec<String> + Send + Sync),
     pub(super) skipped: Vec<&'a ReviewThread>,
+    /// What the step's requester says of it, the reviews it recorded among that.
+    pub(super) asks: Option<std::sync::Arc<PullAsks>>,
 }
 
 impl ReviewWatch<'_> {
@@ -83,6 +85,9 @@ impl ReviewWatch<'_> {
         })
         .await?
         .context("the pull request's review threads are no longer available")?;
+        if let Some(asks) = &self.asks {
+            reviews.note_peer_reviews(&asks.peer_reviews());
+        }
         reviews.hold_others(&(self.acts_on)());
         // A candidate left out as already tried isn't a new thread.
         reviews.candidates.retain(|now| {
@@ -3405,6 +3410,8 @@ impl Inner {
         // A round whose merge needs a fix commit: the resolution's failed attempts.
         let mut merge_failures: Vec<String> = Vec::new();
         let mut based_on = conflict.head_commit.clone();
+        // Whether the round pushed nothing but clean merges of the base.
+        let mut only_merged = false;
         let mut attempt = async |first: bool, head: &mut String, rejected: &mut bool| {
             let request = (first && update_asked).then_some(RoundRequest::RetryUpdate);
             let _slot = self
@@ -3725,6 +3732,10 @@ impl Inner {
                     let why = error.to_string();
                     *rejected = why.contains("non-fast-forward") || why.contains("stale info");
                 })?;
+            only_merged = merge.conflicts.is_empty()
+                && moved.is_none()
+                && fixed_merge.is_none()
+                && !late.resolved;
             let commit = late.commit.unwrap_or(commit);
             self.log_push(id, task_id, &commit, branch);
             if let Some(late) = late.note {
@@ -3904,7 +3915,14 @@ Try again: `proofkin pr retry {} --profile {boss}`",
         };
         // A merge the boss's merge queue asked for that didn't conflict is an update (#2805).
         let round = if requested && files.is_empty() {
-            crate::retro::PullRound::update(head.is_some())
+            let mut round = crate::retro::PullRound::update(head.is_some());
+            round.only_merged = (head.clone().filter(|_| only_merged)).map(|to| {
+                Box::new(crate::retro::OnlyMerged {
+                    from: based_on.clone(),
+                    to,
+                })
+            });
+            round
         } else {
             crate::retro::PullRound::conflict(head.is_some())
         };
@@ -4198,6 +4216,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             note: Some(why),
             base: None,
             timed_out: Vec::new(),
+            resolved: false,
         };
         let unread = |error: anyhow::Error| {
             left_out(format!(
@@ -4397,6 +4416,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             note: Some(note),
             base: Some(fetched),
             timed_out: checked.timed_out,
+            resolved: false,
         })
     }
 
@@ -4440,6 +4460,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             )),
             base: None,
             timed_out: Vec::new(),
+            resolved: false,
         };
         self.pull_progress(
             id,
@@ -4576,6 +4597,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             note: Some(note),
             base: Some(fetched.to_owned()),
             timed_out,
+            resolved: true,
         })
     }
 

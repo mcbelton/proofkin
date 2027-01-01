@@ -125,6 +125,21 @@ async fn git_without_token(dir: Option<&Path>, args: &[&str]) -> Result<Output> 
         .context("running git")
 }
 
+/// What a git command that needs no token prints in the clone `dir`. None when it exits with 1,
+/// as `merge-base --is-ancestor` does for no, and `merge-tree` for a conflict.
+async fn git_unless_no(dir: &Path, args: &[&str]) -> Result<Option<String>> {
+    let out = git_without_token(Some(dir), args).await?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git {} failed: {}",
+            subcommand(args),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
 /// The `.gitattributes` files in the clone `dir` that git could read for `files`, paths in it that
 /// each end in a NUL. None when that can't be told.
 fn attribute_files(dir: &Path, files: &[u8]) -> Option<Vec<String>> {
@@ -699,6 +714,42 @@ impl GithubCredentials {
             &["rev-parse", "--verify", &format!("{target}^{{commit}}")],
         )
         .await
+    }
+
+    /// Whether `updated`, a merge commit on `from`, is what GitHub's update-branch API makes: the
+    /// pull request's branch is at it, it merged a commit of the base branch, and it holds just
+    /// what git's own merge of the two does. Fetches both branches into `repo`'s clone.
+    pub(crate) async fn only_merged_base(
+        &self,
+        repo: &Repo,
+        from: &str,
+        updated: &UpdatedHead,
+    ) -> Result<bool> {
+        let UpdatedHead {
+            head,
+            merged,
+            branch,
+            base,
+        } = updated;
+        let tip = self.fetch_pr_branch(repo, branch).await?;
+        if !tip.eq_ignore_ascii_case(head) {
+            return Ok(false);
+        }
+        let base = self.fetch_pr_branch(repo, base).await?;
+        let dir = repo.path.as_path();
+        let of_base = ["merge-base", "--is-ancestor", merged, &base];
+        if git_unless_no(dir, &of_base).await?.is_none() {
+            return Ok(false);
+        }
+        let merge = ["merge-tree", "--write-tree", "--no-messages", from, merged];
+        let Some(merge) = git_unless_no(dir, &merge).await? else {
+            return Ok(false);
+        };
+        let tree = format!("{head}^{{tree}}");
+        let tree = self
+            .git(Some(dir), &["rev-parse", "--verify", &tree])
+            .await?;
+        Ok(merge == tree)
     }
 
     /// The default branch of `repo` on its host, as it is now; none if the host names none.
@@ -1362,6 +1413,95 @@ mod tests {
         let hooks = format!("core.hooksPath={}", hook.parent().unwrap().display());
         git(&["-c", &hooks, "merge", "-q", "--ff-only", "next"]);
         assert!(mark.exists(), "plain git didn't run the post-merge hook");
+    }
+
+    /// Issue #4770: GitHub was asked to merge main into a pull request's head. The new head is that
+    /// merge only if it holds what git's own merge of a commit of main does: someone can push a
+    /// merge on the same head meanwhile, of another branch or with more in it.
+    #[tokio::test]
+    async fn only_a_clean_merge_of_the_base_branch_is_githubs_update() {
+        let folder = tempfile::tempdir().unwrap();
+        let (origin, clone) = (folder.path().join("origin"), folder.path().join("clone"));
+        std::fs::create_dir(&origin).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        // A commit on `on` with `files` changed, and with `merged` as its second parent if any.
+        let commit = |on: &str, merged: Option<&str>, files: &[(&str, &str)]| {
+            git(&["checkout", "-q", "--detach", on]);
+            if let Some(merged) = merged {
+                git(&[
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "--no-commit",
+                    "-s",
+                    "ours",
+                    merged,
+                ]);
+            }
+            for (name, content) in files {
+                std::fs::write(origin.join(name), content).unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "--no-verify", "-m", "work"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+        let start = git(&["rev-parse", "HEAD"]);
+        let from = commit(&start, None, &[("step.txt", "step")]);
+        let older = commit(&start, None, &[("main.txt", "one")]);
+        let main = commit(&older, None, &[("main.txt", "two")]);
+        let other = commit(&start, None, &[("other.txt", "other")]);
+        let clashing = commit(&start, None, &[("main.txt", "mine")]);
+        git(&["branch", "trunk", &main]);
+        let [origin_path, clone_path] = [&origin, &clone].map(|path| path.to_str().unwrap());
+        git(&["clone", "-q", origin_path, clone_path]);
+        let repo = Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.clone(),
+            branch: "trunk".into(),
+        };
+        let creds = GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: "t0k3n".into(),
+        };
+        // Of `head`, which merged `merged` into `from`, once the step's branch is at `tip`.
+        let passes = async |from: &str, merged: &str, head: &str, tip: &str| {
+            git(&["branch", "-f", "step", tip]);
+            let updated = UpdatedHead {
+                head: head.to_owned(),
+                merged: merged.to_owned(),
+                branch: "step".into(),
+                base: "trunk".into(),
+            };
+            creds.only_merged_base(&repo, from, &updated).await.unwrap()
+        };
+        let clean = commit(&from, Some(&main), &[("main.txt", "two")]);
+        assert!(passes(&from, &main, &clean, &clean).await);
+        let behind = commit(&from, Some(&older), &[("main.txt", "one")]);
+        assert!(passes(&from, &older, &behind, &behind).await, "main moved");
+        let of_other = commit(&from, Some(&other), &[("other.txt", "other")]);
+        assert!(!passes(&from, &other, &of_other, &of_other).await);
+        let more = [("main.txt", "two"), ("step.txt", "more")];
+        let edited = commit(&from, Some(&main), &more);
+        assert!(!passes(&from, &main, &edited, &edited).await);
+        let resolved = commit(&clashing, Some(&main), &[("main.txt", "two")]);
+        assert!(!passes(&clashing, &main, &resolved, &resolved).await);
+        assert!(!passes(&from, &main, &clean, &edited).await, "pushed since");
     }
 
     /// A clone's history and its fast-forward to what was fetched need nothing of gh.

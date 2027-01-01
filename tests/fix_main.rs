@@ -1233,6 +1233,7 @@ fn done(output: &str) -> StepState {
         pull: None,
         built_on: None,
         repo: None,
+        handed_on_by: Vec::new(),
     }
 }
 
@@ -1700,6 +1701,7 @@ fn an_issue_another_plan_works_on_is_resolved_once_that_plan_ended_and_main_is_g
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             let shipped = done(&format!("Pull request #43 was merged: {PULL}"));
             let states = [("fix", done("Fixed.")), ("ship", shipped)];
@@ -1818,6 +1820,7 @@ fn an_issue_an_untracked_plan_worked_on_is_resolved_once_main_is_green() {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             let states = BTreeMap::from([
                 ("fix".to_owned(), done("Fixed.".into())),
@@ -3107,6 +3110,7 @@ fn a_resolved_issue_closes_with_the_step_issues_earlier_runs_left_open() {
                 pull: None,
                 built_on: None,
                 repo: None,
+                handed_on_by: Vec::new(),
             };
             save_run(
                 &profile,

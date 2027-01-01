@@ -561,6 +561,7 @@ index 3456789..4567890 100644
             pull: None,
             built_on: None,
             repo: None,
+            handed_on_by: Vec::new(),
         }
     }
 
