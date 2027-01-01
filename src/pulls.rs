@@ -1358,6 +1358,9 @@ pub struct Status {
     pub conflict: Option<Conflict>,
     /// The head of a pull request whose branch is in the linked repository.
     pub head: Option<PullHead>,
+    /// On Azure Repos, the head commit Azure DevOps reported with this status, also of a pull
+    /// request from a fork, which has no `head`.
+    pub source_commit: Option<String>,
     /// The head commit's author login, then its committer's, else the Git author name.
     pub head_author: Option<String>,
     /// The branch it merges into.

@@ -401,7 +401,7 @@ pub async fn preview(profile: &Profile, peers: Vec<PeerInfo>, links: &[String]) 
 
 /// Posts the message that the preview `id` showed, in one call that is never made again, unless
 /// it would be another one now: then it posts nothing and gives that one's preview. On an
-/// error, unless that says otherwise, nothing was sent.
+/// error, nothing was sent.
 pub async fn confirm(profile: &Profile, peers: Vec<PeerInfo>, id: &str) -> Result<Confirmed> {
     owners_only(profile)?;
     let desk = Desk::of(profile);
@@ -432,7 +432,10 @@ pub async fn confirm(profile: &Profile, peers: Vec<PeerInfo>, id: &str) -> Resul
         heads: &ready.heads,
         before: &asking.before,
     };
-    let by = By::Owner(&asking.channel);
+    let by = By::Owner {
+        channel: &asking.channel,
+        account: &asking.account,
+    };
     let post = desk.post(&asking.repo, &ready.to, &ready.rendered, by);
     match desk.outbox.send_by_hand(&turn, message, post).await? {
         Some(asked) => Ok(Confirmed::Ended(desk.shown(&asked))),

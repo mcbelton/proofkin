@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -34,7 +34,7 @@ use super::settings::{
 };
 use crate::agent::PeerInfo;
 use crate::inbox::repos::{ChannelRef, Invalid};
-use crate::profile::Profile;
+use crate::profile::{Profile, WorkIqAccount};
 use crate::pulls::approval_need::ApprovalNeeded;
 use crate::pulls::approval_read::{self, Seen, Told};
 use crate::pulls::approvals::said as said_of;
@@ -512,8 +512,12 @@ pub(super) struct Chosen {
 #[derive(Clone, Copy)]
 pub(super) enum By<'a> {
     Queue,
-    /// The owner, with the channel as it was saved when they looked at the message.
-    Owner(&'a ChannelRef),
+    /// The owner, with the channel as it was saved when they looked at the message, and the
+    /// account it was to be posted as, with its holder's folder.
+    Owner {
+        channel: &'a ChannelRef,
+        account: &'a (PathBuf, WorkIqAccount),
+    },
 }
 
 /// The profile's settings, where its repositories are and what Work IQ lets it send, as they are
@@ -712,14 +716,20 @@ impl Desk {
                 };
             }
         };
-        // The client posts as the account it was made for, whatever the owner chose since.
+        // The client posts as the account it was made for, whatever the owner chose since: that
+        // must be the account used now, and the one the owner was shown.
+        let posts_as = |dir: &Path, other: &WorkIqAccount| {
+            dir == holder.dir
+                && (&other.connection, &other.upn, &other.tenant_id)
+                    == (&account.connection, &account.upn, &account.tenant_id)
+        };
         let same_account = |setup: &Setup| {
             let (now_holder, now) = setup.profile.workiq_account()?;
-            anyhow::Ok(
-                now_holder.dir == holder.dir
-                    && (&now.connection, &now.upn, &now.tenant_id)
-                        == (&account.connection, &account.upn, &account.tenant_id),
-            )
+            let as_shown = match by {
+                By::Queue => true,
+                By::Owner { account: shown, .. } => posts_as(&shown.0, &shown.1),
+            };
+            anyhow::Ok(as_shown && posts_as(&now_holder.dir, &now))
         };
         let still = || {
             let now = (self.setup())
@@ -732,7 +742,7 @@ impl Desk {
                             let kept = ids == (&to.team_id, &to.channel_id);
                             (now, kept)
                         }
-                        By::Owner(saved) => {
+                        By::Owner { channel: saved, .. } => {
                             let now = setup.channel_by_hand(repo);
                             let now = now.map_err(|error| said_of(&error))?;
                             let kept = now == *saved;
@@ -770,7 +780,7 @@ impl Desk {
                 ),
             };
             let fix = match by {
-                By::Owner(_) if fix.starts_with("wait for the next try") => {
+                By::Owner { .. } if fix.starts_with("wait for the next try") => {
                     "ask again, which shows the message as it would be sent then"
                 }
                 _ => fix,

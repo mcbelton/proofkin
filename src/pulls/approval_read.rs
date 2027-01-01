@@ -333,12 +333,10 @@ pub(crate) async fn on_azure(azure: &AzureRepos, told: Told<'_>) -> Result<Seen>
         return Ok(Seen::More(not_passed(&look.unmet_checks())));
     };
     let facts = azure.approval_facts(number).await?;
-    let head = match told.head.or(now.head.as_ref().map(|at| at.commit.as_str())) {
-        Some(head) => head.to_owned(),
-        // One from a fork has no head of its own in the status.
-        None => azure.head_of(number).await?,
-    };
-    let about = about(&told, &head, &now, checks_required);
+    // The commit this status was read with, never one pushed since.
+    let head = (told.head.or(now.source_commit.as_deref()))
+        .context("Azure DevOps didn't report the pull request's head commit")?;
+    let about = about(&told, head, &now, checks_required);
     Ok(Seen::Needed(Box::new(need.needed(&facts, about))))
 }
 

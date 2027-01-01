@@ -1,6 +1,8 @@
 //! The owner's Ask for approval, while messages are off for the repository. The boss has no
 //! account that reads acme/web here, so what it finds of a pull request is what its step says.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::approval_messages::ask::{Confirmed, Preview, confirm, preview};
 use crate::inbox::repos::Invalid;
@@ -127,6 +129,94 @@ async fn a_pull_request_that_changed_since_it_was_shown_is_shown_again_instead_o
     assert_eq!(changed["preview"]["id"], Value::Null, "{changed}");
     assert_eq!(changed["preview"]["not_ready"][0]["number"], 1, "{changed}");
     assert!(boss.posts().is_empty());
+}
+
+/// The boss's clock, which runs `then` once it was read `left` more times; never while that is 0.
+struct Trips<F> {
+    clock: Arc<TestClock>,
+    left: AtomicUsize,
+    then: F,
+}
+
+impl<F: Fn() + Send + Sync> Clock for Trips<F> {
+    fn now(&self) -> DateTime<Local> {
+        let left = self.left.load(Ordering::SeqCst);
+        self.left.store(left.saturating_sub(1), Ordering::SeqCst);
+        if left == 1 {
+            (self.then)();
+        }
+        self.clock.now()
+    }
+}
+
+/// When the owner's Work IQ account changes during the last look, or after it while the message
+/// is saved as about to be sent, it isn't posted as another account than the one they were shown.
+#[tokio::test]
+async fn an_account_changed_from_the_last_look_on_never_posts_what_was_shown_for_another() {
+    // The clock is read as the preview is taken, in the last look once it read the account, and
+    // as the message is saved.
+    for reads in [2, 3] {
+        let mut boss = Boss::on(&json!({ "on": false }));
+        let mut other = boss.profile.clone();
+        let account = other.config.workiq.as_mut().unwrap();
+        account.connection = WorkIqConnection::Cli {
+            account: Some("grace@contoso.example".into()),
+            program: Some(fake_cli(boss.dir.path())),
+        };
+        account.upn = "grace@contoso.example".into();
+        account.display_name = "Grace Example".into();
+        let clock = Arc::new(Trips {
+            clock: boss.clock.clone(),
+            left: AtomicUsize::new(0),
+            then: move || other.save().unwrap(),
+        });
+        boss.desk = Desk::for_tests(&boss.profile, clock.clone(), PACE);
+        let mut news = ApprovalNews::default();
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        let shown = boss.asks_for(1).await;
+        assert!(shown.posts_as.contains("ada@contoso.example"), "{shown:?}");
+
+        clock.left.store(reads, Ordering::SeqCst);
+        let ended = boss.ends(&shown).await;
+        assert_eq!(clock.left.load(Ordering::SeqCst), 0);
+        assert_eq!(ended["state"], "cant-send", "{reads}: {ended}");
+        let text = ended["text"].as_str().unwrap();
+        assert!(text.contains("the Work IQ account was changed"), "{ended}");
+        assert!(text.contains("ask again, which shows"), "{ended}");
+        assert!(boss.posts().is_empty(), "{reads}: {:?}", boss.posts());
+
+        let now = boss.asks_for(1).await;
+        assert!(now.posts_as.contains("grace@contoso.example"), "{now:?}");
+        assert_eq!(boss.ends(&now).await["state"], "sent");
+    }
+}
+
+/// When the repository's channel is another one by the time the owner confirms, nothing is sent
+/// to either: they are shown the message for the new one, and it goes there.
+#[tokio::test]
+async fn a_channel_changed_since_it_was_shown_is_shown_again_instead_of_sent() {
+    let (boss, _news) = quiet();
+    let shown = boss.asks_for(1).await;
+    assert_eq!(shown.to, "Payments/General");
+    let releases = json!({
+        "team": "Payments", "team_id": "8f1c6e2a-0b7d-4c55-9f3e-2a4b6c8d0e1f",
+        "channel": "Releases", "channel_id": "19:releases0a1b2c@thread.tacv2",
+    });
+    boss.turn_on(&json!({ "on": false, "channel": releases }));
+    let Confirmed::Changed(now) = boss.confirms(&shown).await.unwrap() else {
+        panic!("it was sent unseen");
+    };
+    assert!(boss.posts().is_empty(), "{:?}", boss.posts());
+    assert_eq!(now.to, "Payments/Releases");
+
+    assert_eq!(boss.ends(&now).await["state"], "sent");
+    let posts = boss.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let parent = posts[0]["parentUrl"].as_str().unwrap();
+    assert!(
+        parent.contains("19:releases0a1b2c@thread.tacv2"),
+        "{parent}"
+    );
 }
 
 /// A message that asked for the same pull request is named before another one goes, also to an

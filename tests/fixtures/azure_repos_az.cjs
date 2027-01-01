@@ -9,8 +9,9 @@
 // request by its number (`threads`), and the evaluations of its branch policies (`policies`,
 // as `az repos pr policy list` lists them), which all approve once they were listed
 // `policiesPassAfter` times, or once the pull request's source branch moved
-// (`policiesPassOnPush`); `az repos pr policy queue` gives the evaluation it names a new,
-// running build (with `queuedBuildAfter`, it reads queued without a build for that many
+// (`policiesPassOnPush`), and the commit someone pushes to a pull request right after they are
+// listed (`pushedAfterPolicies`, once); `az repos pr policy queue` gives the evaluation it
+// names a new, running build (with `queuedBuildAfter`, it reads queued without a build for that many
 // listings, then has a build that passed), and adds a line to queued.jsonl. The Azure
 // Pipelines builds whose failed tasks'
 // logs a CI round reads are `pipelines`, by build ID: each with its timeline's records
@@ -1275,6 +1276,10 @@ if (command.startsWith("account show")) {
     for (const p of state.policies || []) p.status = "approved";
   }
   evaluateLinks(pr);
+  if (state.pushedAfterPolicies) {
+    pr.lastMergeSourceCommit = { commitId: state.pushedAfterPolicies };
+    delete state.pushedAfterPolicies;
+  }
   save();
   console.log(JSON.stringify(state.policies || []));
 } else if (command === "repos pr work-item list") {

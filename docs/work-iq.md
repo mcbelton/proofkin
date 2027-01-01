@@ -1563,7 +1563,8 @@ message goes and as whom, what to know of the channel, the pull requests that ar
 earlier messages for the same ones, whom it asks, and the exact text. **Send the message** sends
 just that, once. If anything in it changed by then, nothing is sent: the dialog shows the message
 as it is now, and you press **Send the message** again. When it *may* have been sent, as no answer
-came, look in the channel first: the dialog doesn't offer to send it again.
+came or how it ended couldn't be saved, look in the channel first: the dialog doesn't offer to
+send it again.
 
 `proofkin repo notify ask` does the same on the command line:
 

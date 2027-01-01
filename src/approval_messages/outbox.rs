@@ -22,7 +22,7 @@
 //! - **The owner may ask at any time** ([`Outbox::send_by_hand`], for [`super::ask`]), also within
 //!   those 4 hours and for a head that was asked for. All else here holds for that message too: it
 //!   is saved before the call, counts as one of the day's, and keeps the queue from asking for the
-//!   same head again.
+//!   same head again, also when it wasn't posted: only the owner asks again then.
 //! - **What is left out stays out**: an approval, a merge or a close drops a pull request that
 //!   isn't sent yet, as does the owner ([`Outbox::leave_out`]). A message on its way can't be
 //!   taken back. One that lacks a detail waits until its step reports other facts, or an hour.
@@ -146,7 +146,8 @@ pub enum Outcome {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         policy: bool,
     },
-    /// It wasn't posted, for a reason that passes or that the owner changes: it is tried again.
+    /// It wasn't posted, for a reason that passes or that the owner changes: it is tried again,
+    /// unless the owner sent it with Ask for approval.
     NotSent { why: String, fix: String },
     /// No clear answer, and why; none when Proofkin stopped before it had one.
     MayHaveBeenSent { why: Option<String> },
@@ -242,7 +243,8 @@ impl Asked {
     /// desk reports nothing while a policy's refusal is on record, so one never counts here.
     fn settles(&self, to: &ChannelRef) -> bool {
         match &self.outcome {
-            Outcome::NotSent { .. } => false,
+            // The owner was told that theirs isn't tried again.
+            Outcome::NotSent { .. } => self.by_hand,
             Outcome::Refused { policy, .. } => !policy && self.went_to(to),
             Outcome::Sent { .. } | Outcome::MayHaveBeenSent { .. } => true,
         }
@@ -837,7 +839,8 @@ impl Outbox {
 
     /// Sends `message`, which the owner confirmed, with `call`, and gives how it ended. None,
     /// without making the call, when it can't be [reserved](Outbox::reserve_by_hand) as the owner
-    /// was shown it. An error says whether it may have been sent.
+    /// was shown it. On an error, nothing was sent. When how it ended can't be saved, it may have
+    /// been sent, as the log says then too.
     pub(super) async fn send_by_hand(
         &self,
         _turn: &Turn<'_>,
@@ -848,13 +851,12 @@ impl Outbox {
         let Some((mut asked, _in_flight)) = reserved.context("nothing was sent")? else {
             return Ok(None);
         };
-        self.ends(&mut asked, call).await.with_context(|| {
-            format!(
-                "how the message ended can't be saved, so it may have been sent: look in {} \
-                 before asking again",
-                asked.to
-            )
-        })?;
+        if let Err(error) = self.ends(&mut asked, call).await {
+            let why = format!("how the message ended can't be saved: {error:#}");
+            asked.outcome = Outcome::MayHaveBeenSent {
+                why: Some(clean_to(&why, WHY_CHARS)),
+            };
+        }
         Ok(Some(asked))
     }
 
@@ -1552,9 +1554,7 @@ mod tests {
     /// ended can't.
     #[tokio::test]
     async fn the_owners_message_says_whether_it_was_sent_when_the_log_cant_be_written() {
-        let may_be = "how the message ended can't be saved, so it may have been sent: look in \
-                      Shop/Reviews before asking again: ";
-        for (posts, said) in [(false, "nothing was sent: "), (true, may_be)] {
+        for posts in [false, true] {
             let boss = Boss::new();
             let log = boss.dir.path().join(FILE);
             if !posts {
@@ -1581,10 +1581,63 @@ mod tests {
             };
             let turn = boss.outbox.turn().await;
             let sent = boss.outbox.send_by_hand(&turn, message, call).await;
-            let error = format!("{:#}", sent.unwrap_err());
-            assert!(error.starts_with(said), "{error}");
             assert_eq!(posted, posts);
+            if !posts {
+                let error = format!("{:#}", sent.unwrap_err());
+                assert!(error.starts_with("nothing was sent: "), "{error}");
+                continue;
+            }
+            let outcome = sent.unwrap().unwrap().outcome;
+            let Outcome::MayHaveBeenSent { why: Some(why) } = outcome else {
+                panic!("{outcome:?}");
+            };
+            let said = "how the message ended can't be saved: ";
+            assert!(why.starts_with(said), "{why}");
         }
+    }
+
+    /// One the owner sent that certainly wasn't posted isn't tried again by the queue, as they
+    /// were told. They may ask again, and the queue asks for a new head.
+    #[tokio::test]
+    async fn the_owners_message_that_wasnt_posted_is_only_sent_again_by_the_owner() {
+        let boss = Boss::new();
+        let teams = Fake::default();
+        let (repo, to) = (shop(), channel("Reviews"));
+        let rendered = render(&sample()).unwrap();
+        let by_hand = async |answer: Answer| {
+            let message = ByHand {
+                repo: &repo,
+                to: &to,
+                rendered: &rendered,
+                heads: &[(101, "a".to_owned()), (102, "b".to_owned())],
+                before: &[],
+            };
+            let turn = boss.outbox.turn().await;
+            let call = async { answer };
+            let sent = boss.outbox.send_by_hand(&turn, message, call).await;
+            sent.unwrap().unwrap().outcome
+        };
+        let busy = Answer::NotSent {
+            why: "Work IQ has too many requests".into(),
+            fix: "wait".into(),
+        };
+        assert!(matches!(by_hand(busy).await, Outcome::NotSent { .. }));
+        for _ in 0..2 {
+            boss.report(101, "a");
+            boss.wait(65);
+            assert_eq!(boss.send(&teams).await, 0);
+        }
+        assert!(matches!(boss.outcome(101), Outcome::NotSent { .. }));
+
+        let posted = Answer::Posted {
+            message_id: None,
+            link: None,
+        };
+        assert!(matches!(by_hand(posted).await, Outcome::Sent { .. }));
+        boss.report(101, "c");
+        boss.wait(4 * 60 + 5);
+        assert_eq!(boss.send(&teams).await, 1);
+        assert_eq!(teams.asked(), [[101]]);
     }
 
     #[tokio::test(start_paused = true)]

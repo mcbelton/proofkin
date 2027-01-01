@@ -655,13 +655,6 @@ impl AzureRepos {
         crate::pulls::merge_rules::azure(branch, configs)
     }
 
-    /// The commit pull request `number` is at now, also when it is from a fork.
-    pub(crate) async fn head_of(&self, number: u64) -> Result<String> {
-        let pr = self.show(number).await?;
-        let head = source_commit(&pr).map(str::to_owned);
-        head.context("Azure DevOps didn't report the pull request's head commit")
-    }
-
     /// What a message that asks for an approval of pull request `number` says of it (#4783):
     /// its title, and who pushed last, whose own approval may not count.
     pub async fn approval_facts(&self, number: u64) -> Result<ApprovalFacts> {
@@ -3223,6 +3216,7 @@ fn status_of(pr: &Value, number: u64) -> Status {
         state: state_of(pr).unwrap_or("OPEN").to_owned(),
         conflict,
         head,
+        source_commit: source_commit(pr).map(str::to_owned),
         head_author: None,
         base,
         base_commit: None,
@@ -4426,6 +4420,22 @@ mod tests {
             };
             assert_eq!((&named.head, &named.people), (&head, &needed.people));
         }
+        // A push to the fork during the look doesn't pass for the commit whose status was read.
+        let pushed = "d".repeat(40);
+        fake.change(|state| state["pushedAfterPolicies"] = json!(pushed));
+        let told = Told {
+            number: 7,
+            url: &url,
+            head: None,
+            branch: None,
+            pusher: None,
+            boss_merges: false,
+        };
+        let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {
+            panic!("only an approval was missing");
+        };
+        let now = fake.state()["prs"][0]["lastMergeSourceCommit"]["commitId"].clone();
+        assert_eq!((&named.head, now), (&head, json!(pushed)));
         // A draft and one with conflicts say so: whose approval either still needs isn't read.
         for (key, value, why) in [
             ("isDraft", json!(true), "it is a draft"),
