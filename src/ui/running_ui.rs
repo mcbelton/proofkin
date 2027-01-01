@@ -151,6 +151,8 @@ pub async fn pause_plan_in_running_ui(
 
 const SCHEDULE_CHECK: &str = "/api/schedule-check";
 const APPROVAL_CONNECTIONS: &str = "/api/approval-messages/connections";
+const APPROVAL_ASK: &str = "/api/approval-messages/ask";
+const APPROVAL_CONFIRM: &str = "/api/approval-messages/ask/confirm";
 
 /// Check a CLI schedule against the running agent's peers and their offers when possible.
 /// Without a UI, or with one from before this check, check against the saved profile; no
@@ -281,7 +283,7 @@ pub async fn deps_take_in_running_ui(
 
 /// Sends `body` to `path` of the profile's running web UI with `method`, waiting at most
 /// `timeout`: what it answers, its error, or `None` if no web UI is running, or the one running
-/// is of a release without [`SCHEDULE_CHECK`] or [`APPROVAL_CONNECTIONS`].
+/// is of a release without [`SCHEDULE_CHECK`], [`APPROVAL_CONNECTIONS`] or [`APPROVAL_ASK`].
 async fn ask_running_ui_json(
     profile: &Profile,
     method: reqwest::Method,
@@ -289,6 +291,34 @@ async fn ask_running_ui_json(
     body: &Value,
     timeout: Duration,
 ) -> Result<Option<Value>> {
+    let Some(reply) = reply_of_running_ui(profile, method, path, body, timeout).await? else {
+        return Ok(None);
+    };
+    let status = reply.status();
+    let newer = [SCHEDULE_CHECK, APPROVAL_CONNECTIONS, APPROVAL_ASK].contains(&path);
+    if newer && status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let result: Value =
+        serde_json::from_slice(&reply.bytes().await?).context("reading the web UI's answer")?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "{}",
+            result["error"].as_str().unwrap_or("the web UI refused")
+        );
+    }
+    Ok(Some(result))
+}
+
+/// Sends `body` to `path` of the profile's running web UI, as [`ask_running_ui_json`] does: its
+/// reply, whatever that is, or `None` if no web UI is running.
+async fn reply_of_running_ui(
+    profile: &Profile,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+    timeout: Duration,
+) -> Result<Option<reqwest::Response>> {
     let Some(link) = running_link(profile).await? else {
         return Ok(None);
     };
@@ -309,21 +339,68 @@ async fn ask_running_ui_json(
             .header(header::CONTENT_TYPE, "application/json")
             .body(serde_json::to_string(body)?)
     };
-    let reply = request.send().await?;
+    Ok(Some(request.send().await?))
+}
+
+/// The message that would ask for the approval of the pull requests `links` name, as the
+/// profile's running web UI would post it (#4783), or `None` if none is running, or the one
+/// running is of a release that can't ask. Nothing is sent.
+pub(crate) async fn approval_ask_in_running_ui(
+    profile: &Profile,
+    links: &[String],
+) -> Result<Option<crate::approval_messages::ask::Preview>> {
+    // It reads each pull request on its host, and the channel.
+    let timeout = Duration::from_secs(5 * 60);
+    let body = json!({ "links": links });
+    ask_running_ui_json(profile, reqwest::Method::POST, APPROVAL_ASK, &body, timeout)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()
+        .context("reading the message from the web UI")
+}
+
+/// Has the profile's running web UI post exactly the message that
+/// [`approval_ask_in_running_ui`] showed with `id`. An error means that it wasn't asked to, or
+/// says itself what came of it: once it was asked and doesn't say, the message may have been
+/// sent.
+pub(crate) async fn approval_confirm_in_running_ui(
+    profile: &Profile,
+    id: &str,
+) -> Result<crate::approval_messages::ask::Confirmed> {
+    use crate::approval_messages::command::{confirmed_of, unanswered};
+
+    // It looks at each pull request again, and may wait for another message to go first.
+    let timeout = Duration::from_secs(10 * 60);
+    let body = json!({ "id": id });
+    let method = reqwest::Method::POST;
+    let asked = reply_of_running_ui(profile, method, APPROVAL_CONFIRM, &body, timeout).await;
+    let reply = match asked {
+        Ok(Some(reply)) => reply,
+        Ok(None) => bail!(
+            "nothing was sent: Proofkin's web UI stopped since it showed you the message. Ask \
+             again to see it as it is now"
+        ),
+        Err(error) => {
+            let sending = error.downcast_ref::<reqwest::Error>();
+            if sending.is_some_and(|e| !e.is_connect() && !e.is_builder()) {
+                return Ok(unanswered("Proofkin's web UI didn't answer"));
+            }
+            return Err(error.context("nothing was sent"));
+        }
+    };
     let status = reply.status();
-    let newer = [SCHEDULE_CHECK, APPROVAL_CONNECTIONS].contains(&path);
-    if newer && status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
+    let answer = reply.bytes().await.ok();
+    let answer: Value = answer
+        .and_then(|answer| serde_json::from_slice(&answer).ok())
+        .unwrap_or_default();
+    if status.is_client_error() {
+        let why = answer["error"].as_str();
+        bail!("{}", why.unwrap_or("nothing was sent: the web UI refused"));
     }
-    let result: Value =
-        serde_json::from_slice(&reply.bytes().await?).context("reading the web UI's answer")?;
-    if !status.is_success() {
-        anyhow::bail!(
-            "{}",
-            result["error"].as_str().unwrap_or("the web UI refused")
-        );
-    }
-    Ok(Some(result))
+    Ok(match confirmed_of(answer) {
+        Ok(confirmed) if status.is_success() => confirmed,
+        _ => unanswered("Proofkin's web UI didn't say how it ended"),
+    })
 }
 
 /// The folders the profile's running web UI knows to be connected to repositories, its connected
@@ -442,4 +519,85 @@ fn urlencoding_path(text: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+
+    /// A web UI of `profile`'s that answers a confirm with `answer`, or hangs up on `None`.
+    async fn answering(profile: &Profile, answer: Option<(u16, &'static str)>) -> JoinHandle<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let link = format!("http://127.0.0.1:{port}/#t={}", "a".repeat(32));
+        std::fs::write(profile.ui_link_path(), link).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && !request.ends_with(b"}") {
+                    if stream.read_buf(&mut request).await.unwrap() == 0 {
+                        break;
+                    }
+                }
+                let confirms = request.starts_with(b"POST ");
+                let reply = if confirms { answer } else { Some((200, "{}")) };
+                let Some((status, body)) = reply else {
+                    continue;
+                };
+                let length = body.len();
+                let reply = format!(
+                    "HTTP/1.1 {status} x\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n\
+                     {body}"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.shutdown().await.ok();
+            }
+        })
+    }
+
+    /// #4783: once the web UI was asked to send a message, an answer that is lost or doesn't say
+    /// how it ended never reads as "not sent", while a refusal, and a web UI that is gone, do.
+    #[tokio::test]
+    async fn a_confirmed_message_whose_answer_is_lost_may_have_been_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "ada").unwrap();
+        profile.save().unwrap();
+        for answer in [
+            None,
+            Some((500, r#"{"error": "a task failed"}"#)),
+            Some((200, "{\"state\": ")),
+            Some((200, r#"{"state": "new", "text": "From a newer release"}"#)),
+        ] {
+            let page = answering(&profile, answer).await;
+            let ended = approval_confirm_in_running_ui(&profile, "id").await;
+            let ended = ended.unwrap();
+            assert!(!ended.sent(), "{answer:?}");
+            let ended = ended.to_json();
+            assert_eq!(ended["state"], "may-have-been-sent", "{answer:?}: {ended}");
+            page.abort();
+        }
+
+        let sent = r#"{"state": "sent", "text": "Sent"}"#;
+        let page = answering(&profile, Some((200, sent))).await;
+        let ended = approval_confirm_in_running_ui(&profile, "id").await;
+        assert!(ended.unwrap().sent());
+        page.abort();
+
+        let refusal = r#"{"error": "nothing was sent: ask again"}"#;
+        let page = answering(&profile, Some((400, refusal))).await;
+        let refused = approval_confirm_in_running_ui(&profile, "id").await;
+        let refused = refused.unwrap_err().to_string();
+        assert_eq!(refused, "nothing was sent: ask again");
+        page.abort();
+
+        std::fs::remove_file(profile.ui_link_path()).unwrap();
+        let gone = approval_confirm_in_running_ui(&profile, "id").await;
+        let gone = gone.unwrap_err().to_string();
+        assert!(gone.contains("nothing was sent"), "{gone}");
+    }
 }

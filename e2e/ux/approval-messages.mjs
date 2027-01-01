@@ -1,9 +1,9 @@
-// Settings › Merging › Ask code owners for approval, the Work IQ card's Check a channel…, and the
-// line on a pull request step's card (#4783), as the UX check walks them on the test agent. The
-// test agent has no Work IQ and one repository, so what these screens read and send goes to routes
-// of the check's own, in the shape src/ui/approval_messages.rs and src/ui/workiq.rs answer: nothing
-// reaches Microsoft 365, and nothing is saved in the agent's profile. Every other request goes to
-// the agent.
+// Settings › Merging › Ask code owners for approval, its Ask for approval…, the Work IQ card's
+// Check a channel…, and the line on a pull request step's card (#4783), as the UX check walks them
+// on the test agent. The test agent has no Work IQ and one repository, so what these screens read
+// and send goes to routes of the check's own, in the shape src/ui/approval_messages.rs and
+// src/ui/workiq.rs answer: nothing reaches Microsoft 365, and nothing is saved in the agent's
+// profile. Every other request goes to the agent.
 import { expect } from "@playwright/test";
 import { serveTasks } from "./fixtures.mjs";
 
@@ -37,7 +37,7 @@ export const LIMITS = {
   budget: "the daily Work IQ budget of 100 calls is used up: raise it with `proofkin workiq budget --per-day <calls> --profile boss`, or wait until tomorrow",
 };
 
-export const NOT_HERE = "Only the owner at this machine may change messages to code owners, leave a pull request out of them or send a test: open Proofkin on the machine it runs on.";
+export const NOT_HERE = "Only the owner at this machine may change messages to code owners, ask for an approval, leave a pull request out of them or send a test: open Proofkin on the machine it runs on.";
 export const OUTSIDERS = "Payments/Partners: people outside your organization can read this channel. Each message names pull requests, what they change and who can approve them.";
 const NOT_KNOWN = "Whether your tenant's Work IQ policy and the channel's own settings let Proofkin post there isn't known until a message is posted.";
 
@@ -207,6 +207,49 @@ export async function openApprovalStep(page, card) {
   if ((await toggle.isVisible()) && (await toggle.getAttribute("aria-expanded")) === "false") await toggle.click();
   await page.locator(STEP_CARD).scrollIntoViewIfNeeded();
   await expect(page.locator(STEP_CARD)).toBeVisible();
+  return fake;
+}
+
+/** Ask for approval…'s dialog, and the pull request its previews ask for. */
+export const ASK_DIALOG = "#approval-ask-dialog";
+export const ASK_LINK = `https://${WEB}/pull/${PULL}`;
+
+/** What POST /api/approval-messages/ask says of a message that is ready, with `more` instead, in
+ * the shape of src/approval_messages/ask.rs: one pull request left out, one earlier message, a
+ * warning, and markup in the names and the text. */
+export function askPreview(more = {}) {
+  const { sent } = pullCards();
+  return {
+    id: "preview-1", repo: WEB, to: "Payments/Releases", posts_as: `Ada Example (${ME})`, mentions_channel: false,
+    html: "<p>Could you approve?</p>", text: `Hi Ana, could you approve acme/web#${PULL}? <b>Keeps the cart</b> after a reload.`,
+    pulls: [{ number: PULL, url: ASK_LINK, people: ["Ana Silva", MARKUP] }],
+    not_ready: [{ number: 8, url: `https://${WEB}/pull/8`, why: "the required check build <b>failed</b>" }],
+    earlier: [{ ...sent, pulls: [PULL] }], warnings: [OUTSIDERS], ...more,
+  };
+}
+
+/** The answer when no pull request is ready: there is no message. */
+export function askNothingReady() {
+  return askPreview({ id: null, html: null, text: null, pulls: [], earlier: [], warnings: [] });
+}
+
+/** Answers Ask for approval…: a lookup with `fake.preview`, or with `fake.refusal` ({ error,
+ * field }) a 400, once `fake.wait` (a promise) ends; Send, once `fake.sends` (a promise) ends, with
+ * `fake.outcome`, or with `fake.sendRefusal` a 400 in those words, or no answer at all while both
+ * are null. `fake.asked` and `fake.confirmed` are the bodies sent. */
+export async function routeApprovalAsk(page, preview = askPreview()) {
+  const fake = { preview, refusal: null, wait: null, outcome: null, sendRefusal: null, sends: null, asked: [], confirmed: [] };
+  await page.route((url) => url.pathname === "/api/approval-messages/ask", async (route) => {
+    fake.asked.push(route.request().postDataJSON());
+    await fake.wait;
+    return fake.refusal ? route.fulfill({ status: 400, json: fake.refusal }) : route.fulfill({ json: fake.preview });
+  });
+  await page.route((url) => url.pathname === "/api/approval-messages/ask/confirm", async (route) => {
+    fake.confirmed.push(route.request().postDataJSON());
+    await fake.sends;
+    if (fake.sendRefusal) return route.fulfill({ status: 400, json: { error: fake.sendRefusal } });
+    return fake.outcome ? route.fulfill({ json: fake.outcome }) : route.abort("connectionreset");
+  });
   return fake;
 }
 

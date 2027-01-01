@@ -59,7 +59,8 @@ export async function routeStandinChannels(page) {
  * body (contained), and its title and its footer's error and buttons stay in view, outside the
  * body, with the body scrolled to its top, its middle and its end; nothing in it runs sideways.
  * `root` may be another dialog built the same way, `#<name>-dialog` with `#<name>-body`, `-h`,
- * `-cancel` and `-save` (approval-messages.mjs). */
+ * `-cancel` and `-save`, or instead of `-save` the buttons `-show` and `-send`, which show in turn
+ * and go once it is done (approval-messages.mjs). */
 export function inboxRepoLayout({ root = "#inbox-repo-dialog", slack = 1 } = {}) {
   const own = root.replace(/-dialog$/, "");
   const check = `${own.slice(1)}-layout`;
@@ -78,9 +79,11 @@ export function inboxRepoLayout({ root = "#inbox-repo-dialog", slack = 1 } = {})
   if (!/(auto|scroll)/.test(s.overflowY)) fail(`${own}-body`, `doesn't scroll: its overflow-y is ${s.overflowY}`);
   if (s.overscrollBehaviorY !== "contain") fail(`${own}-body`, `its overscroll-behavior is ${s.overscrollBehaviorY}, not contain`);
   const range = Math.max(0, body.scrollHeight - body.clientHeight);
-  const stay = ["h", "cancel", "save"].map((part) => dialog.querySelector(`${own}-${part}`))
-    .filter((el) => el && shown(el));
-  if (stay.length !== 3) fail(root, `shows ${stay.length} of its title, Cancel and Save changes`);
+  const part = (id) => dialog.querySelector(`${own}-${id}`);
+  const always = part("save") ? ["h", "cancel", "save"] : ["h", "cancel"];
+  const stay = [...always, "show", "send"].map(part).filter((el) => el && shown(el));
+  const missing = always.filter((id) => !stay.includes(part(id)));
+  if (missing.length) fail(root, `doesn't show ${missing.map((id) => `${own}-${id}`).join(", ")}`);
   const width = document.documentElement.clientWidth;
   const height = window.innerHeight;
   const kept = body.scrollTop;

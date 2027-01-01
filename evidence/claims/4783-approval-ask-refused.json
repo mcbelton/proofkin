@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-ASK-REFUSED-4783",
+      "area": "integrations",
+      "claim": "A message to code owners that the owner confirmed and that was refused isn't sent again by the boss's queue at the same head, also once the policy's refusal is off the record or another channel is chosen. The queue asks for a new head as usual.",
+      "tests": [
+        "lib::approval_messages::outbox::the_owners_refused_message_is_only_sent_again_by_the_owner"
+      ]
+    }
+  ]
+}

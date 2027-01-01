@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-POLL-FUTURE-SIZE",
+      "area": "integrations",
+      "claim": "The future of a pull request step's look at its review comments (poll_pull_reviews) stays under a stated size, 3,072 bytes, in a debug build too: the review round it awaits (address_pull_reviews) is on the heap, so a round that merges its base before its push and runs checks on the merge doesn't overflow a worker thread's 2 MiB stack. It was 9,304 bytes before that, and 2,576 after, in a debug build on Windows.",
+      "tests": [
+        "lib::agent::pull_requests::a_review_polls_future_stays_under_its_size_limit"
+      ]
+    }
+  ]
+}

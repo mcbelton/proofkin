@@ -1077,6 +1077,14 @@ async function settingLinksCases() {
   // Merging's own address names its cards, which are in GitHub and the tracker (#4783).
   go("#settings/merging/approval-messages");
   await arrived("approval-messages", "github");
+  // Its Ask for approval… opens at the links, and has the focus again once closed.
+  const asks = $("#approval-ask-open");
+  await fire(asks, "click");
+  assert.ok($("#approval-ask-dialog").open);
+  assert.equal(document.activeElement, $("#approval-ask-links"));
+  $("#approval-ask-dialog").close();
+  await tick();
+  assert.equal(document.activeElement, asks);
   assert.deepEqual(plain(S.settingsRoute("#settings/merging/delegate")), { open: true, section: "agent" });
 
   // An unknown setting, and the section's own link, open the section's top.

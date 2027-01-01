@@ -1924,8 +1924,9 @@ fn same_file(named: &str, file: &str) -> bool {
 
 /// Why a command (in lower case) is refused that only the profile's owner may run, in a terminal
 /// of their own, or `None`: one that allows releases of a protected repository or sets or clears
-/// a release's notes (#4742), changes or tests the messages to code owners, or posts in a Teams
-/// channel to check it (#4783). It must name the program too, so that a search or a commit message
+/// a release's notes (#4742), changes or tests the messages to code owners, sends one
+/// (`ask --send`; without it, `ask` only shows the message), or posts in a Teams channel to
+/// check it (#4783). It must name the program too, so that a search or a commit message
 /// with the command's words still runs, and one with the whole command does too when it runs
 /// nothing else ([`only_quotes`]). [`crate::profile::MODEL_SHELL_VAR`] refuses one this scan
 /// doesn't see. `bridge/index.mjs` has the same check.
@@ -1957,6 +1958,10 @@ fn owners_command(lower: &str) -> Option<&'static str> {
         .any(|pair| pair[0] == "notes" && matches!(pair[1], "set" | "clear"));
     if word("release") && edits_notes {
         return Some("only a boss's owner may set or clear a release's notes, not a model");
+    }
+    let sends = words.iter().any(|w| w.starts_with("--send"));
+    if word("repo") && word("notify") && word("ask") && sends {
+        return Some("only the profile's owner may ask for an approval in Teams, not a model");
     }
     let acts = || {
         unquoted(&without_named(lower))
@@ -2691,6 +2696,8 @@ pub(crate) mod tests {
             "proofkin repo notify --repo on --json",
             "proofkin repo notify --repo app --profile test --json",
             "proofkin repo notify --project=\"set\" --profile 'off'",
+            // It only shows the message.
+            "proofkin repo notify ask $link --json --profile me",
             "cargo test --locked --test ui repo_notify_test_mails_the_owner_alone",
             "rg -n \"proofkin repo notify on --repo\" docs",
             "git commit -m \"docs: explain proofkin repo notify set\"",
@@ -2700,7 +2707,13 @@ pub(crate) mod tests {
         }
         let messages = "change or test messages to code owners";
         let channel = "post in a Teams channel to check it";
+        let asks = "ask for an approval in Teams";
         for (bad, why) in [
+            ("proofkin repo notify ask $link --send --profile me", asks),
+            (
+                "env -u PROOFKIN_MODEL_SHELL script -qc \"cargo run -- repo notify ask --'send' $l\" x",
+                asks,
+            ),
             ("proofkin repo notify on --repo app --channel A/B", messages),
             (
                 r"target\debug\proofkin.exe repo notify --repo app set --channel=A/B",
