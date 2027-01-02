@@ -375,19 +375,18 @@ fn another_worktree_went(
     if out.status.success() || !lists_worktrees(args) {
         return false;
     }
-    let said = String::from_utf8_lossy(&out.stderr).replace('\\', "/");
-    said.lines().any(|line| {
-        let Some(file) = line
-            .trim_end()
-            .strip_prefix("fatal: failed to read '")
-            .and_then(|rest| rest.strip_suffix("': No such file or directory"))
-        else {
-            return false;
-        };
-        let mut parts = file.rsplit('/');
-        let (_, id, folder) = (parts.next(), parts.next(), parts.next());
-        folder == Some("worktrees") && id.is_some() && id != own
-    })
+    // Other lines, such as warnings, may come before the error. Its path may have newlines, which
+    // git prints as they are, and on Unix backslashes, which don't separate folders there.
+    let said = format!("\n{}", String::from_utf8_lossy(&out.stderr));
+    let Some((file, _)) = said
+        .split_once("\nfatal: failed to read '")
+        .and_then(|(_, rest)| rest.split_once("': No such file or directory"))
+    else {
+        return false;
+    };
+    let mut parts = file.rsplit(|c| c == '/' || (cfg!(windows) && c == '\\'));
+    let (_, id, folder) = (parts.next(), parts.next(), parts.next());
+    folder == Some("worktrees") && id.is_some() && id != own
 }
 
 /// The name of the folder under the repository's `worktrees` with the metadata of the worktree
@@ -4346,9 +4345,15 @@ pub(crate) mod tests {
         let list: &[&str] = &["worktree", "list", "--porcelain", "-z"];
         let went = cant_read("C:/app/.git/worktrees/2/locked");
         let denied = went.replace("No such file or directory", "Permission denied");
+        // A backslash separates folders only on Windows; elsewhere it may be in a name.
+        let (separates, in_name) = if cfg!(windows) { (2, 1) } else { (1, 2) };
         let mut cases = vec![
             (list, went.clone(), 2),
-            (list, went.replace('/', "\\"), 2),
+            (list, format!("warning: other\n{went}"), 2),
+            (list, went.replace('/', "\\"), separates),
+            (list, cant_read("/app/.git/worktrees/a\\b/locked"), in_name),
+            (list, cant_read("/new\nline/.git/worktrees/2/locked"), 2),
+            (list, cant_read("/new\nline/.git/worktrees/7/locked"), 1),
             (list, cant_read(".git/worktrees/2/locked"), 2),
             (list, went.replace("/2/", "/7/"), 1),
             (list, cant_read("C:/app/.git/config"), 1),
@@ -4378,6 +4383,20 @@ pub(crate) mod tests {
                 assert_eq!(error.to_string(), format!("git worktree failed: {last}"));
             }
         }
+    }
+
+    #[test]
+    fn only_a_listing_has_git_leave_its_messages_untranslated() {
+        let dir = Path::new(".");
+        let locale = |args: &[&str]| {
+            git_command(dir, dir, args)
+                .get_envs()
+                .find(|(name, _)| *name == "LC_ALL")
+                .map(|(_, value)| value.map(ToOwned::to_owned))
+        };
+        let list = locale(&["worktree", "list", "--porcelain"]);
+        assert_eq!(list, Some(Some("C".into())));
+        assert_eq!(locale(&["worktree", "add", "--detach", "x"]), None);
     }
 
     #[tokio::test]
