@@ -514,7 +514,9 @@ async function overlapCases() {
   const draw = (work) => {
     sandbox.state.tasks = [
       step(4104, 4102, "ship", "failed", { run: "original" }),
-      step(4118, 4117, "edit", "waiting", { paused: { waits: [{ ...wait, work }] } }),
+      step(4118, 4117, "edit", "waiting", {
+        paused: { waits: [{ ...wait, work }] }, plan_run: { actions: ["start_without_waiting", "not_overlap"] },
+      }),
       step(4271, 4269, "ship", "running", {
         resumes: "original", target: work.peer, pull_request: true,
         card: { continuing_pull: { number: 4170, url: "https://github.com/acme/app/pull/4170" } },

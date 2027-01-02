@@ -53,7 +53,10 @@ const find = (node, test) => test(node) ? node : node.children.map((c) => find(c
 const all = (node, test) => [...(test(node) ? [node] : []), ...node.children.flatMap((c) => all(c, test))];
 const byClass = (node, name) => find(node, (n) => n.className?.split(" ").includes(name));
 const button = (node, label) => find(node, (n) => n.tag === "button" && n.textContent === label);
-const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", paused });
+const buttons = (nodes) => [...nodes].flatMap((node) => all(node, (n) => n.tag === "button")).map((b) => b.textContent);
+// What the boss says plan 9 can be told now (#5226): here, all its card's parts offer.
+const everything = ["run_after", "start_without_waiting", "not_overlap"];
+const step = (paused, actions = everything) => ({ id: 10, step: "a", plan: 9, status: "waiting", paused, plan_run: { actions } });
 
 (async () => {
   // Waiting: what for, in the boss's words, with Start without waiting.
@@ -128,6 +131,56 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   await button(drawn[0], "Run after it").on.click();
   assert.deepEqual(toasts.at(-1), { text: "plan 175 waits for plan 9: waiting for it would never end", kind: "error" });
 
+  // #5226: its last step starts while Run after it is being sent: the button goes at once, not
+  // left busy, and the line says what its pull request may conflict with. The boss's refusal shows.
+  const last = (paused) => [{ ...step(paused, ["cancel"]), status: "running" }];
+  let refuse;
+  answer = () => new Promise((resolve, reject) => { refuse = reject; });
+  const late = button(drawn[0], "Run after it").on.click();
+  assert.deepEqual(buttons(drawn), ["Adding…"]);
+  steps = last({ overlaps });
+  context.renderTasks();
+  const conflict = () => [...drawn].map((box) => box.children[0].textContent);
+  assert.deepEqual(conflict(), ["WarningIts pull request may conflict with plan 175 and #1090."]);
+  assert.deepEqual(buttons(drawn), []);
+  refuse(new Error("plan 9 has no step left to start"));
+  await late;
+  assert.deepEqual(toasts.at(-1), { text: "plan 9 has no step left to start", kind: "error" });
+  assert.deepEqual(buttons(drawn), []);
+  // The files stay behind View shared files, without what Run after it would do.
+  const shared = find(drawn[0], (n) => n.tag === "details");
+  assert.deepEqual(shared.children.map((n) => n.tag), ["summary", "ul"]);
+  assert.equal(shared.children[0].textContent, "View shared files");
+  assert.deepEqual(all(shared, (n) => n.tag === "code").map((n) => n.textContent), ["ui/app.js", "README.md"]);
+  // Only those left are named, each once; with none left, the warning goes.
+  const third = { ...overlaps[1], pull: 1091 };
+  for (const [left, said] of [
+    [[overlaps[1], overlaps[0], third], "#1090, plan 175 and #1091"],
+    [[overlaps[0], { ...overlaps[0], pull: 1083 }], "plan 175"],
+    [[overlaps[1]], "#1090"],
+  ]) {
+    steps = last({ overlaps: left });
+    context.renderTasks();
+    assert.deepEqual(conflict(), [`WarningIts pull request may conflict with ${said}.`]);
+  }
+  steps = last({ overlaps: [] });
+  context.renderTasks();
+  assert.equal(drawn.length, 0);
+
+  // What it can do differs for its waits and its overlaps: each button goes by its own action.
+  const both = { waits: [{ wait: "plan 3", text: "Waiting for plan 3", files: ["a.rs"] }], overlaps: [overlaps[0]] };
+  for (const [actions, offered] of [
+    [everything, ["Not a real overlap", "Start without waiting", "Run after it"]],
+    [["run_after"], ["Run after it"]],
+    [["start_without_waiting"], ["Start without waiting"]],
+    [["not_overlap"], ["Not a real overlap"]],
+    [[], []],
+  ]) {
+    steps = [step(both, actions)];
+    context.renderTasks();
+    assert.deepEqual(buttons(drawn), offered);
+  }
+
   // Start without waiting stops the waits.
   steps = [step({ waits: [{ wait: "plan 187", text: why, blocked: true }] })];
   context.renderTasks();
@@ -162,7 +215,7 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
     { filename: "plan-priority.js" });
   const urgentLine = vm.runInContext("planUrgentWaitLine", context);
   const overlapWait = { wait: "plan 1879", text: "Waiting for plan 1879 (Inbox) to merge: both change src/x.rs", files: ["src/x.rs"] };
-  const urgent = (waits) => [{ ...step({ waits }), plan_run: { priority: "urgent" } }];
+  const urgent = (waits) => [{ ...step({ waits }), plan_run: { priority: "urgent", actions: everything } }];
   steps = urgent([overlapWait, { wait: "#1037", text: waitText }, { ...overlapWait, wait: "plan 1880" }]);
   const first = urgentLine(9, steps);
   assert.equal(first.className, "task-meta plan-waits plan-urgent-wait");
@@ -177,6 +230,7 @@ const step = (paused) => ({ id: 10, step: "a", plan: 9, status: "waiting", pause
   assert.equal(calls.at(-1).url, "/api/plans/9/waits");
   assert.equal(calls.at(-1).options.method, "DELETE");
   assert.equal(urgentLine(9, urgent([{ wait: "#1037", text: waitText }])), null, "a wait: line of its own");
+  assert.equal(urgentLine(9, [{ ...steps[0], plan_run: { priority: "urgent", actions: ["cancel"] } }]), null, "nothing to start");
   steps = [step({ waits: [overlapWait] })];
   assert.equal(urgentLine(9, steps), null, "a normal plan");
   context.renderTasks();

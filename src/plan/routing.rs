@@ -444,7 +444,8 @@ pub(super) async fn unless_moved(
 /// task runs
 /// there (see [`StepClock::at_member`]), the run's `ledger` what it does, and its `retries`,
 /// before its result, that it started over (see [`RunRetries::hearing`]). `resend` tells
-/// whether it may still be sent to that peer (see [`super::own_peer::send_check`]).
+/// whether it may still be sent to that peer (see [`super::own_peer::send_check`]). While
+/// `held` hold the plan, a task that never started there is taken back (#5226).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
     agent: &Agent,
@@ -462,6 +463,7 @@ pub(super) fn rejoin(
         tokio::sync::mpsc::UnboundedReceiver<bool>,
     )>,
     clock: &StepClock,
+    held: Option<&RunPauses>,
 ) -> (String, Work) {
     let peer = sent
         .peer_id
@@ -474,6 +476,10 @@ pub(super) fn rejoin(
                 .rejoin_checked_task(peer, sent.task_id, *task, origin, resend)
                 .keeping_logs()
                 .timing_out(clock.ran_out());
+            let delegation = match held {
+                Some(pauses) => delegation.withdrawn_while_held(pauses),
+                None => delegation,
+            };
             // It doesn't keep this agent from restarting again while it waits (#1800).
             agent.keep_through_restart(sent.task_id);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
@@ -563,9 +569,11 @@ pub(super) async fn within<T>(
 /// the time the plan or the step is paused, nor the time its pull request is ready while
 /// `pauses` hold its merge (#2607, see [`StepClock`]); a step it cancels says how long it ran
 /// and had waited ([`TimedOut`]). When `stoppable`, pausing the step stops its work
-/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed. A
-/// step that waits for its peer to stop it, to start again there, goes on until its peer
-/// answers: neither its timeout nor a pause ends that wait (#4360).
+/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed. Pausing
+/// the plan, or having it wait, doesn't: its peer takes the step back only if it never started
+/// there (#5226, see [`crate::agent::Delegation::withdrawn_while_held`]). A step that waits for
+/// its peer to stop it, to start again there, goes on until its peer answers: neither its
+/// timeout nor a pause ends that wait (#4360).
 pub(super) async fn within_pauses<T>(
     clock: StepClock,
     pauses: RunPauses,
@@ -1195,6 +1203,7 @@ mod tests {
             None,
             None,
             &StepClock::at_member(None),
+            None,
         );
         let work = tokio::spawn(work);
         tokio::time::timeout(std::time::Duration::from_secs(60), async {

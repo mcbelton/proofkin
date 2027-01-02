@@ -229,7 +229,11 @@ impl StoredTask {
             shape: self.shape,
             paused: StepPauses::default(),
             card,
-            plan_run: self.plan_run,
+            // A run that goes on after the restart works them out again.
+            plan_run: PlanRunView {
+                actions: Vec::new(),
+                ..self.plan_run
+            },
             images: self.images,
             attachments: self.attachments,
             chat: self.chat,

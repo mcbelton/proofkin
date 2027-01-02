@@ -1,0 +1,27 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-ENDS",
+      "area": "plans",
+      "claim": "An overlap a running plan's card shows leaves it once the plan it is with ends, or its pull request merges or closes, also when the plan still has a sign-off left. Overlaps with others, the plan's own waits, and an overlap with a plan or pull request that isn't known to have ended stay. An overlap with a plan that still runs outlives one of its pull requests only while another changes the files, the plan ships more, or a step's text still names one.",
+      "tests": [
+        "lib::plan::waits::an_overlap_outlives_a_pull_request_only_for_what_is_left",
+        "lib::ui::plan_overlaps::an_overlap_goes_once_its_pull_request_closes_or_merges_or_its_plan_ends",
+        "lib::ui::plan_overlaps::what_ended_while_overlaps_were_found_isnt_shown",
+        "lib::ui::plan_overlaps::an_outside_pull_request_goes_once_github_says_it_closed",
+        "ui::run_after_it_needs_a_step_left_to_start_and_an_ended_plans_overlap_goes"
+      ]
+    },
+    {
+      "id": "PLAN-ACTIONS-NOW",
+      "area": "plans",
+      "claim": "Each step's task lists what its running plan can be told to do now: Run after it while a step hasn't started, Start without waiting and Not a real overlap while it waits, Pause plan while a step hasn't started or a pull request step runs, Move to for two or more steps that haven't ended, Priority while a step hasn't started or may wait for room again, and Cancel always. The boss refuses the others with a 409 that says why, before it changes or audits anything.",
+      "tests": [
+        "lib::plan::controls::a_plan_offers_only_what_its_steps_and_waits_allow",
+        "lib::ui::plan_controls::a_stale_plan_action_is_refused_with_why_and_changes_nothing",
+        "lib::ui::plan_controls::a_plans_steps_left_say_whether_it_moves_and_queues_again",
+        "ui::run_after_it_needs_a_step_left_to_start_and_an_ended_plans_overlap_goes"
+      ]
+    }
+  ]
+}

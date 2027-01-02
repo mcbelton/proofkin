@@ -1301,7 +1301,11 @@ impl Inner {
                     text.push_str(&format!("; it {note}"));
                 }
                 let ran = {
-                    let _slot = self.take_slot(id, task_id, None).await;
+                    let _slot = if tries == 1 && rounds == 0 {
+                        self.take_first_slot(id, task_id).await
+                    } else {
+                        self.take_slot(id, task_id, None).await
+                    };
                     // Only now does it write: until then its card says it waits for a slot.
                     let progress = Progress {
                         drafting: true,
@@ -4223,6 +4227,7 @@ mod tests {
             opening_warning: None,
             conflicts: None,
             patch_refused: None,
+            withdrawn: false,
             log: None,
             reporter: Default::default(),
             time_left: None,
@@ -4281,6 +4286,7 @@ mod tests {
             opening_warning: None,
             conflicts: None,
             patch_refused: None,
+            withdrawn: false,
             log: None,
             reporter: Default::default(),
             time_left: None,
@@ -4343,6 +4349,7 @@ mod tests {
             opening_warning: None,
             conflicts: None,
             patch_refused: None,
+            withdrawn: false,
             log: None,
             reporter: round,
             time_left: None,

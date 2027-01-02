@@ -100,6 +100,7 @@ mod perf_hooks;
 mod plan_agents;
 mod plan_controls;
 mod plan_images;
+mod plan_overlaps;
 mod plan_priority;
 mod plan_runs;
 mod plan_start;
@@ -1141,7 +1142,7 @@ struct PlanControl {
     /// The files its steps changed, by step, once they have a commit (#1171): they replace
     /// what the steps' text (in `written`, the plan as written) names in its overlap warnings
     /// and other plans'.
-    changed: Arc<Mutex<crate::plan::waits::ChangedFiles>>,
+    changed: Arc<Mutex<crate::plan::waits::StepChanges>>,
     written: Arc<Plan>,
     waits_for: Vec<u64>,
     /// The plans' tracker repository its `wait: #N` lines name issues of.

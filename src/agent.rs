@@ -993,6 +993,8 @@ struct PeerHandle {
     relays_events: bool,
     /// It answers a task's cancellation only once the task's model session stopped (#4360).
     confirms_stops: bool,
+    /// It gives back a task that never started there, when asked (#5226).
+    withdraws: bool,
     /// This agent's tasks waiting for its slots, in the order they start, as its load last
     /// said (#1839); none from older peers.
     queue: Vec<crate::protocol::QueuedTask>,
@@ -1237,8 +1239,8 @@ type TaskKey = (EndpointId, u64);
 struct RecentResult {
     task: LlmTask,
     message: Message,
-    /// The report that it started over without the work it was handed (see
-    /// [`ServedTask::patch_refused`]), sent before `message` each time.
+    /// The report that it started over without the work it was handed, or was given back (see
+    /// [`ServedTask::refusal`]), sent before `message` each time.
     refusal: Option<Message>,
     at: tokio::time::Instant,
     plan_step: bool,
@@ -1311,6 +1313,8 @@ struct ServedTask {
     /// Why it starts over instead of going on from the work it was handed as a patch (#4837):
     /// each progress it reports after that says so.
     patch_refused: Option<Box<str>>,
+    /// It never started, and was given back to its requester (#5226).
+    withdrawn: bool,
     /// The activity log of the attempt it runs now, or of its pull request step's latest
     /// round's (#2783): each progress it reports carries it.
     log: Option<crate::step_activity::AttemptLog>,
@@ -1324,8 +1328,13 @@ struct ServedTask {
 
 impl ServedTask {
     /// Its report, as task `task_id`, that it started over without the work it was handed, if it
-    /// did: sent with its result, as its requester may have missed those before (#4837).
+    /// did, or that it was given back unstarted (#5226): sent with its result, as its requester
+    /// may have missed those before (#4837).
     fn refusal(&self, task_id: u64) -> Option<Message> {
+        if self.withdrawn {
+            let progress = Progress::given_back();
+            return Some(Message::TaskProgress { task_id, progress });
+        }
         let why = self.patch_refused.as_ref()?;
         let text = format!("the patch it was handed doesn't apply here: {why}");
         let progress = Progress {

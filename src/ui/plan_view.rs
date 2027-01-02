@@ -742,6 +742,10 @@ pub(super) struct PlanRunView {
     /// The `P0` issue it was drafted from, which the boss took (#1879, Fix main first).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) p0_issue: Option<crate::fix_main::hold::PlanIssue>,
+    /// What its owner can do to it as a whole now (#5226, see
+    /// [`crate::plan::plan_actions`]); none once it has ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) actions: Vec<crate::plan::PlanAction>,
 }
 
 impl PlanRunView {
@@ -760,6 +764,7 @@ impl PlanRunView {
             waits: wait_lines(waits, &paused, |_| None, |_| None),
             priority: crate::plan::Priority::default(),
             p0_issue: None,
+            actions: Vec::new(),
         }
     }
 
