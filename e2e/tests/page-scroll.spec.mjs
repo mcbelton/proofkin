@@ -132,12 +132,12 @@ test.describe("in the middle of Tasks", () => {
     const was = await readInTheMiddle(page);
     for (const collection of ["state", "inbox", "feed", "standin-log", "standin-queue", "standin-digest"]) {
       await send(page, { type: "collection", collection, changes: [] });
-      await drawn(page);
+      await drawn(page, `a ${collection} event`);
       expectPlaceKept(was, await look(page), `after a ${collection} event`);
     }
     const reads = boss.reads;
     await page.evaluate(() => loadState());
-    await drawn(page);
+    await drawn(page, "a state read");
     expect(boss.reads).toBeGreaterThan(reads);
     expectPlaceKept(was, await look(page), "after a state read");
   });
@@ -146,7 +146,7 @@ test.describe("in the middle of Tasks", () => {
     await openPlans(page, agent);
     const was = await readInTheMiddle(page);
     await page.evaluate(() => renderTasks());
-    await drawn(page);
+    await drawn(page, "a whole draw");
     // Each card is made to see what it says; none takes the place of the one on the page.
     expectPlaceKept(was, { ...await look(page), made: {} }, "after a whole draw");
   });
@@ -184,7 +184,7 @@ test.describe("in the middle of Tasks", () => {
     await sendAndRead(page, boss, NOTICE);
     const shared = page.locator(`#plan-${READ} summary`, { hasText: "View shared files" });
     await expect(shared).toBeFocused();
-    expect(Math.round((await look(page)).offset - was.offset), "px the card in view moved").toBe(0);
+    expect(Math.abs(Math.round((await look(page)).offset - was.offset)), "px the card in view moved").toBe(0);
     // Without its overlap the disclosure is gone: the focus goes to the card's heading.
     boss.tasks = boss.tasks.map((t) => (t.plan === READ ? { ...t, paused: undefined } : t));
     await sendAndRead(page, boss, NOTICE);

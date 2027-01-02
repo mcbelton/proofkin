@@ -243,6 +243,8 @@ async function stateCases() {
   check(await waiting([4, 5], null, [5, 6]), [2, [5, 6]], "an item gone from the whole feed and a new one wait as");
   check(await waiting([3, 4, 5, 6], "c4", [4, 6, 7]), [2, [4, 6, 7]], "with an earlier item read, one gone from the newest page and a new one wait as");
   check(await waiting([3, 4], "c7", [7, 8]), [2, [7, 8]], "a newest page past all the page has waits as");
+  check(await waiting([4, 5, 6], "c3", [3, 6, 7]), [4, [3, 6, 7]], "two items gone, a new one and an earlier one in their place wait as");
+  check(await waiting([3, 5, 4], "c4", [4, 6]), [1, [4, 6]], "with an earlier item read whose id is higher than the newest page's first, a new one waits as");
   // Two notices at once, each with its own part: one draw of the tasks that changed, the latest of both.
   drawn.length = 0;
   Object.assign(states.own, { releases: [{ folder: "web" }] });
@@ -286,7 +288,7 @@ async function stateCases() {
   sandbox.liveRelease();
   drawn.length = 0;
   sandbox.applyEvent({ type: "me", me: noCi().me });
-  check(drawn.includes("renderFeed") && drawn.includes("peers"), true, "this agent's own event draws it and the peers' cards");
+  check([...drawn].sort(), [...meDraws, "renderFeed"].sort(), "this agent's own event, the composer's choices only with the peers, draws");
   await event(["me"], noCi());
   feedList.remove();
   check(await drawsStart(["me"], { me: { name: "boss" } }), false, "once it doesn't show, it draws the feed");

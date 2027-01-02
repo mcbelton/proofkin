@@ -67,7 +67,7 @@ test("a minute of a busy boss's updates makes no unchanged card again and keeps 
     }
     await page.waitForTimeout(1000);
   }
-  await drawn(page);
+  await drawn(page, "a minute of updates");
   await expect(card, "the last progress").toContainText(lines.at(-1).progress.text);
   const now = await look(page);
   console.log(`a minute: ${boss.reads - reads} state reads, cards made ${JSON.stringify(now.made)}, `
@@ -89,18 +89,17 @@ test("100 updates elsewhere keep the reader's focus, selection, open steps and i
     if (i % 4) await send(page, { type: "task", task: next });
     else await sendAndRead(page, boss, i % 8 ? notice : { ...notice, parts: [] });
   }
-  await drawn(page);
+  await drawn(page, "100 updates");
   expectPlaceKept(was, await look(page), "after 100 updates", [going]);
 });
 
 test("a state notice shows what changed, with the parts it names and from an older boss without them", async ({ page, agent }) => {
   const boss = await openPlans(page, agent);
   const was = await readInTheMiddle(page);
-  const { squads } = await page.evaluate(() => ({ squads: state.squads }));
-  for (const [name, parts] of [["night-shift", undefined], ["day-shift", ["squads"]]]) {
-    boss.fields = { squads: [...squads, { name, members: [] }] };
+  for (const [name, parts] of [["night-shift", undefined], ["day-shift", ["releases"]]]) {
+    boss.fields = { releases: [{ folder: name, repo: `example/${name}`, stage: "checks", entered_ms: boss.now }] };
     await sendAndRead(page, boss, { type: "collection", collection: "state", changes: [], ...(parts ? { parts } : {}) });
-    await expect(page.locator("#squad-list")).toContainText(name);
+    await expect(page.locator("#release-flow-list")).toContainText(name);
     expectPlaceKept(was, await look(page), `after ${name} came`);
   }
 });

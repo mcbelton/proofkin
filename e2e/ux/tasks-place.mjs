@@ -127,10 +127,18 @@ export async function sendAndRead(page, boss, msg) {
   await drawn(page);
 }
 
-/** Once the page has nothing left to read or draw. */
-export async function drawn(page) {
-  await page.waitForFunction(() => currentLoad() === null && !redraws().due.size && !redraws().frame);
-  await page.evaluate(() => new Promise((resolve) => { requestAnimationFrame(() => requestAnimationFrame(resolve)); }));
+/** Once the page has nothing left to read or draw after `what`. Fails when that takes over 15 s,
+ * with what is left: the reads of the load under way, the panes due and whether a frame is asked for. */
+export async function drawn(page, what = "a state notice") {
+  const timeout = 15000;
+  await expect.poll(() => page.evaluate(() => ({
+    load: currentLoad() && [...currentLoad().reads.keys()], due: [...redraws().due], frame: Boolean(redraws().frame),
+  })), { message: `the page has nothing left to read or draw after ${what}`, timeout, intervals: [50] })
+    .toEqual({ load: null, due: [], frame: false });
+  await page.evaluate(([after, ms]) => new Promise((resolve, reject) => {
+    setTimeout(() => reject(new Error(`no frame in ${ms} ms after ${after}`)), ms);
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }), [what, timeout]);
 }
 
 /** `now` is where `was` was: the same card at the same height, the same focus, selection, open
@@ -138,7 +146,7 @@ export async function drawn(page) {
 export function expectPlaceKept(was, now, what, changed = []) {
   const others = (ids) => ids.filter((id) => !changed.includes(Number(id)));
   expect.soft(now.first, `${what}: the first card in view`).toBe(was.first);
-  expect.soft(Math.round(now.offset - was.offset), `${what}: px the first card in view moved`).toBe(0);
+  expect.soft(Math.abs(Math.round(now.offset - was.offset)), `${what}: px the first card in view moved`).toBe(0);
   for (const part of ["focus", "selected", "open", "inner"]) expect.soft(now[part], `${what}: ${part}`).toEqual(was[part]);
   expect.soft(others(Object.keys(now.made)), `${what}: unchanged cards made`).toEqual([]);
   expect.soft(others(now.replaced), `${what}: unchanged cards replaced`).toEqual([]);

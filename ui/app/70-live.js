@@ -275,8 +275,10 @@ function feedNews(items, head, ignored = state.ignored) {
   const had = state.feed ?? [];
   const first = items?.[0]?.id;
   const ids = new Set((items ?? []).map((item) => item.id));
-  // Where the agent's page starts in what the page has: -1 if they share no item.
-  const from = head === null ? 0 : had.findIndex((item) => ids.has(item.id));
+  // Where the agent's page starts in what the page has: at its first item, else, as when deletions
+  // brought an earlier one the page never read, at the first item newer than it; -1 if none is.
+  const at = had.findIndex((item) => item.id === first);
+  const from = head === null ? 0 : at >= 0 ? at : had.findIndex((item) => item.id > first);
   const fresh = liveChanges(had, items, false);
   if (fresh) {
     const gone = from < 0 ? 0 : had.slice(from).filter((item) => !ids.has(item.id)).length;
@@ -1006,9 +1008,9 @@ function applyEvent(msg) {
     const startSaid = getStartedSays();
     state.me = msg.me;
     renderMe();
-    renderTaskOptions();
     renderPlanDraftModels();
     redrawChats();
+    // Drawing the peers draws the composer's choices.
     requestRedraw("peers");
     getStartedRedraw(startSaid);
   }
