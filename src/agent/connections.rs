@@ -1627,6 +1627,7 @@ impl Inner {
                 if let Some(head) = asks.head.lock().unwrap().clone() {
                     progress.head = Some(head);
                 }
+                progress.skill_sizes = asks.skill_sizes.lock().unwrap().clone();
                 // Its log is still its latest round's, which can name an older release.
                 if let Some(version) = asks.ci_rustc.lock().unwrap().clone() {
                     progress.ci_rustc = Some(version);

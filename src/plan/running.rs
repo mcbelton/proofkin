@@ -5459,6 +5459,8 @@ pub(crate) async fn run_plan_reporting(
                     }
                     // Only this boss says these, anew with each report.
                     progress.warnings.clear();
+                    // But for a skill its merge makes too large, which its agent measures (#5014).
+                    (progress.warnings).extend(progress.skill_sizes.as_deref().map(str::to_owned));
                     if let Some(note) = notes.get_mut(&id)
                         && plan.steps.iter().any(|step| step.id == id && step.pr)
                     {
