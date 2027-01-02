@@ -37,6 +37,7 @@ impl PullsOver {
             plans: BTreeSet::new(),
             plan_pulls: self.0.iter().map(|pull| (pull.plan, pull.number)).collect(),
             pulls: self.0.iter().filter_map(in_repo).collect(),
+            open: BTreeSet::new(),
             stepped: BTreeSet::new(),
         }
     }
@@ -100,19 +101,19 @@ pub(super) fn plan_ended(shared: &Shared, plan: u64) {
 }
 
 /// The step of task `id` has ended: if its pull request merged or closed, the other plans
-/// overlap with that no more, nor with what the step alone could still change besides its
-/// plan's open pull requests.
+/// overlap with that no more, also where they found it before its plan followed it, nor with
+/// what the step alone could still change besides its plan's open pull requests.
 pub(super) fn step_ended(shared: &Shared, id: u64) {
     let plans = plans_here(shared);
     let ending = (plans.iter()).find(|(_, control)| control.steps.values().any(|task| *task == id));
     let Some((plan, ending)) = ending else {
         return;
     };
-    let with_it: Vec<_> = (plans.iter())
+    let overlapping: Vec<_> = (plans.iter())
         .map(|(_, control)| (control, control.pauses.now().overlaps))
-        .filter(|(_, overlaps)| overlaps.iter().any(|o| o.plan == Some(*plan)))
+        .filter(|(_, overlaps)| !overlaps.is_empty())
         .collect();
-    if with_it.is_empty() {
+    if overlapping.is_empty() {
         return;
     }
     let steps: BTreeSet<u64> = ending.steps.values().copied().collect();
@@ -126,10 +127,20 @@ pub(super) fn step_ended(shared: &Shared, id: u64) {
         }
         known.insert(over);
     }
+    let open = open_here(shared);
+    let open_again = |pull: &PullOver| {
+        (pull.repo.clone()).is_some_and(|repo| open.contains(&(repo, pull.number)))
+    };
+    let with_it = overlapping.into_iter().filter(|(_, overlaps)| {
+        overlaps.iter().any(|o| o.plan == Some(*plan))
+            || just.as_ref().is_some_and(|pull| pull.named(overlaps))
+    });
     for (control, overlaps) in with_it {
         // One that closed before and that an overlap is still with was opened again.
         let over = |pull: &&PullOver| {
-            pull.merged || just.as_ref() == Some(*pull) || !pull.named(&overlaps)
+            pull.merged
+                || just.as_ref() == Some(*pull)
+                || !(pull.named(&overlaps) || open_again(pull))
         };
         let over = PullsOver(known.iter().filter(over).cloned().collect());
         let ended = Ended {
@@ -141,8 +152,8 @@ pub(super) fn step_ended(shared: &Shared, id: u64) {
 }
 
 /// Takes off plan `plan`'s overlaps, just found, what ended while GitHub was asked about them:
-/// `before` are the pull requests that were over when it was. One of those GitHub still said is
-/// open was opened again.
+/// `before` are the pull requests that were over when it was. One of those that had closed, and
+/// that GitHub still said is open, was opened again; one that merged can't be.
 pub(super) fn drop_ended_meanwhile(shared: &Shared, plan: u64, before: &PullsOver) {
     let Some(control) = plan_here(shared, plan) else {
         return;
@@ -150,7 +161,7 @@ pub(super) fn drop_ended_meanwhile(shared: &Shared, plan: u64, before: &PullsOve
     let found = control.pauses.now().overlaps;
     let mut over = PullsOver::now(shared);
     over.0
-        .retain(|pull| !(before.0.contains(pull) && pull.named(&found)));
+        .retain(|pull| pull.merged || !(before.0.contains(pull) && pull.named(&found)));
     let ended = Ended {
         plans: ended_plans(shared, &found),
         ..over.ended()
@@ -204,35 +215,68 @@ fn drop_ended(shared: &Shared, control: &PlanControl, ended: &Ended) {
         .map(|r| r.files.clone())
         .unwrap_or_default();
     let shipping = shipping(shared, ended);
+    let mut ended = ended.clone();
+    ended.open.extend(open_here(shared));
     control.pauses.keep_overlaps(|overlaps| {
-        waits::still_overlapping(overlaps, ended, &mine, &running, |n| {
+        waits::still_overlapping(overlaps, &ended, &mine, &running, |n| {
             shipping.get(&n).cloned().unwrap_or_default()
         })
     });
 }
 
-/// What each of the plans running here that ships more does: its pull requests open, which
-/// aren't among those that `ended`, and whether a pull request step of it hasn't ended.
+/// What each of the plans running here ships: its pull requests open, which aren't among those
+/// that `ended`, whether a pull request step of it hasn't ended, and what its steps changed,
+/// with the pull requests that take each change along.
 fn shipping(shared: &Shared, ended: &Ended) -> BTreeMap<u64, Ships> {
-    let plans = step_plans(&plans_here(shared));
+    let here = plans_here(shared);
+    let plans = step_plans(&here);
     let mut shipping: BTreeMap<u64, Ships> = BTreeMap::new();
+    for (plan, control) in &here {
+        let changed = control.changed.lock().unwrap();
+        let changes = (changed.files.iter())
+            .filter_map(|(step, files)| Some((changed.change(step)?, files.clone())));
+        shipping.entry(*plan).or_default().changes = changes.collect();
+    }
+    let controls: BTreeMap<u64, &PlanControl> = here.iter().map(|(n, c)| (*n, c)).collect();
     for t in shared.tasks.lock().unwrap().iter() {
         let Some(plan) = plans.get(&t.id) else {
             continue;
         };
+        let ships = shipping.entry(*plan).or_default();
         if t.pull_request && !t.finished() {
-            shipping.entry(*plan).or_default().coming = true;
+            ships.coming = true;
         }
         let Some(pull) = t.pull.as_ref() else {
             continue;
         };
         let pull = (repo_of(pull), pull.number);
+        if let (Some(control), Some(step)) = (controls.get(plan), &t.step) {
+            let mut from = crate::plan::ancestors(&control.written, step);
+            from.insert(step.clone());
+            let changed = control.changed.lock().unwrap();
+            let taken = from.iter().filter_map(|step| changed.change(step));
+            ships.takes.entry(pull.clone()).or_default().extend(taken);
+        }
         let gone = matches!(&pull, (Some(repo), n) if ended.pulls.contains(&(repo.clone(), *n)));
         if !gone && PullOver::of(*plan, t).is_none() {
-            shipping.entry(*plan).or_default().open.insert(pull);
+            ships.open.insert(pull);
         }
     }
     shipping
+}
+
+/// The pull requests that the steps running here that follow them say are open. What a step
+/// that ended said last may be old.
+fn open_here(shared: &Shared) -> BTreeSet<(String, u64)> {
+    let tasks = shared.tasks.lock().unwrap();
+    let says_open = |t: &&TaskView| {
+        let seen = t.card.pull.as_ref();
+        t.status == "running" && seen.is_some_and(|pull| pull.state == plan_view::PullState::Open)
+    };
+    (tasks.iter().filter(says_open))
+        .filter_map(|t| t.pull.as_ref())
+        .filter_map(|pull| Some((repo_of(pull)?, pull.number)))
+        .collect()
 }
 
 /// The pull requests of `repo` that steps running here follow: how each ends is known as its
@@ -299,7 +343,9 @@ async fn read_pull(
 /// Takes each of `repo`'s pull requests that no step running here follows off the overlaps of
 /// running plan `plan`, held by `pauses`, once `read` says it merged or closed: read as it is
 /// first seen, on its events, and as often as `hub` has parts of `repo` look. Which of them a
-/// step follows is looked at as often too.
+/// step follows is looked at as often too. So is one that closed before and that an overlap
+/// outlived, until it is known to have merged: once `read` says it is open again, the overlap is
+/// with it again.
 async fn drop_outside<F>(
     shared: &Shared,
     plan: u64,
@@ -310,10 +356,10 @@ async fn drop_outside<F>(
 ) where
     F: Future<Output = anyhow::Result<Option<IssueSeen>>>,
 {
-    // Those an earlier version kept don't say that they are with pull requests of `repo`.
+    // Those an earlier version kept don't say that their pull requests are of `repo`.
     pauses.keep_overlaps(|overlaps| {
         let mut overlaps = overlaps.to_vec();
-        for overlap in overlaps.iter_mut().filter(|o| o.pull.is_some()) {
+        for overlap in &mut overlaps {
             overlap.repo.get_or_insert_with(|| repo.to_owned());
         }
         overlaps
@@ -321,33 +367,54 @@ async fn drop_outside<F>(
     let mut changes = pauses.subscribe();
     let wake = Arc::new(tokio::sync::Notify::new());
     let mut followed: BTreeMap<u64, Subscription> = BTreeMap::new();
+    let mut merged: BTreeSet<u64> = BTreeSet::new();
     let mut next: Option<tokio::time::Instant> = None;
     let mut look = false;
     loop {
         let overlaps = changes.borrow_and_update().overlaps.clone();
-        let outside = waits::unfollowed_pulls(&overlaps, repo, &followed_here(shared, repo));
-        followed.retain(|number, _| outside.contains(number));
-        if overlaps.iter().all(|o| o.pull.is_none()) {
+        let here = followed_here(shared, repo);
+        let outside = waits::unfollowed_pulls(&overlaps, repo, &here);
+        let mut outlived = waits::outlived_pulls(&overlaps, repo, &here);
+        outlived.retain(|number| !merged.contains(number) && !outside.contains(number));
+        followed.retain(|number, _| outside.contains(number) || outlived.contains(number));
+        let names_none = |o: &Overlap| o.pull_numbers().is_empty() && o.over.is_empty();
+        if overlaps.iter().all(names_none) {
             next = None;
         } else if look || next.is_none() {
             next = Some(tokio::time::Instant::now() + hub.look_every(repo, repo));
         }
-        let mut over = BTreeSet::new();
-        for number in outside {
+        let (mut over, mut open) = (BTreeSet::new(), BTreeSet::new());
+        for number in outside.iter().chain(&outlived).copied() {
             let new = !followed.contains_key(&number);
             followed.entry(number).or_insert_with(|| {
                 let subject = Subject::PullRequest(number);
                 hub.observe(repo, &["pull_request"], subject, wake.clone())
             });
-            if (new || look) && waits::pull_over(&read(number).await) {
-                over.insert(number);
+            // GitHub may say for a moment that one that just closed is still open.
+            if !look && !(new && outside.contains(&number)) {
+                continue;
+            }
+            let seen = read(number).await;
+            if waits::pull_over(&seen) {
+                if matches!(&seen, Ok(Some(seen)) if seen.merged) {
+                    merged.insert(number);
+                }
+                if outside.contains(&number) {
+                    over.insert(number);
+                }
+            } else if outlived.contains(&number) && matches!(&seen, Ok(Some(seen)) if seen.open) {
+                open.insert(number);
             }
         }
-        if !over.is_empty() {
+        if !over.is_empty() || !open.is_empty() {
             followed.retain(|number, _| !over.contains(number));
             if let Some(control) = plan_here(shared, plan) {
+                let in_repo = |numbers: BTreeSet<u64>| {
+                    (numbers.into_iter().map(|n| (repo.to_owned(), n))).collect()
+                };
                 let ended = Ended {
-                    pulls: over.into_iter().map(|n| (repo.to_owned(), n)).collect(),
+                    pulls: in_repo(over),
+                    open: in_repo(open),
                     ..Ended::default()
                 };
                 drop_ended(shared, &control, &ended);
@@ -388,11 +455,19 @@ mod tests {
     /// [`ships`], for a plan written as `text`, which starts as [`SHIPS`] does.
     fn ships_with(s: &Shared, id: u64, number: u64, text: &str) {
         plan_here(s, id, text, id);
-        let changed = s.plans.lock().unwrap()[&id].changed.clone();
-        let files = BTreeSet::from(["src/x.rs".to_owned()]);
-        changed.lock().unwrap().insert("fix".to_owned(), files);
+        changes(s, id, "fix", "src/x.rs");
         s.update_task(id * 10, |t| t.status = "done");
         follows(s, id * 10 + 1, "acme/data", number);
+    }
+
+    /// Step `step` of plan `id` changed `file`.
+    fn changes(s: &Shared, id: u64, step: &str, file: &str) {
+        let changed = s.plans.lock().unwrap()[&id].changed.clone();
+        let mut changed = changed.lock().unwrap();
+        let files = BTreeSet::from([file.to_owned()]);
+        changed.files.insert(step.to_owned(), files);
+        let commit = format!("{step}-commit");
+        changed.commits.insert(step.to_owned(), commit);
     }
 
     /// The pull request step of task `id` follows open pull request `number` of `slug`.
@@ -436,7 +511,7 @@ mod tests {
         let mut running = plan_runs::running_plans(s);
         running.retain(|r| r.plan != 4);
         let mut found = waits::overlaps(&mine, &[], &running, pulls, true);
-        for overlap in found.iter_mut().filter(|o| o.pull.is_some()) {
+        for overlap in &mut found {
             overlap.repo = Some(REPO.to_owned());
         }
         found
@@ -567,6 +642,26 @@ mod tests {
         server.stopped().await.unwrap();
     }
 
+    /// Issue #5226: a pull request that merged can't be open again: a read of GitHub from before
+    /// it merged doesn't bring the overlap with it back, also once it was known to have merged.
+    #[tokio::test]
+    async fn a_stale_read_doesnt_bring_back_a_merged_pull_request() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        ships(&s, 1, 5);
+        let (pauses, _, _) = plan_here(&s, 4, "tidy @w:data Change src/x.rs", 4);
+        let stale = found(&s, &[open_pull(5)]);
+        assert_eq!(stale.len(), 1);
+        ends(&s, 1, plan_view::PullState::Merged);
+        let before = PullsOver::now(&s);
+        pauses.set_overlaps(stale);
+        drop_ended_meanwhile(&s, 4, &before);
+        assert!(with(&pauses).is_empty(), "{:?}", with(&pauses));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
     /// GitHub's event for pull request `number` of acme/data, which closed.
     fn closed(number: u64) -> GithubEvent {
         GithubEvent {
@@ -589,9 +684,7 @@ mod tests {
                     web @w:app Change src/web.rs\nshow after web pr @w:app\n\
                     live after ship,show approve @me Is it live?";
         plan_here(&s, 1, text, 1);
-        let changed = s.plans.lock().unwrap()[&1].changed.clone();
-        let files = BTreeSet::from(["src/x.rs".to_owned()]);
-        changed.lock().unwrap().insert("fix".to_owned(), files);
+        changes(&s, 1, "fix", "src/x.rs");
         s.update_task(10, |t| t.status = "done");
         s.update_task(12, |t| t.status = "done");
         follows(&s, 11, "acme/data", 5);
@@ -652,9 +745,7 @@ mod tests {
                     docs after ship @w:data Change src/x.rs\n\
                     live after ship,show approve @me Is it live?";
         ships_with(s, id, 5, text);
-        let changed = s.plans.lock().unwrap()[&id].changed.clone();
-        let files = BTreeSet::from(["src/y.rs".to_owned()]);
-        changed.lock().unwrap().insert("web".to_owned(), files);
+        changes(s, id, "web", "src/y.rs");
         s.update_task(id * 10 + 2, |t| t.status = "done");
     }
 
@@ -746,6 +837,155 @@ mod tests {
         assert_eq!(with(&pauses), [(Some(1), None)], "#6 may change it");
         assert_eq!(pauses.now().overlaps[0].files, ["src/x.rs"]);
         pull_step_ends(&s, 13, plan_view::PullState::Merged);
+        assert!(with(&pauses).is_empty(), "{:?}", with(&pauses));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a step left that commits a file again, after the pull request that changed it
+    /// closed, keeps the overlap for the pull request still to come, until that one ends too.
+    #[tokio::test]
+    async fn a_file_changed_again_after_its_pull_request_closed_keeps_the_overlap() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        let text = format!(
+            "{SHIPS}\ndocs after ship @w:data Change src/x.rs\nshow after docs pr @w:data\n\
+             more after show @w:data Change src/z.rs\nlast after more pr @w:data"
+        );
+        ships_with(&s, 1, 5, &text);
+        for id in [14, 16] {
+            s.update_task(id, |t| t.pull_request = true);
+        }
+        let (pauses, _, _) = plan_here(&s, 4, "tidy @w:data Change src/x.rs", 4);
+        pauses.set_overlaps(found(&s, &[open_pull(5)]));
+        ends(&s, 1, plan_view::PullState::Closed);
+        assert_eq!(with(&pauses), [(Some(1), None)], "docs may change it");
+
+        changes(&s, 1, "docs", "src/x.rs");
+        s.update_task(13, |t| t.status = "done");
+        step_ended(&s, 13);
+        assert_eq!(with(&pauses), [(Some(1), None)], "show is to ship it");
+        assert_eq!(pauses.now().overlaps[0].files, ["src/x.rs"]);
+
+        follows(&s, 14, "acme/data", 6);
+        pull_step_ends(&s, 14, plan_view::PullState::Merged);
+        assert!(with(&pauses).is_empty(), "{:?}", with(&pauses));
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a pull request that closed and is open again, as the step that follows it or
+    /// GitHub says, keeps the overlap past the end of the step that kept it meanwhile, until it
+    /// closes again.
+    #[tokio::test]
+    async fn a_pull_request_opened_again_keeps_the_overlap_until_it_closes_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        let (pauses, _, _) = plan_here(&s, 4, "tidy @w:data Change src/x.rs", 4);
+        let text = format!("{SHIPS}\ndocs after ship @w:data Change src/x.rs");
+        let docs_ends = |id: u64| {
+            s.update_task(id * 10 + 3, |t| t.status = "done");
+            step_ended(&s, id * 10 + 3);
+        };
+
+        ships_with(&s, 2, 6, &text);
+        pauses.set_overlaps(found(&s, &[open_pull(6)]));
+        ends(&s, 2, plan_view::PullState::Closed);
+        assert_eq!(with(&pauses), [(Some(2), None)]);
+        follows(&s, 21, "acme/data", 6);
+        docs_ends(2);
+        assert_eq!(with(&pauses), [(Some(2), Some(6))], "its step follows it");
+        ends(&s, 2, plan_view::PullState::Closed);
+        assert!(with(&pauses).is_empty(), "{:?}", with(&pauses));
+        s.plans.lock().unwrap().remove(&2);
+
+        ships_with(&s, 1, 5, &text);
+        pauses.set_overlaps(found(&s, &[open_pull(5)]));
+        ends(&s, 1, plan_view::PullState::Closed);
+        assert_eq!(with(&pauses), [(Some(1), None)]);
+        let hub = Hub::default();
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let following = tokio::spawn({
+            let (s, pauses, hub, open) = (s.clone(), pauses.clone(), hub.clone(), open.clone());
+            async move {
+                let read = |number| {
+                    let open = open.load(Ordering::SeqCst);
+                    async move { Ok(Some(seen(number, open))) }
+                };
+                drop_outside(&s, 4, &pauses, &hub, REPO, read).await;
+            }
+        });
+        let reopened = GithubEvent {
+            action: Some("reopened".to_owned()),
+            ..closed(5)
+        };
+        until("its events are followed", || hub.publish(&reopened) == 1).await;
+        until("it is open again", || with(&pauses) == [(Some(1), Some(5))]).await;
+        docs_ends(1);
+        assert_eq!(
+            with(&pauses),
+            [(Some(1), Some(5))],
+            "GitHub says it is open"
+        );
+        open.store(false, Ordering::SeqCst);
+        assert_eq!(hub.publish(&closed(5)), 1);
+        until("it closed again", || with(&pauses).is_empty()).await;
+        following.abort();
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a pull request opened after the overlap was found, whose step ended without
+    /// saying how it did, is named by the overlap, which goes once GitHub says it closed.
+    #[tokio::test]
+    async fn a_pull_request_opened_since_goes_once_only_github_says_it_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        ships_two(&s, 1);
+        s.update_task(14, |t| t.status = "done");
+        let (pauses, _, _) = plan_here(&s, 4, "tidy @w:data Change src/x.rs", 4);
+        pauses.set_overlaps(found(&s, &[open_pull(5)]));
+        follows(&s, 13, "acme/data", 6);
+        ends(&s, 1, plan_view::PullState::Closed);
+        s.update_task(13, |t| t.status = "done");
+        step_ended(&s, 13);
+        assert_eq!(with(&pauses), [(Some(1), None)], "#6 may change it");
+        assert_eq!(pauses.now().overlaps[0].opened, [6]);
+
+        let following = tokio::spawn({
+            let (s, pauses) = (s.clone(), pauses.clone());
+            async move {
+                let read = |number| async move { Ok(Some(seen(number, false))) };
+                drop_outside(&s, 4, &pauses, &Hub::default(), REPO, read).await;
+            }
+        });
+        until("it closed", || with(&pauses).is_empty()).await;
+        following.abort();
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: an overlap found with a pull request no plan here followed yet goes as the
+    /// step that follows it since says it ended, without GitHub being asked. The end of one with
+    /// the same number in another repository leaves it.
+    #[tokio::test]
+    async fn a_pull_request_a_plan_followed_later_goes_as_its_step_ends() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        let (pauses, _, _) = plan_here(&s, 4, "tidy @w:data Change src/x.rs", 4);
+        pauses.set_overlaps(found(&s, &[open_pull(5)]));
+        assert_eq!(with(&pauses), [(None, Some(5))]);
+        ships(&s, 1, 5);
+        ships(&s, 2, 5);
+        follows(&s, 21, "acme/app", 5);
+
+        ends(&s, 2, plan_view::PullState::Merged);
+        assert_eq!(with(&pauses), [(None, Some(5))]);
+        ends(&s, 1, plan_view::PullState::Closed);
         assert!(with(&pauses).is_empty(), "{:?}", with(&pauses));
         agent.shutdown().await;
         server.stopped().await.unwrap();

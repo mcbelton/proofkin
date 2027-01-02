@@ -95,6 +95,9 @@ pub(super) struct Slots {
     /// The tasks given back to their requesters before they started (#5226), until they are no
     /// longer served here: no slot is theirs any more.
     given_back: Vec<WaitingTask>,
+    /// The tasks served here that their requesters asked back while they weren't in the queue
+    /// (#5226): one that only then joins it for its first slot is given back at once.
+    asked_back: HashSet<TaskId>,
     holding: HashMap<TaskId, HeldTask>,
     waiting: HashMap<TaskId, WaitKind>,
     /// The rank of each task served here, as its requester last gave it (#1839): its place in
@@ -255,6 +258,7 @@ impl Slots {
     /// Task `id` is no longer served here.
     fn forget(&mut self, id: &TaskId) {
         self.given_back.retain(|task| task.id != *id);
+        self.asked_back.remove(id);
         self.ranks.remove(id);
         if !self.ranks.keys().any(|(peer, _)| *peer == id.0) {
             self.own.remove(&id.0);
@@ -600,7 +604,13 @@ impl Inner {
         task_id: u64,
         folder: Option<&str>,
     ) -> Place<'_> {
-        self.wait_for_slot(peer, task_id, folder, None).await
+        self.wait_for_slot(peer, task_id, folder, None, false).await
+    }
+
+    /// [`Self::take_slot`] for the first slot of task `task_id`, before which nothing of it ran
+    /// here: it may be given back while it waits (#5226, see [`Self::give_back`]).
+    pub(super) async fn take_first_slot(&self, peer: &EndpointId, task_id: u64) -> Place<'_> {
+        self.wait_for_slot(peer, task_id, None, None, true).await
     }
 
     /// [`Self::take_slot`] for pull request step `task_id`'s round in `folder` (`round`, as
@@ -619,7 +629,7 @@ impl Inner {
             *asks.pending_round.lock().unwrap() = request;
         }
         let slot = self
-            .wait_for_slot(peer, task_id, Some(folder), Some(round))
+            .wait_for_slot(peer, task_id, Some(folder), Some(round), false)
             .await;
         if let Some(asks) = asks {
             asks.pending_round.lock().unwrap().take();
@@ -649,9 +659,10 @@ impl Inner {
         task_id: u64,
         folder: Option<&str>,
         what: Option<&str>,
+        first: bool,
     ) -> Place<'_> {
         let (place, wait) = self
-            .queue_task(peer, task_id, folder, what, false)
+            .join_queue(peer, task_id, folder, what, first, false)
             .expect("unbounded");
         wait.await
             .expect("a queued task stays until scheduled or cancelled");
@@ -671,6 +682,20 @@ impl Inner {
         what: Option<&str>,
         bounded: bool,
     ) -> Result<(Place<'_>, oneshot::Receiver<()>)> {
+        self.join_queue(peer, task_id, folder, what, bounded, bounded)
+    }
+
+    /// [`Self::queue_task`], for a wait that may be the task's `first` here without being
+    /// `bounded`. One asked back before its first wait is given back at once (#5226).
+    fn join_queue(
+        &self,
+        peer: &EndpointId,
+        task_id: u64,
+        folder: Option<&str>,
+        what: Option<&str>,
+        first: bool,
+        bounded: bool,
+    ) -> Result<(Place<'_>, oneshot::Receiver<()>)> {
         let id = (*peer, task_id);
         let (ready, wait) = oneshot::channel();
         let mut full = None;
@@ -679,9 +704,12 @@ impl Inner {
                 id,
                 folder.map(str::to_owned),
                 what.map(str::to_owned),
-                bounded,
+                first,
                 ready,
             );
+            if first && slots.asked_back.remove(&id) && self.give_back_queued(slots, id) {
+                return;
+            }
             if !bounded {
                 return;
             }
@@ -723,23 +751,37 @@ impl Inner {
     }
 
     /// The plan of task `id`, served here, is held (#5226): if the task still waits for its first
-    /// slot, it gives the task back to its requester, and tells it so. One that started goes on,
-    /// whatever its requester heard last.
+    /// slot, it gives the task back to its requester, and tells it so. One that hasn't joined the
+    /// queue yet is given back as it does. One that started goes on, whatever its requester heard
+    /// last.
     pub(super) fn give_back(&self, id: TaskId) {
         self.update_slots(|slots| {
-            {
-                let mut served = self.served.lock().unwrap();
-                let Some(task) = served.running.get_mut(&id).filter(|t| t.cancel.is_some()) else {
-                    return;
-                };
-                if !slots.give_back(&id) {
-                    return;
-                }
-                task.withdrawn = true;
-                task.stop(TaskStop::Requested);
+            let served = || {
+                let served = self.served.lock().unwrap();
+                (served.running.get(&id)).is_some_and(|task| task.cancel.is_some())
+            };
+            if !self.give_back_queued(slots, id) && served() {
+                slots.asked_back.insert(id);
             }
-            self.send_progress(&id.0, id.1, Progress::given_back());
         });
+    }
+
+    /// Gives task `id` back if it waits in the queue of `slots` for its first slot: whether it
+    /// did.
+    fn give_back_queued(&self, slots: &mut Slots, id: TaskId) -> bool {
+        {
+            let mut served = self.served.lock().unwrap();
+            let Some(task) = served.running.get_mut(&id).filter(|t| t.cancel.is_some()) else {
+                return false;
+            };
+            if !slots.give_back(&id) {
+                return false;
+            }
+            task.withdrawn = true;
+            task.stop(TaskStop::Requested);
+        }
+        self.send_progress(&id.0, id.1, Progress::given_back());
+        true
     }
 
     /// Task `id` is no longer served here.

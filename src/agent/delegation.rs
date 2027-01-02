@@ -130,6 +130,13 @@ impl CancelOnDrop {
             .pending
     }
 
+    /// Whether the task is a team step's.
+    fn team_step(&self) -> bool {
+        let pending = self.inner.pending.lock().unwrap();
+        let request = (pending.get(&self.task_id)).and_then(|task| task.request.as_ref());
+        matches!(request, Some(Message::TaskRequest { task, .. }) if task.team.is_some())
+    }
+
     fn pull_run(&self) -> Option<(PathBuf, String, String, crate::pulls::retry::PullWork)> {
         let profile = self.inner.pull_retries.as_ref()?;
         let peer = self
@@ -789,6 +796,8 @@ impl Delegation {
         let mut received = false;
         let mut held = self.held.take();
         let mut ask_again = tokio::time::interval(GIVE_BACK_RESEND);
+        let team = held.is_some() && self.guard.team_step();
+        let mut queued = false;
         let mut given_back = false;
         let result = loop {
             tokio::select! {
@@ -805,9 +814,18 @@ impl Delegation {
                         break Ok(Err("given back before it started".to_owned()));
                     }
                     match progress.phase {
-                        // Asked before it joined its peer's queue, the peer ignored that.
-                        Phase::Queued => ask_again.reset_immediately(),
-                        Phase::Reconnecting | Phase::PeerPaused => {}
+                        // Its peer may not have served it yet when it was asked, and ignored
+                        // that. Only the first such report asks again at once: a peer that
+                        // doesn't give the step back answers with another.
+                        Phase::Queued => {
+                            if !std::mem::replace(&mut queued, true) {
+                                ask_again.reset_immediately();
+                            }
+                        }
+                        Phase::Reconnecting | Phase::PeerPaused => queued = false,
+                        // A lead says so as it updates its folder too, before its model has a
+                        // slot to write the team plan in.
+                        Phase::Running if team && !progress.drafting => {}
                         _ => held = None,
                     }
                     request.saw(&mut progress);
@@ -1520,6 +1538,111 @@ mod tests {
                 assert!(!stops, "{peer:?}: {message:?}");
             }
         }
+        boss.shutdown().await;
+    }
+
+    /// Issue #5226: a lead that updates its folder for a team step says that it runs before its
+    /// model waits for a slot to write the team plan: its held plan still asks for the step back,
+    /// until that model writes.
+    #[tokio::test]
+    async fn a_held_plans_team_step_is_asked_back_until_its_lead_writes_the_team_plan() {
+        use crate::agent::connections::tests::connected_peer;
+        use crate::plan::{RunPauses, StepStopped, Wait, WaitOn};
+
+        let (boss, _events) = Agent::bind(crate::agent::tests::local_peer("boss"))
+            .await
+            .unwrap();
+        for drafting in [false, true] {
+            let key = iroh::SecretKey::generate().public();
+            let mut sent = connected_peer(&boss, key, 1);
+            (boss.inner.peers.lock().unwrap().get_mut(&key).unwrap()).withdraws = true;
+            let pauses = RunPauses::new(Default::default());
+            let mut task = LlmTask::new(crate::llm::Provider::Copilot, "build");
+            task.team = Some(crate::team::TeamRequest {
+                levels: 1,
+                chain: Vec::new(),
+                brief: "build".into(),
+            });
+            let step = boss.send_task(key, task, None).unwrap();
+            let id = step.task_id();
+            let heard = std::cell::Cell::new(false);
+            let finish = step
+                .withdrawn_while_held(&pauses)
+                .finish(|progress| heard.set(heard.get() || progress.phase == Phase::Running));
+            let (done, asked) = tokio::join!(finish, async {
+                let says = Progress {
+                    drafting,
+                    ..Progress::new(Phase::Running, "said")
+                };
+                boss.inner.progress_from(key, id, says);
+                while !heard.get() {
+                    tokio::task::yield_now().await;
+                }
+                pauses.wait_for(WaitOn::new(Wait::parse("#12").unwrap()));
+                let limit = Duration::from_millis(if drafting { 100 } else { 5000 });
+                let asked = tokio::time::timeout(limit, async {
+                    while let Some(message) = sent.recv().await {
+                        if matches!(message, Message::TaskWithdraw { task_id } if task_id == id) {
+                            return;
+                        }
+                    }
+                });
+                let asked = asked.await.is_ok();
+                if drafting {
+                    let result = Ok(Delivered::default());
+                    boss.inner.complete_pending(&key, id, result);
+                } else {
+                    boss.inner.progress_from(key, id, Progress::given_back());
+                }
+                asked
+            });
+            assert_eq!(asked, !drafting);
+            if drafting {
+                assert!(done.is_ok());
+            } else {
+                assert!(done.unwrap_err().is::<StepStopped>());
+            }
+        }
+        boss.shutdown().await;
+    }
+
+    /// Issue #5226: a peer that can't give a step back answers each ask with where the step
+    /// waits. That doesn't make its held plan ask again at once, over and over.
+    #[tokio::test]
+    async fn a_held_plan_doesnt_ask_again_at_once_for_a_step_its_peer_keeps() {
+        use crate::agent::connections::tests::connected_peer;
+        use crate::plan::{RunPauses, Wait, WaitOn};
+
+        let (boss, _events) = Agent::bind(crate::agent::tests::local_peer("boss"))
+            .await
+            .unwrap();
+        let key = iroh::SecretKey::generate().public();
+        let mut sent = connected_peer(&boss, key, 1);
+        (boss.inner.peers.lock().unwrap().get_mut(&key).unwrap()).withdraws = true;
+        let pauses = RunPauses::new(Default::default());
+        pauses.wait_for(WaitOn::new(Wait::parse("#12").unwrap()));
+        let task = LlmTask::new(crate::llm::Provider::Copilot, "fix");
+        let step = boss.send_task(key, task, None).unwrap();
+        let id = step.task_id();
+        let (done, asks) = tokio::join!(step.withdrawn_while_held(&pauses).finish(|_| {}), async {
+            let mut asks = 0;
+            let keeps = async {
+                while let Some(message) = sent.recv().await {
+                    if matches!(message, Message::TaskWithdraw { .. }) {
+                        asks += 1;
+                        let waits = Progress::new(Phase::Queued, "waiting for a free slot");
+                        boss.inner.progress_from(key, id, waits);
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(500), keeps).await;
+            let result = Ok(Delivered::default());
+            boss.inner.complete_pending(&key, id, result);
+            asks
+        });
+        assert!(done.is_ok());
+        // As it was sent, and as its peer first said that it serves it.
+        assert_eq!(asks, 2);
         boss.shutdown().await;
     }
 

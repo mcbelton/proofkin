@@ -4778,6 +4778,36 @@ pub(super) mod tests {
         assert!(places[0].1.try_recv().is_err(), "task 3 never starts");
     }
 
+    /// Issue #5226: a task asked back after its worker took it on, but before it joined the queue,
+    /// is given back as it joins, also with a slot free: it never starts.
+    #[tokio::test]
+    async fn a_task_asked_back_before_it_joins_the_queue_never_starts() {
+        let (worker, _events) = Agent::bind(local_peer("worker")).await.unwrap();
+        let inner = &worker.inner;
+        let boss = SecretKey::generate().public();
+        let (_, mut sent) = register_task_peer(&worker, boss, 1);
+        let task = LlmTask::new(Provider::Copilot, "fix");
+        let mut stop = inner.begin_serving(1, (boss, 1), &task, None).unwrap();
+        let _other = inner.begin_serving(1, (boss, 2), &task, None).unwrap();
+        inner.give_back((boss, 1));
+        assert!(stop.try_recv().is_err(), "it isn't in the queue yet");
+
+        let (_place, mut ready) = inner.queue_task(&boss, 1, None, None, true).unwrap();
+        assert!(ready.try_recv().is_err(), "it never starts");
+        assert!(stop.try_recv().is_ok());
+        let mut back = Vec::new();
+        while let Ok(message) = sent.try_recv() {
+            if let Message::TaskProgress { task_id, progress } = message
+                && progress.withdrawn
+            {
+                back.push(task_id);
+            }
+        }
+        assert_eq!(back, [1]);
+        let (_place, mut ready) = inner.queue_task(&boss, 2, None, None, true).unwrap();
+        assert!(ready.try_recv().is_ok(), "a slot was free");
+    }
+
     /// Issue #4837: a task that started over without the work it was handed says so with its
     /// result, also when its requester was away for each report before and asks for it again.
     #[tokio::test]

@@ -537,6 +537,10 @@ pub(super) fn spawn_plan(
     {
         shared.starting.lock().unwrap().insert(progress.plan);
     }
+    let mut changed = crate::plan::waits::StepChanges::default();
+    for (step, state) in &progress.finished {
+        changed.take(step, state);
+    }
     let waiting = progress
         .paused
         .waits
@@ -554,15 +558,7 @@ pub(super) fn spawn_plan(
             resumes: progress.resumes.as_ref().map(|r| r.run.clone()),
             title: crate::plan::waits::plan_title(&plan),
             repo,
-            changed: Arc::new(Mutex::new(
-                progress
-                    .finished
-                    .iter()
-                    .filter_map(|(step, state)| {
-                        Some((step.clone(), crate::plan::waits::step_changed_files(state)?))
-                    })
-                    .collect(),
-            )),
+            changed: Arc::new(Mutex::new(changed)),
             written: Arc::new(plan.clone()),
             waits_for: plan_waits_for(waiting),
             wait_repo,
@@ -637,7 +633,7 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
     let mut running: Vec<_> = plans
         .into_iter()
         .map(|(plan, control)| {
-            let mut changed = control.changed.lock().unwrap().clone();
+            let mut changed = control.changed.lock().unwrap().files.clone();
             let left = plan_left(&control, &tasks);
             let mut pulls: Vec<u64> = Vec::new();
             let mut tracked: Vec<&crate::tracker::IssueRef> = Vec::new();
@@ -1102,8 +1098,8 @@ pub(super) async fn plan_overlaps(
     );
     let mut found = crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable);
     if let Some((host, slug)) = &work {
-        let named = |o: &&mut crate::plan::Overlap| o.pull.is_some() || !o.diffs.is_empty();
-        for overlap in found.iter_mut().filter(named) {
+        // Also one that names no pull request yet: its plan may open one later (#5226).
+        for overlap in &mut found {
             overlap.repo = Some(crate::plan::waits::repo_key(host, slug));
         }
     }
@@ -1943,17 +1939,10 @@ async fn run_plan_here(
             if let Some(t) = &tracking {
                 t.update(step, state);
             }
-            if let (Some(changed), Some(files)) = (
-                &changed_files,
-                crate::plan::waits::step_changed_files(state),
-            ) {
-                let new = changed
-                    .lock()
-                    .unwrap()
-                    .insert(step.to_owned(), files.clone());
-                if new != Some(files) {
-                    recheck.notify_one();
-                }
+            if let Some(changed) = &changed_files
+                && changed.lock().unwrap().take(step, state)
+            {
+                recheck.notify_one();
             }
             {
                 let mut kept = progress.lock().unwrap();
@@ -3117,6 +3106,7 @@ mod tests {
                 .changed
                 .lock()
                 .unwrap()
+                .files
                 .insert("fix".to_owned(), BTreeSet::from(["src/x.rs".to_owned()]));
             shared.update_task(10, |t| t.status = "done");
             shared.update_task(11, |t| {
@@ -3559,7 +3549,11 @@ mod tests {
         Overlapping::run(&s, 4, "fix @worker:data Change src/y.rs");
         let changed = s.plans.lock().unwrap()[&4].changed.clone();
         let commit = BTreeSet::from(["docs/z.md".to_owned()]);
-        changed.lock().unwrap().insert("fix".to_owned(), commit);
+        changed
+            .lock()
+            .unwrap()
+            .files
+            .insert("fix".to_owned(), commit);
         s.update_task(40, |t| t.status = "running");
         let (plan, pauses) = Overlapping::run(&s, 5, "edit @worker:data Change src/y.rs");
         s.starting.lock().unwrap().insert(5);
@@ -3592,7 +3586,11 @@ mod tests {
             Overlapping::run(&s, id, &text);
             let changed = s.plans.lock().unwrap()[&id].changed.clone();
             let commit = BTreeSet::from(["docs/z.md".to_owned()]);
-            changed.lock().unwrap().insert("fix".to_owned(), commit);
+            changed
+                .lock()
+                .unwrap()
+                .files
+                .insert("fix".to_owned(), commit);
             s.update_task(id * 10, |t| t.status = "done");
 
             let edit = format!("edit @worker:data Change {file}");

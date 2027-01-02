@@ -838,10 +838,12 @@ shares under it, those that both sides change for sure first
   ([#5226](https://github.com/mcbelton/proofkin/issues/5226)). One with a plan that still runs
   stays while another of its pull requests is open or still to come, or a step left names a
   shared file, and then names only the files those change; a file only such a step names goes as
-  that step ends. While a pull request that plan opened after the overlap was found is open, the
-  overlap keeps its files. A pull
+  that step ends. A file that a step commits again after the pull request that changed it ended
+  stays while the plan is still to ship that commit. While a pull request that plan opened after
+  the overlap was found is open, the overlap keeps its files. A pull
   request with the same number in another repository doesn't count. One that closed and was
-  opened again stays until it closes again. When GitHub can't be asked about a pull request, its
+  opened again stays until it closes again, also where a step left kept the overlap meanwhile.
+  When GitHub can't be asked about a pull request, its
   overlap stays. With no overlap left, the warning goes.
 - Once the plan has no step left to start, none can wait: **Run after it** goes, and the warning
   is one line that names what is left, such as *Its pull request may conflict with #5144 and plan
@@ -888,7 +890,10 @@ or `pull` it shares them with, its `message`, the `wait` that **Run after it** a
 `pulls` the plan could wait for instead when the files come only from the running plan's
 open pull requests, `repo`: the repository of its pull requests, as
 `github.com/acme/app`, `diffs`: the `files` each open `pull` of the running plan changes, none for
-one that changes no shared file, `over`: the same for those that merged or closed since,
+one that changes no shared file, `opened`: the pull requests the running plan opened since, which
+may change any of the files, `over`: each `pull` that merged or closed since, with its `files`,
+the `changes` it took along (the commits of the plan's steps), and `unknown` when which files it
+changed was never known,
 `waitable`: whether the plan can wait for pull requests of that repository, `sure`: for each file both sides or one side change for sure,
 2 or 1, and `guesses`, as for a wait).
 
