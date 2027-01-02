@@ -54,10 +54,12 @@ test("a page that draws twice as slowly fails at both speeds, and says both time
   }
 });
 
-test("the limit itself passes, and just over it fails", () => {
+test("the limit itself passes, and just over it fails and says by how much", () => {
   const runner = each(2);
   assert.ok(verdict({ runner, draws: each(MAX_RATIO * 2) }).ok);
-  assert.ok(!verdict({ runner, draws: each(MAX_RATIO * 2 + 0.001) }).ok);
+  const over = verdict({ runner, draws: each(MAX_RATIO * 2 + 0.001) });
+  assert.ok(!over.ok);
+  assert.deepEqual(over.problems, ["a progress event drawn in at most 4.00 ms, not 4.00 ms (0.001 ms over)"]);
 });
 
 test("without the strict flag only the suite's ceiling holds the time, and the counts still hold", () => {

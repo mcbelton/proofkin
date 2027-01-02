@@ -28,7 +28,12 @@ function drawBudget({ draws, runner, made, drawn, strict }) {
       problems.push(`each of ${draws.length} progress events ${what} exactly 1 card, not ${counts.join(", ")}`);
     }
   }
-  if (draw > limit) problems.push(`a progress event drawn in at most ${limit.toFixed(2)} ms, not ${draw.toFixed(2)} ms`);
+  if (draw > limit) {
+    const [most, took] = [limit.toFixed(2), draw.toFixed(2)];
+    // Two times that round to the same text don't say why it failed: how far over it is does.
+    const over = most === took ? ` (${(draw - limit).toPrecision(1)} ms over)` : "";
+    problems.push(`a progress event drawn in at most ${most} ms, not ${took} ms${over}`);
+  }
   const report = `a progress event drawn in ${draw.toFixed(2)} ms, the runner's fixed work in ${work.toFixed(2)} ms `
     + `(budget ${limit.toFixed(2)} ms, ${strict ? `${MAX_RATIO} times the runner's` : "the suite's ceiling"}; `
     + `median of ${draws.length}: ${[...draws].sort((a, b) => a - b).map((t) => t.toFixed(2)).join(", ")})`;
