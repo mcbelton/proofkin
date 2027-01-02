@@ -1893,15 +1893,20 @@ impl Fixture {
 
     /// Starts the folder's agent again once it shut down, as an upgrade restarts it: an agent
     /// with the same key, folder and clone, which knows nothing of the old one's steps. The boss
-    /// connects to it again.
+    /// connects to it again: until it sees the old agent gone, it would take the new one, with
+    /// the same key, as connected and not dial it. Each side registers the connection on its
+    /// own, so a step can be sent only once the boss has it too.
     async fn restart_worker(&mut self) {
+        let id = self.worker.id();
+        let boss_has_worker = || self.boss.peers().iter().any(|peer| peer.id == id);
+        wait_for("the boss to see the old worker gone", || !boss_has_worker()).await;
         let (worker, _) = Box::pin(Agent::bind((self.make_worker)())).await.unwrap();
-        self.worker = worker;
-        self.boss.connect(self.worker.addr()).await.unwrap();
-        wait_for("the boss to connect again", || {
-            !self.worker.peers().is_empty()
+        self.boss.connect(worker.addr()).await.unwrap();
+        wait_for("the boss and the restarted worker to connect", || {
+            boss_has_worker() && !worker.peers().is_empty()
         })
         .await;
+        self.worker = worker;
     }
 }
 
@@ -3197,7 +3202,14 @@ impl Fixture {
         self.rebind_boss_with(None).await;
     }
 
+    /// The old boss has shut down. The worker sees it gone first, or it could refuse the new
+    /// boss's connection (see [`Self::rebind_boss_keeping_steps`]).
     async fn rebind_boss_with(&mut self, model: Option<Arc<dyn Executor>>) {
+        let id = self.boss.id();
+        wait_for("the worker sees the old boss gone", || {
+            self.worker.peers().iter().all(|peer| peer.id != id)
+        })
+        .await;
         let config = boss_config(self.boss_key.clone(), self.worker.id(), model);
         self.rebind_boss_config(config).await;
     }
@@ -29719,6 +29731,12 @@ async fn upgrade_in_a_sign_in_wait(gh: &Path, ship: &'static str) {
         .await
         .expect("the wait doesn't hold the upgrade back");
     squad.f.worker.shutdown().await;
+    // Until then, the boss wouldn't dial the upgraded one (see [`Fixture::restart_worker`]).
+    let id = squad.f.worker.id();
+    wait_for("the boss to see the old worker gone", || {
+        squad.f.boss.peers().iter().all(|peer| peer.id != id)
+    })
+    .await;
     // Its owner signed in again meanwhile.
     *worker.end.lock().unwrap() = RunEnd::Answers;
     let mut config = (squad.f.make_worker)();
