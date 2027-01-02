@@ -158,25 +158,30 @@ function remove(dir) {
   }
 }
 
-/** Waits for `pattern` to match what the process prints, up to `ms`. */
+/** Waits for `pattern` to match what the process prints, up to `ms`. However it ends, it leaves no
+ * timer, which would keep this process running, and no listener. */
 function waitForLine(child, pattern, ms) {
   return new Promise((resolve, reject) => {
     let buffered = "";
-    const timer = setTimeout(() => reject(new Error(`the test agent didn't print ${pattern} within ${ms / 1000}s`)), ms);
+    const settle = (how, value) => {
+      clearTimeout(timer);
+      child.stdout.off("data", onData);
+      child.off("exit", onExit);
+      child.off("error", onError);
+      how(value);
+    };
     const onData = (chunk) => {
       buffered += chunk;
       const match = pattern.exec(buffered);
-      if (match) {
-        clearTimeout(timer);
-        child.stdout.off("data", onData);
-        resolve(match);
-      }
+      if (match) settle(resolve, match);
     };
+    const onExit = (code) => settle(reject, new Error(`the test agent exited with ${code} before it was ready`));
+    // A process that couldn't be started has no exit.
+    const onError = (err) => settle(reject, new Error(`the test agent didn't start: ${err.message}`));
+    const timer = setTimeout(() => settle(reject, new Error(`the test agent didn't print ${pattern} within ${ms / 1000}s`)), ms);
     child.stdout.on("data", onData);
-    child.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`the test agent exited with ${code} before it was ready`));
-    });
+    child.on("exit", onExit);
+    child.on("error", onError);
   });
 }
 

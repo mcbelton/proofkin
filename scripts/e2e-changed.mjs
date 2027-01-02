@@ -160,10 +160,11 @@ export function workerCount(processors) {
   return Math.max(1, Math.floor(processors / 4));
 }
 
-/** The `specs` with no test in Playwright's JSON `report`: no project of its config takes them. */
+/** The `specs` with no test in Playwright's JSON `report`: no project of its config takes them. The
+ * report names each file by its path from the config's testDir, e2e/tests, as `specs` does. */
 export function specsNotRun(report, specs) {
-  const ran = (report.suites ?? []).map((suite) => `/${String(suite.file ?? suite.title).replaceAll("\\", "/")}`);
-  return specs.filter((spec) => !ran.some((file) => file.endsWith(`/${spec}`)));
+  const ran = new Set((report.suites ?? []).map((suite) => String(suite.file ?? suite.title).replaceAll("\\", "/")));
+  return specs.filter((spec) => !ran.has(spec));
 }
 
 // ---- Running programs ----
@@ -224,9 +225,10 @@ function watchGroup(pid) {
 /** Runs a program without a shell. Returns its exit status (`code`, null if it was stopped), what it
  * wrote, whether `limitMs` stopped it (`timedOut`), and why it couldn't start (`error`). Its output
  * also goes to this process's, by whole lines, unless `quiet`. Both are without passwords
- * (redactor) unless `raw`. A program with a limit is stopped with what it started, and gets
- * `stopMs` to end by itself: except on Windows, it leads a process group for that. */
-export function runProgram(command, args, { cwd, env = process.env, limitMs = null, quiet = false, raw = false, stopMs = STOP_MS }) {
+ * (redactor) unless `raw`. With `data`, its stdout is only returned, as it is. A program with a
+ * limit is stopped with what it started, and gets `stopMs` to end by itself: except on Windows, it
+ * leads a process group for that. */
+export function runProgram(command, args, { cwd, env = process.env, limitMs = null, quiet = false, raw = false, data = false, stopMs = STOP_MS }) {
   return new Promise((resolve) => {
     const leads = limitMs !== null && !windows;
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: leads });
@@ -236,6 +238,10 @@ export function runProgram(command, args, { cwd, env = process.env, limitMs = nu
     const rest = { stdout: "", stderr: "" };
     const pass = (name, text) => {
       if (!text) return;
+      if (data && name === "stdout") {
+        wrote.stdout += text;
+        return;
+      }
       const cleaned = clean(text);
       wrote[name] += cleaned;
       if (!quiet) process[name].write(cleaned);
@@ -460,8 +466,9 @@ export function npmCommand(env = process.env, node = process.execPath) {
 
 /** Installs the locked packages, unless this script's last install here was of the same lockfile.
  * The mark goes in last, and `npm ci` empties node_modules first: an install that was cut short or
- * is of an older lockfile is done again, as is one that lacks a package. They are all
- * devDependencies, which npm leaves out with NODE_ENV=production or omit=dev unless it is told. */
+ * is of an older lockfile is done again, as is one that lacks a package of the lockfile or has
+ * another version of it. They are all devDependencies, which npm leaves out with
+ * NODE_ENV=production or omit=dev unless it is told. */
 async function packages({ run, root, env, left, npm, say }) {
   const e2e = path.join(root, "e2e");
   const lockfile = path.join(e2e, "package-lock.json");
@@ -470,8 +477,7 @@ async function packages({ run, root, env, left, npm, say }) {
       + "add it with npm install --package-lock-only --ignore-scripts in e2e. No browser spec ran.");
   }
   const manifest = path.join(e2e, "package.json");
-  const lacking = () => Object.keys(JSON.parse(fs.readFileSync(manifest, "utf8")).devDependencies ?? {})
-    .filter((name) => !exists(path.join(e2e, "node_modules", name, "package.json")));
+  const lacking = () => notInstalled(e2e, lockfile);
   const hash = crypto.createHash("sha256");
   for (const file of [lockfile, manifest]) hash.update(fs.readFileSync(file)).update("\0");
   const wanted = `${hash.digest("hex")} ${process.platform}-${process.arch}\n`;
@@ -485,7 +491,7 @@ async function packages({ run, root, env, left, npm, say }) {
   if (done.code === 0) {
     const without = lacking();
     if (without.length) {
-      throw machine(`the browser specs' packages: npm ci passed without installing ${without.join(", ")}`,
+      throw machine(`the browser specs' packages: npm ci passed without installing ${without.join(", ")} as the lockfile has it`,
         "Check this machine's npm settings (npm config list), then run the check again");
     }
     fs.writeFileSync(mark, wanted);
@@ -496,6 +502,26 @@ async function packages({ run, root, env, left, npm, say }) {
       + "Update the lockfile. No browser spec ran.");
   }
   throw setupFailure("the browser specs' packages", "npm ci --ignore-scripts in e2e", done, output);
+}
+
+/** The packages `lockfile` names, direct and transitive, that the folder `e2e` doesn't have in their
+ * locked version. npm leaves out an optional one that isn't for this machine. */
+function notInstalled(e2e, lockfile) {
+  const json = (file) => {
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+  };
+  // npm itself says what is wrong with a lockfile that can't be read.
+  return Object.entries(json(lockfile)?.packages ?? {})
+    .filter(([folder, locked]) => {
+      if (!folder || (locked.optional && !exists(path.join(e2e, folder)))) return false;
+      const installed = json(path.join(e2e, folder, "package.json"));
+      return !installed || (locked.version && installed.version !== locked.version);
+    })
+    .map(([folder]) => folder.replace(/^node_modules\//, ""));
 }
 
 /** What to say when a download for the setup failed. */
@@ -541,12 +567,15 @@ async function browser({ run, root, env, left, say }) {
 }
 
 /** Builds the test agent in the worktree's own target folder and returns its path. Cargo decides
- * what is missing: a binary that is there can be older than the code, or built without its peers. */
+ * what is missing: a binary that is there can be older than the code, or built without its peers.
+ * Cargo also says where the agent is: build.target in its configuration moves it, and an older one
+ * can still be in the usual place. */
 async function testAgent({ run, root, env, say }) {
   say("Building the test agent…");
   const target = path.join(root, "target");
   const { CARGO_BUILD_TARGET: _, ...cargoEnv } = env;
-  const done = await run("cargo", ["build", "--locked", "--features", "test-peers", "--target-dir", target], { cwd: root, env: cargoEnv });
+  const done = await run("cargo", ["build", "--locked", "--features", "test-peers", "--target-dir", target,
+    "--message-format", "json-render-diagnostics"], { cwd: root, env: cargoEnv, data: true });
   if (done.error) throw machine(`Cargo (${done.error.code ?? done.error.message})`, "Install Rust on this machine and put cargo on PATH");
   if (done.code !== 0) {
     if (!/^error\[E\d+\]/m.test(done.stderr)) {
@@ -558,7 +587,19 @@ async function testAgent({ run, root, env, say }) {
     }
     throw new Stop(done.code || 1, "The test agent didn't build (cargo build --locked --features test-peers): Cargo's errors are above. No browser spec ran.");
   }
-  return path.join(target, "debug", windows ? "proofkin.exe" : "proofkin");
+  const agent = builtAgent(done.stdout);
+  if (!agent) throw new Stop(EXIT.invalid, "Cargo built the test agent without saying where its program proofkin is. No browser spec ran.");
+  return agent;
+}
+
+/** The path of the program proofkin in Cargo's JSON `messages`, one on each line, or null. */
+function builtAgent(messages) {
+  for (const line of messages.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    const { reason, target, executable } = JSON.parse(line);
+    if (reason === "compiler-artifact" && target.name === "proofkin" && target.kind.includes("bin") && executable) return executable;
+  }
+  return null;
 }
 
 // ---- The check ----

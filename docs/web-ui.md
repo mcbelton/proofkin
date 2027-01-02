@@ -3035,7 +3035,8 @@ branch:
    by it too, so both get the same Playwright); Chromium, for the version the lockfile asks for,
    once for the machine (`playwright install chromium`, kept in Playwright's own browser folder
    or `PLAYWRIGHT_BROWSERS_PATH`); and the test agent
-   (`cargo build --features test-peers`), into the worktree's own build folder.
+   (`cargo build --features test-peers`), into the worktree's own build folder. The packages are
+   installed again when one the lockfile names is missing or has another version.
 3. **Runs the specs** headless, and writes Playwright's JSON report where the worker asks for
    it, or else where `E2E_OUTPUT_DIR` says, as for the UX check, and ends with the result.
 
@@ -3052,6 +3053,10 @@ shared history), its last line starts with *Missing on this worker* and says tha
 What the check writes, its tools' output too, is without the passwords of proxies. The check still
 fails, with status 75, so a step that asks for it fails too: whether the change is right is for
 the pull request's CI, which runs every spec.
+
+**Failures without the change.** When another check fails, the worker runs it on the commit the
+step started from too, to tell whether the change broke it. It can't do that for this one, which
+would find no change there and choose no spec, so the step's result says that it could not check.
 
 **Seeing the result.** A check run on demand (**Run checks…**, or `proofkin checks run`) keeps
 each test's result, screenshots and trace as an `e2e` check's

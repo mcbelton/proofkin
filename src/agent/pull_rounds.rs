@@ -408,6 +408,17 @@ impl CheckBaseline<'_> {
                 note: format!("{name} wasn't run without the change: {why}"),
             });
         }
+        // On the starting commit nothing has changed, so it would choose no browser test and pass:
+        // that says nothing about the ones that failed.
+        if crate::e2e::changed_script(command).is_some() {
+            return entry.insert(CheckComparison {
+                fails_without_change: false,
+                note: format!(
+                    "could not check whether {name} fails without the change: it chooses its \
+                     browser tests by what the change touches"
+                ),
+            });
+        }
         let timeout = if self.limit_from_history {
             baseline_limit(worker_check_millis(name, command), timeout)
         } else {
@@ -428,9 +439,7 @@ impl CheckBaseline<'_> {
                 CheckProgress::Held(why) => checking(format!("{comparison}; {why}")),
                 _ => checking(comparison.clone()),
             };
-            let env = crate::e2e::step_environment(command, Some(commit));
-            let check = run_check_baseline(name, command, &dir, timeout, env, report);
-            Ok::<_, anyhow::Error>(check.await)
+            Ok::<_, anyhow::Error>(run_check_baseline(name, command, &dir, timeout, report).await)
         }
         .await;
         let (fails_without_change, note) = match checked {
@@ -8751,17 +8760,22 @@ mod tests {
         assert!(build > 0 && run > 0, "{result:?}");
     }
 
-    /// A step's check of its change's browser tests is told the commit the step started from,
-    /// and so is its run without the change, so neither counts what an earlier step changed.
+    /// A step's check of its change's browser tests is told the commit the step started from, so
+    /// that it doesn't count what an earlier step changed. The test it chooses for the changed
+    /// page file fails with and without the change; on the starting commit it would choose none
+    /// and pass, which mustn't be taken for passing without the change.
     #[tokio::test]
-    async fn a_steps_e2e_check_and_its_run_without_the_change_are_told_the_steps_start() {
+    async fn a_steps_e2e_check_is_told_the_steps_start_and_isnt_said_to_pass_without_the_change() {
         let repo = crate::worktree::tests::repo().await;
         let dir = repo.path();
-        let says = "console.log(`base ${process.env.E2E_BASE ?? \"none\"}`);\nprocess.exit(1);\n";
-        for file in ["e2e-changed.mjs", "other.mjs"] {
-            std::fs::write(dir.join(file), says).unwrap();
-        }
+        let base = "console.log(`base ${process.env.E2E_BASE ?? \"none\"}`);\n";
+        let chooses = "import { readFileSync } from \"node:fs\";\n\
+            process.exit(readFileSync(\"page.js\", \"utf8\") === \"start\" ? 0 : 1);\n";
+        std::fs::write(dir.join("e2e-changed.mjs"), format!("{base}{chooses}")).unwrap();
+        std::fs::write(dir.join("other.mjs"), format!("{base}process.exit(1);\n")).unwrap();
+        std::fs::write(dir.join("page.js"), "start").unwrap();
         crate::worktree::tests::commit_all(dir, &dir.join("hooks"), "an earlier step").await;
+        std::fs::write(dir.join("page.js"), "changed").unwrap();
         let (base, prefix) = Worktree::check_base(dir).await.unwrap();
         let mut share = ci_share(&[]);
         share.path = dir.to_owned();
@@ -8803,9 +8817,16 @@ mod tests {
             .iter()
             .enumerate()
         {
+            assert!(!results[i].passed, "{:?}", results[i]);
             assert!(results[i].output.contains(said), "{:?}", results[i]);
-            assert!(notes[i].ends_with(said), "{notes:?}");
         }
+        assert!(!results[0].fails_without_change && results[1].fails_without_change);
+        assert_eq!(
+            notes[0],
+            "could not check whether e2e-changed fails without the change: it chooses its \
+             browser tests by what the change touches"
+        );
+        assert!(notes[1].ends_with("base none"), "{notes:?}");
     }
 
     /// A review round on `PRRT_1` whose only check is `changed`, running the test it added. This

@@ -10594,8 +10594,9 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
 /// Each run of the UX check's test agent (e2e/agent/start.mjs, tests/e2e_agent_isolation.test.cjs,
 /// #5195) is its own: two that overlap, beside an agent of neither, have a live agent, port and
 /// profile each, whatever settings they inherit; one that stops, fails to start, is cancelled or
-/// exits without stopping its agent ends that agent and removes its own folder only; and the
-/// Playwright configuration sets no agent's address and can write to a folder of the run's own.
+/// exits without stopping its agent ends that agent and removes its own folder only; an agent that
+/// can't be started doesn't hold its caller; and the Playwright configuration sets no agent's
+/// address and can write to a folder of the run's own.
 #[test]
 fn overlapping_ux_check_runs_each_have_their_own_agent_and_end_only_that_one() {
     let cases =
@@ -10609,8 +10610,8 @@ fn overlapping_ux_check_runs_each_have_their_own_agent_and_end_only_that_one() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(
-        stdout.lines().any(|line| line.trim() == "# pass 4"),
-        "all four cases must run and pass: {stdout}"
+        stdout.lines().any(|line| line.trim() == "# pass 5"),
+        "all five cases must run and pass: {stdout}"
     );
 }
 

@@ -1122,14 +1122,12 @@ pub(crate) struct CheckComparison {
 /// With no starting commit, only the note about the unavailable comparison is kept.
 pub(crate) type CheckComparisons = HashMap<(String, Option<String>), CheckComparison>;
 
-/// Same runner, limit and environment (`env`) as the changed checkout, keeping the first
-/// diagnostic for the report.
+/// Same runner and limit as the changed checkout, keeping the first diagnostic for the report.
 pub(crate) async fn run_check_baseline(
     name: &str,
     command: &str,
     dir: &Path,
     timeout: Duration,
-    env: Vec<(String, String)>,
     progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
     let slots = CheckSlots::for_user();
@@ -1141,7 +1139,6 @@ pub(crate) async fn run_check_baseline(
         timeout,
         first_error_line,
         &CheckOptions {
-            env,
             baseline: true,
             ..Default::default()
         },

@@ -1,8 +1,9 @@
 // Each run of the UX check's test agent (e2e/agent/start.mjs, #5195) is its own: two that overlap
 // on one machine, beside an agent of neither, get a profile and a port each, and one that stops,
-// fails, is cancelled or exits early ends its own agent and removes its own folder only. The
-// agents are a stand-in (STAND_IN) that start.mjs runs with node as its PROOFKIN_BIN, so nothing is
-// built, and the Playwright configuration is loaded with a stand-in of its package.
+// fails, is cancelled or exits early ends its own agent and removes its own folder only. One that
+// can't be started doesn't hold its caller. The agents are a stand-in (STAND_IN) that start.mjs
+// runs with node as its PROOFKIN_BIN, so nothing is built, and the Playwright configuration is
+// loaded with a stand-in of its package.
 //
 //   node --test tests/e2e_agent_isolation.test.cjs
 const test = require("node:test");
@@ -250,6 +251,25 @@ test("a run whose start fails or is cancelled leaves nothing, and the run beside
   beside.cancel("SIGINT");
   assert.equal(await beside.ended, 0, beside.output);
   await assertGone(agent);
+  await m.untouched();
+});
+
+test("an agent that can't be started doesn't keep the process that handles the error running", { timeout: 180000 }, async (t) => {
+  const m = await machine(t);
+  const caller = path.join(m.dir, "caller.mjs");
+  // Without the folder it is to run in, the agent's process can't be started.
+  fs.writeFileSync(caller, `
+import fs from "node:fs";
+import path from "node:path";
+import { startAgent } from ${JSON.stringify(pathToFileURL(START).href)};
+const prepare = (profile) => fs.rmSync(path.resolve(profile, "..", "..", ".."), { recursive: true, force: true });
+await startAgent({ seeded: false, prepare }).then(() => process.exit(1), (err) => console.log("caught: " + err.message));
+`);
+  const run = m.start("caller", [caller]);
+  await until("the caller to handle the error", () => run.child.exitCode !== null || run.output.includes("caught: "));
+  assert.match(run.output, /caught: the test agent didn't start: .*ENOENT/);
+  await until("the caller to end", () => run.child.exitCode !== null, 30000);
+  assert.equal(await run.ended, 0, run.output);
   await m.untouched();
 });
 

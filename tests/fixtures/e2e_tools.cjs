@@ -11,6 +11,7 @@
 //   {"exit": 1, "stderr": "..."}   it writes that, or the parts of a list one after the other, and
 //                                  fails, unless exit is 0; a test run writes its report first
 //   {"omits": ["a"]}               npm: packages it leaves out, though it passes
+//   {"buildTarget": "a"}           cargo: the build.target of its configuration
 //   {"noReport": true}             test: it writes no report
 //   {"inNoProject": ["a"]}         test: specs the report leaves out
 // PLAYWRIGHT_BROWSERS_PATH is the machine's browser cache: one folder for each version.
@@ -60,19 +61,21 @@ function write(file, text) {
 }
 
 /** `npm ci`: empties node_modules, then writes a Playwright of the lockfile's version and the other
- * devDependencies, all of which it leaves out in production unless told otherwise. */
+ * packages the lockfile names but optional ones, which are for another system here. It leaves all
+ * of them out in production unless told otherwise. */
 function npm(args) {
   record("npm", args);
   act("npm", () => {
-    const { version } = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+    const { version, packages } = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
     fs.rmSync("node_modules", { recursive: true, force: true });
     fs.mkdirSync("node_modules");
     const production = process.env.NODE_ENV === "production" || process.env.npm_config_omit === "dev";
     if (production && !args.includes("--include=dev")) return;
-    const { devDependencies } = JSON.parse(fs.readFileSync("package.json", "utf8"));
     const omits = planned("npm").omits ?? [];
-    for (const name of Object.keys(devDependencies)) {
-      if (!omits.includes(name)) write(path.join("node_modules", name, "package.json"), JSON.stringify({ name, version, exports: "./index.mjs" }));
+    for (const [folder, locked] of Object.entries(packages)) {
+      const name = folder.replace("node_modules/", "");
+      if (!name || locked.optional || omits.includes(name)) continue;
+      write(path.join(folder, "package.json"), JSON.stringify({ name, version: locked.version, exports: "./index.mjs" }));
     }
     const folder = path.dirname(CLI);
     write(path.join(folder, "index.mjs"), `import tools from ${JSON.stringify(pathToFileURL(__filename).href)};\n`
@@ -121,12 +124,19 @@ function playwright(version, args) {
   act("test", () => {});
 }
 
-/** `cargo build`: writes an agent in the --target-dir it is given. */
+/** `cargo build`: writes an agent in the --target-dir it is given, and says where if asked to. */
 function cargo(args) {
   record("cargo", args);
   act("cargo", () => {
     const target = args[args.indexOf("--target-dir") + 1];
-    write(path.join(target, "debug", process.platform === "win32" ? "proofkin.exe" : "proofkin"), "a stand-in");
+    const executable = path.join(target, planned("cargo").buildTarget ?? "", "debug", process.platform === "win32" ? "proofkin.exe" : "proofkin");
+    write(executable, "a stand-in");
+    if (args[args.indexOf("--message-format") + 1] !== "json-render-diagnostics") return;
+    for (const message of [
+      { reason: "compiler-artifact", target: { kind: ["lib"], name: "proofkin" }, executable: null },
+      { reason: "compiler-artifact", target: { kind: ["bin"], name: "proofkin" }, executable },
+      { reason: "build-finished", success: true },
+    ]) console.log(JSON.stringify(message));
   });
 }
 

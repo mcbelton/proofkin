@@ -41,7 +41,16 @@ const npmFolder = path.join(tmp, "npm-bin");
 write(path.join(npmFolder, windows ? "npm.cmd" : "npm"), "");
 write(path.join(npmFolder, "node_modules", "npm", "bin", "npm-cli.js"), "");
 
-const lockfile = (version) => `${JSON.stringify({ name: "stand-in", version })}\n`;
+/** Two direct packages, one that the first needs, and one for another system. */
+const lockfile = (version) => `${JSON.stringify({
+  name: "stand-in",
+  version,
+  packages: {
+    "": { name: "stand-in" },
+    ...Object.fromEntries(["@axe-core/playwright", "@playwright/test", "axe-core"].map((name) => [`node_modules/${name}`, { version }])),
+    "node_modules/fsevents": { version, optional: true },
+  },
+})}\n`;
 const load = (root) => import(pathToFileURL(path.join(root, "scripts", "e2e-changed.mjs")).href);
 
 /** The repository the worktrees are of, made once. */
@@ -347,7 +356,7 @@ test("the packages are installed where npm leaves out devDependencies, and again
   const tree = await worktree(PLAN_CARD);
   const production = { NODE_ENV: "production", npm_config_omit: "dev" };
   const without = await check(tree, { env: production, plan: { npm: { omits: ["@axe-core/playwright"] } } });
-  assertMachine(without, /npm ci passed without installing @axe-core\/playwright\./);
+  assertMachine(without, /npm ci passed without installing @axe-core\/playwright as the lockfile has it\./);
   assert.deepEqual(without.tools, ["npm"]);
   // That install isn't taken for a whole one.
   const whole = await check(tree, { env: production });
@@ -355,6 +364,30 @@ test("the packages are installed where npm leaves out devDependencies, and again
   assert.deepEqual(whole.tools, COLD);
   fs.rmSync(path.join(tree.e2e, "node_modules", "@axe-core"), { recursive: true });
   assert.deepEqual((await check(tree)).tools, ["npm", ...WARM]);
+});
+
+test("a package that another one needs is installed again when it is missing or of another version", async () => {
+  const tree = await worktree(PLAN_CARD);
+  assertMachine(await check(tree, { plan: { npm: { omits: ["axe-core"] } } }), /npm ci passed without installing axe-core as /);
+  assert.deepEqual((await check(tree)).tools, COLD);
+  assert.deepEqual((await check(tree)).tools, WARM);
+  const needed = path.join(tree.e2e, "node_modules", "axe-core");
+  fs.rmSync(needed, { recursive: true });
+  assert.deepEqual((await check(tree)).tools, ["npm", ...WARM]);
+  write(path.join(needed, "package.json"), JSON.stringify({ name: "axe-core", version: "0.9.0" }));
+  assert.deepEqual((await check(tree)).tools, ["npm", ...WARM]);
+  assert.deepEqual((await check(tree)).tools, WARM);
+});
+
+test("the specs get the agent Cargo built where its configuration sets another build.target", async () => {
+  const tree = await worktree(PLAN_CARD);
+  const program = windows ? "proofkin.exe" : "proofkin";
+  // An older build's is still in the usual place.
+  write(path.join(tree.root, "target", "debug", program), "older");
+  const result = await check(tree, { plan: { cargo: { buildTarget: "another-target" } } });
+  assert.equal(result.code, 0, result.failed);
+  const { env: given } = result.of("test");
+  assert.equal(given.PROOFKIN_BIN, path.join(tree.root, "target", "another-target", "debug", program));
 });
 
 test("two worktrees at once share a machine's Chromium and each build and run their own agent", async () => {
@@ -367,7 +400,7 @@ test("two worktrees at once share a machine's Chromium and each build and run th
   [first, second].forEach((tree, index) => {
     const target = path.join(tree.root, "target");
     const cargo = results[index].of("cargo");
-    assert.deepEqual(cargo.args, ["build", "--locked", "--features", "test-peers", "--target-dir", target]);
+    assert.deepEqual(cargo.args, ["build", "--locked", "--features", "test-peers", "--target-dir", target, "--message-format", "json-render-diagnostics"]);
     assert.equal(cargo.env.CARGO_BUILD_TARGET, undefined);
     const agent = results[index].of("test").env.PROOFKIN_BIN;
     assert.equal(agent, path.join(target, "debug", windows ? "proofkin.exe" : "proofkin"));
@@ -518,6 +551,18 @@ test("the check ends with Playwright's own status, and passes only with a report
   result = await check(tree, { plan: { test: { inNoProject: ["streams.spec.mjs"] } } });
   assert.equal(result.code, 2);
   assert.match(result.failed, /No project of e2e\/playwright\.config\.mjs runs streams\.spec\.mjs:/);
+});
+
+test("a spec that no project runs isn't taken for one of its name in another folder", async () => {
+  const tree = await worktree({ [specFile("page-scroll.spec.mjs")]: "// edited\n", [specFile("nested/page-scroll.spec.mjs")]: "// edited\n" });
+  const both = await check(tree);
+  assert.equal(both.code, 0, both.failed);
+  assert.deepEqual(both.ran, ["nested/page-scroll.spec.mjs", "page-scroll.spec.mjs"]);
+  for (const spec of both.ran) {
+    const result = await check(tree, { plan: { test: { inNoProject: [spec] } } });
+    assert.equal(result.code, 2);
+    assert.ok(result.failed.includes(`playwright.config.mjs runs ${spec}: `), result.failed);
+  }
 });
 
 test("the JSON report goes where the worker asks, and else where the config puts it", async () => {
@@ -699,6 +744,7 @@ test("nothing the command writes has a proxy's password, whichever tool wrote it
     const all = `${done.stdout}${done.stderr}`;
     assert.match(all, /proxy=http:\/\/proxy\.example:8080\nProxy-Authorization: Basic \*\*\*\nlogin \*\*\* or \*\*\* refused/, tool);
     assert.doesNotMatch(all, /sec|ret@|hidden|c2VjcmV0/, tool);
+    assert.doesNotMatch(all, /compiler-artifact/, tool);
   }
 });
 });
