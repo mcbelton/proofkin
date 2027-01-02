@@ -29,7 +29,8 @@
 // - `standin-rows`: a change to one stand-in message draws its row in Messages alone, the others
 //   and the focus untouched, as does a newer message coming first;
 // - `task-cards`: a Tasks card a live update keeps is drawn again as the clock it shows moves
-//   on: each minute while a peer reviews its pull request, and every card on a new day;
+//   on: each minute while a peer reviews its pull request, and every card on a new day; and a
+//   plan's as the merge order of any project of its family changes;
 // - `tasks-place`: whatever an update brings, a reader in the middle of 60 plans keeps the card in
 //   view at its height, the focus, and the elements of every card that says the same (#5173).
 "use strict";
@@ -721,6 +722,24 @@ function taskCardsCases() {
   sandbox.state.tasks = [...stopped, building("done")];
   sandbox.renderTasks({ rows: true });
   assert.deepEqual(continued(10), ["Continued in plan 40 · done"], "the card says the plan it goes on in ended");
+
+  // A plan of project web resumed by one of project shop: the card says each project's merge order,
+  // and says it again as the resumed run's project, not the first, changes its own.
+  const repos = (...slugs) => slugs.map((repo) => ({ repo }));
+  const opens = (id, plan, project, repo, more) => task(id, "failed", {
+    plan, step: `pr${id}`, pull_request: { title: "x" }, shape: { project, repo, repo_host: "github.com" }, finished_ms: NOW, ...more,
+  });
+  const order = (id) => planCard(id).querySelectorAll(".plan-pull-repos")
+    .map((list) => list.children.map((li) => li.children[0].textContent).join(" "));
+  const web = { name: "web", repos: repos("o/a", "o/b") };
+  sandbox.state.projects = [web, { name: "shop", repos: repos("o/c", "o/d") }];
+  sandbox.state.tasks = [opens(51, 50, "web", "o/a", { run: "r50" }), opens(52, 50, "web", "o/b", { run: "r50" }),
+    opens(61, 60, "shop", "o/c", { run: "r60", resumes: "r50" }), opens(62, 60, "shop", "o/d", { run: "r60", resumes: "r50" })];
+  sandbox.renderTasks();
+  assert.deepEqual(order(50), ["o/a o/b", "o/c o/d"]);
+  sandbox.state.projects = [web, { name: "shop", repos: repos("o/d", "o/c") }];
+  sandbox.renderTasks({ rows: true });
+  assert.deepEqual(order(50), ["o/a o/b", "o/d o/c"], "the card says the resumed run's project's new order");
 
   // A failed step a queued resume follows waits on no one; once its retry is cancelled in place
   // (the same task object), its family needs its owner, drawn whole.

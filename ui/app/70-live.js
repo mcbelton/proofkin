@@ -150,6 +150,8 @@ function liveRelease(part = null) {
   }
   if (parts.has("tasks")) {
     requestRedraw("tasks", { rows: true });
+    // A peer's card says which steps are on it.
+    requestRedraw("peers");
     syncAskTurns();
     liveHeard("tasks");
   }
@@ -265,16 +267,21 @@ function stateNotice(msg) {
 /** The feed once the agent's newest page of it, `items`, is in; `head` is the cursor to those
  * before them, null when that page is the whole feed. Answers the `feed`, the cursor to what is
  * before it (`next`), and the `count` of its items that are new, changed or gone. With news it is
- * that page. Else the page keeps what it has, the earlier items it read and its own cursor too,
- * but for what the agent dropped: an item from that page's first on that isn't in it, any not in
- * the whole feed, and the refusals of the peers `ignored`, however early. */
+ * that page, and the earlier items the page read aren't counted as gone. Else the page keeps what
+ * it has, those items and its own cursor too, but for what the agent dropped: an item from that
+ * page's first on that isn't in it, any not in the whole feed, and the refusals of the peers
+ * `ignored`, however early. */
 function feedNews(items, head, ignored = state.ignored) {
-  const fresh = liveChanges(state.feed, items, false);
-  if (fresh) return { feed: items, next: head, count: fresh };
   const had = state.feed ?? [];
   const first = items?.[0]?.id;
   const ids = new Set((items ?? []).map((item) => item.id));
-  const from = head === null ? 0 : had.findIndex((item) => item.id === first);
+  // Where the agent's page starts in what the page has: -1 if they share no item.
+  const from = head === null ? 0 : had.findIndex((item) => ids.has(item.id));
+  const fresh = liveChanges(had, items, false);
+  if (fresh) {
+    const gone = from < 0 ? 0 : had.slice(from).filter((item) => !ids.has(item.id)).length;
+    return { feed: items, next: head, count: fresh + gone };
+  }
   const feed = had.filter((item, i) => (i < from || ids.has(item.id)) && !ignored?.includes(item.peer));
   const earlier = head !== null && feed[0]?.id !== first;
   return { feed, next: earlier ? state.feedNext ?? null : head, count: had.length - feed.length };
@@ -367,6 +374,7 @@ async function loadState({ named = false } = {}) {
     const changed = (...names) => first || names.some((name) => parts.has(name));
     const onCards = peersOnCards();
     const onSome = peersOnSomeCards();
+    const startSaid = getStartedSays();
     const counts = JSON.stringify(state.inboxCounts);
     const runLists = changed("runLinks", "autoResumes", "runSuperseded", "savedRuns");
     const peersChanged = changed("peers", "trusted", "squads", "ignored", "projects", "peerNames", "builtinChecks");
@@ -408,8 +416,10 @@ async function loadState({ named = false } = {}) {
       renderPlanDraftModels();
     }
     if (delayedRefresh) showStreamDelayed();
+    // A peer's card says this agent's name and machine, and the steps on that peer, too. Drawing
+    // the peers draws the composer's choices.
+    if (peersChanged || changed("me") || (!paused && ids.length)) requestRedraw("peers");
     if (peersChanged) {
-      requestRedraw("peers");
       // What else the peers' event draws again.
       if (!first) {
         renderMeAvatar();
@@ -420,11 +430,11 @@ async function loadState({ named = false } = {}) {
       }
       if (typeof renderProjects === "function") renderProjects();
     }
-    // Drawing the peers draws the composer's choices too.
-    if (!first && changed("me") && !peersChanged) renderTaskOptions();
     if (changed("me", "peers", "trusted", "squads") && typeof startRender === "function") startRender();
+    if (!paused && (feedChanged || changed("trusted", "ignored", "peerNames"))) renderFeed();
+    // Paused too: they are no news of the feed's, so Resume doesn't draw them.
+    else getStartedRedraw(startSaid);
     if (!paused) {
-      if (feedChanged || changed("trusted", "ignored", "peerNames")) renderFeed();
       // What any card may say changed, or only some tasks did.
       if (runLists) requestRedraw("tasks");
       else if (ids.length) requestRedraw("tasks", { rows: true, ids });
@@ -993,15 +1003,19 @@ function applyEvent(msg) {
     }
   }
   else if (msg.type === "me") {
+    const startSaid = getStartedSays();
     state.me = msg.me;
     renderMe();
     renderTaskOptions();
     renderPlanDraftModels();
     redrawChats();
+    requestRedraw("peers");
+    getStartedRedraw(startSaid);
   }
   else if (msg.type === "peers") {
     const onCards = peersOnCards();
     const onSome = peersOnSomeCards();
+    const startSaid = getStartedSays();
     state.peers = msg.peers;
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
@@ -1023,6 +1037,7 @@ function applyEvent(msg) {
     if (typeof startRender === "function") startRender();
     // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
     renderPlansDialog();
+    getStartedRedraw(startSaid);
     if (peersOnCards() !== onCards) requestRedraw("tasks");
     else if (peersOnSomeCards() !== onSome) requestRedraw("tasks", { rows: true });
   }

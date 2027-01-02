@@ -11055,7 +11055,8 @@ fn a_changed_standin_message_redraws_only_its_own_row() {
 
 /// Issue #3184: a Tasks card a live update keeps, as its tasks didn't change, is drawn again
 /// once the clock it shows moves on: each minute while a peer reviews its pull request (its
-/// "reviewing, N min" line), and on a new day for every card, its times read anew.
+/// "reviewing, N min" line), and on a new day for every card, its times read anew. A plan's card
+/// is too once the merge order of any project of its family changes (#5173).
 #[test]
 fn a_kept_task_card_is_drawn_again_as_the_clock_it_shows_moves_on() {
     redraws_cases("task-cards");

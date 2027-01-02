@@ -46,6 +46,18 @@ function getStartedNode() {
     }, "Hide"));
 }
 
+/** What getStartedNode says of this agent's linked repositories and its projects, as a string to
+ * compare: the feed is drawn again once it changes (getStartedRedraw). */
+function getStartedSays() {
+  const noCi = (state.me?.shares ?? []).find((s) => s.no_ci);
+  return JSON.stringify([noCi ? [noCi.name, noCi.pull_requests, noCi.merge_without_ci] : null, (state.projects ?? []).length > 0]);
+}
+
+/** Draws the first steps again, while they show, if they no longer say what they `said`. */
+function getStartedRedraw(said) {
+  if (getStartedSays() !== said && $("#feed .get-started")) renderFeed();
+}
+
 function copyTicket() {
   if (!state.me) return;
   copy(state.me.ticket, "Ticket");
@@ -3858,14 +3870,14 @@ function taskCardClock(steps) {
 
 /** What a card of `steps` shows that its tasks don't say: the hold on every merge
  * (state.mergeFreeze), which only a pull request step that hasn't ended says; a step's place in
- * its peer's queue; the peers that refused its model; and the order its project's pull requests
- * merge in. */
+ * its peer's queue; the peers that refused its model; and the order the pull requests merge in
+ * of each project its plans are of: a family's runs may be of several. */
 function taskCardSetting(steps) {
   const held = steps.some((s) => s.pull_request && !s.finished_ms) ? state.mergeFreeze ?? null : null;
   const spots = typeof stepInLine === "function" ? steps.map((s) => stepInLine(s, state.peers)).filter(Boolean) : [];
-  const project = steps.find((s) => s.pull_request && s.shape?.project)?.shape.project;
-  const order = project ? (state.projects ?? []).find((p) => p.name === project)?.repos ?? null : null;
-  return JSON.stringify([held, spots, steps.flatMap((s) => stepModelSkips(s)), order]);
+  const projects = new Set(steps.filter((s) => s.pull_request && s.shape?.project).map((s) => s.shape.project));
+  const orders = [...projects].map((name) => (state.projects ?? []).find((p) => p.name === name)?.repos ?? null);
+  return JSON.stringify([held, spots, steps.flatMap((s) => stepModelSkips(s)), orders]);
 }
 
 /** What plan `root`'s card says of the runs that its family builds on or that build on it, and

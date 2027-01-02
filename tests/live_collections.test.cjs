@@ -159,7 +159,8 @@ async function stateCases() {
   };
   // All that shows the peers, as their own event draws it.
   const peersDraw = ["peers", "redrawChats", "renderMeAvatar", "renderPlansDialog", "renderProjects", "renderSquads", "renderWorkers"];
-  const meDraws = ["redrawChats", "renderMe", "renderTaskOptions"];
+  // The peers' cards say this agent's name and machine; drawn, they draw the composer's choices.
+  const meDraws = ["peers", "redrawChats", "renderMe"];
   const problems = [];
   const check = (got, want, what) => {
     if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
@@ -178,7 +179,7 @@ async function stateCases() {
     "a notice that names the approvals draws");
   check(await event(["releases"], { releases: [{ folder: "app" }] }), ["needs-you"], "a notice that names the releases draws");
   const first = sandbox.state.tasks[0];
-  check(await event([], {}, [t(1, "a"), t(2, "b"), t(3, "a")]), ["tasks 2,3"], "a notice of tasks draws");
+  check(await event([], {}, [t(1, "a"), t(2, "b"), t(3, "a")]), ["peers", "tasks 2,3"], "a notice of tasks, which the peers' cards say too, draws");
   check(sandbox.state.tasks[0] === first, true, "a task that says the same stays the same object");
   check(await event(["me"], { me: { name: "boss" } }, [t(1, "a"), t(3, "a")]), [...meDraws, "tasks 2"], "a part and a task that went, together, draw");
   check(await event(["run_links"], { run_links: [{ id: "r1" }] }), ["tasks whole"], "what every card may show changed: draws");
@@ -229,6 +230,19 @@ async function stateCases() {
   sandbox.live().paused = false;
   sandbox.liveRelease();
   check([drawn, feed()], [["renderFeed"], [[5], "c5"]], "on Resume the feed has it");
+  // Paused, items that came and went in one state all count, but for the earlier ones before its page.
+  const waiting = async (had, next, items) => {
+    has(null, had.map((id) => item(id)));
+    sandbox.live().paused = true;
+    await page(next, items.map((id) => item(id)));
+    const count = sandbox.liveWaiting("feed");
+    sandbox.live().paused = false;
+    sandbox.liveRelease();
+    return [count, ids(sandbox.state.feed)];
+  };
+  check(await waiting([4, 5], null, [5, 6]), [2, [5, 6]], "an item gone from the whole feed and a new one wait as");
+  check(await waiting([3, 4, 5, 6], "c4", [4, 6, 7]), [2, [4, 6, 7]], "with an earlier item read, one gone from the newest page and a new one wait as");
+  check(await waiting([3, 4], "c7", [7, 8]), [2, [7, 8]], "a newest page past all the page has waits as");
   // Two notices at once, each with its own part: one draw of the tasks that changed, the latest of both.
   drawn.length = 0;
   Object.assign(states.own, { releases: [{ folder: "web" }] });
@@ -238,7 +252,7 @@ async function stateCases() {
   sandbox.applyEvent(one);
   sandbox.applyEvent(two);
   await settle();
-  check([...drawn].sort(), ["needs-you", ...meDraws, "tasks 1,3"], "two notices at once draw");
+  check([...drawn].sort(), ["needs-you", ...meDraws, "tasks 1,3"].sort(), "two notices at once draw");
   check(plain(sandbox.state.tasks.map((x) => x.progress.text)), ["b", "c"], "and the page has the latest of both");
   // Paused, the run lists wait for Resume, which reads them.
   sandbox.live().paused = true;
@@ -247,6 +261,35 @@ async function stateCases() {
   sandbox.live().paused = false;
   sandbox.liveRelease();
   check(asked, ["liveRuns"], "on Resume the runs are read");
+  // Paused, the peers' cards keep the steps they say until Resume brings the tasks.
+  sandbox.live().paused = true;
+  check(await event([], {}, [t(1, "b")]), [], "paused, a task that went draws");
+  drawn.length = 0;
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  check([...drawn].sort(), ["peers", "tasks ?"], "on Resume the tasks and the peers' cards draw");
+  // Get started, while it shows, says whether a linked repository has CI and whether there is a project.
+  const feedList = document.createElement("div");
+  feedList.setAttribute("id", "feed");
+  const start = document.createElement("section");
+  start.setAttribute("class", "get-started");
+  feedList.append(start);
+  body.append(feedList);
+  const noCi = (more = {}) => ({ me: { name: "boss", shares: [{ name: "app", no_ci: true, pull_requests: true, ...more }] } });
+  const drawsStart = async (...args) => (await event(...args)).includes("renderFeed");
+  check(await drawsStart(["me"], noCi()), true, "a linked repository without CI draws Get started");
+  check(await drawsStart(["me"], { me: { ...states.own.me, paused: true } }), false, "what it doesn't say of this agent draws it");
+  check(await drawsStart(["projects"], { projects: [{ name: "shop", repos: [] }] }), true, "the first project draws it");
+  sandbox.live().paused = true;
+  check(await drawsStart(["me"], noCi({ merge_without_ci: true })), true, "paused, merging on checks draws it");
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  drawn.length = 0;
+  sandbox.applyEvent({ type: "me", me: noCi().me });
+  check(drawn.includes("renderFeed") && drawn.includes("peers"), true, "this agent's own event draws it and the peers' cards");
+  await event(["me"], noCi());
+  feedList.remove();
+  check(await drawsStart(["me"], { me: { name: "boss" } }), false, "once it doesn't show, it draws the feed");
   // A read of everything still under way when a notice names its parts: the rest is read all the same.
   const whole = sandbox.loadState();
   await event(["me"],   { me: { name: "boss" } });
