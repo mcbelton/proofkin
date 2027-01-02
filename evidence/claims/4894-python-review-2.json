@@ -1,0 +1,48 @@
+{
+  "claims": [
+    {
+      "id": "PYTHON-GRANT-ONCE-4894",
+      "area": "sandbox",
+      "claim": "The `PATH` of the shell that checks the tools, its sandbox and the Python it is checked for go by one look at what may be granted, from before its CLI started: a Python that comes to be granted, or no longer is, meanwhile is neither credited nor rejected for it (issue #4894).",
+      "tests": [
+        "lib::llm::copilot::step_shell::a_shells_path_sandbox_and_python_go_by_what_was_granted_as_its_cli_started"
+      ]
+    },
+    {
+      "id": "PYTHON-SERVERS-SESSION-4894",
+      "area": "sandbox",
+      "claim": "A session's request to the Copilot CLI gives each MCP server of its task, the checks tool among them, the machine's own PATH and PYTHONHOME, except a variable that the server sets itself (issue #4894).",
+      "tests": [
+        "lib::llm::copilot::a_session_has_the_cli_start_each_mcp_server_with_the_machines_python"
+      ]
+    },
+    {
+      "id": "PYTHON-CHECK-SAME-4894",
+      "area": "sandbox",
+      "claim": "What a check of the tools saw of a Python is kept only for the program it asked: of one replaced meanwhile nothing is kept, and it is checked again. Python is OK only when `python` and `python3` run the same installation as the one granted, not just one of its version, and an apostrophe or a `$` in its folder's name doesn't keep it from being asked. One the machine has that isn't OK, also as `python3` doesn't run it, is checked again later (issue #4894).",
+      "tests": [
+        "lib::tool_check::a_python_replaced_while_a_check_asks_it_is_judged_by_another_check",
+        "lib::tool_check::python_is_ok_only_when_python3_runs_it_too",
+        "lib::agent::tool_reports::a_python_that_gave_a_check_no_answer_is_checked_again_later",
+        {"test": "lib::tool_check::the_shell_check_lets_the_very_python_say_its_version_whatever_its_folder_is_named", "os": "windows"}
+      ]
+    },
+    {
+      "id": "PYTHON-HANGS-ALONE-4894",
+      "area": "sandbox",
+      "claim": "Where the machine's only Python for all users hangs in the sandbox, Proofkin brings its copy while the worker runs, as for one that doesn't start there, and uses it first (issue #4894).",
+      "tests": [
+        "lib::workers::tools::a_python_that_wont_start_in_the_sandbox_is_replaced_while_the_worker_runs"
+      ]
+    },
+    {
+      "id": "PYTHON-FOLDERS-4894",
+      "area": "security",
+      "claim": "A model's shell gets neither Proofkin's copy of Python nor a `python3` from a folder with a home folder's credential store at its top. A python3.exe beside Python that leads to another folder isn't the same program, whatever it holds (issue #4894).",
+      "tests": [
+        "lib::llm::policy::tools::a_python_whose_folder_has_a_credential_store_gives_way_to_the_next",
+        "lib::llm::policy::tools::a_python3_beside_python_counts_only_if_it_is_the_same_program"
+      ]
+    }
+  ]
+}

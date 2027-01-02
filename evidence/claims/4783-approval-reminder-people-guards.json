@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-REMINDER-PEOPLE-API-OWNER-4783",
+      "area": "web-ui",
+      "claim": "Through the web UI's API, stopping a reminder and listing, saving or removing who a code owner is are refused without the page's session, from a page opened through another address and for a digital worker. A refusal saves nothing and asks Work IQ nothing. Tested with the Work IQ fake.",
+      "tests": [
+        "ui::only_the_owner_at_this_machine_can_stop_reminders_or_read_or_change_code_owners"
+      ]
+    },
+    {
+      "id": "APPROVAL-MESSAGES-ON-NEEDS-A-WAY-4783",
+      "area": "web-ui",
+      "claim": "Through the web UI's API, a repository's messages to code owners can't be turned on with neither a Teams channel nor mail: the refusal names the channel field, what was saved stays as it was and Work IQ isn't asked. Tested with the Work IQ fake.",
+      "tests": [
+        "ui::turning_on_messages_to_code_owners_requires_a_teams_channel_or_mail"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-PEOPLE-CLI-OWNER-4783",
+      "area": "cli",
+      "claim": "proofkin repo notify shows a repository's reminder and working hours and where each value comes from. Without a terminal it refuses to change the reminder and to set or remove people, whether messages are off or on. In a model's step and for a digital worker it refuses to list people too. A refusal saves nothing. Tested with the Work IQ fake.",
+      "tests": [
+        "ui::repo_notify_shows_reminders_but_cannot_change_them_or_people_without_a_terminal",
+        "ui::repo_notify_people_refuses_a_models_step_and_a_digital_worker"
+      ]
+    }
+  ]
+}

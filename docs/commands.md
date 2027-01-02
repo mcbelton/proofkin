@@ -73,12 +73,15 @@ In terminal 2, once `+ worker` appears:
 | `proofkin release auto on --repo OWNER/REPO --workflow NAME --profile P` | Turn the release flow on, waiting for the workflow `NAME` to pass on the bump's merge commit. Repeat `--workflow` for each; without it, the release waits for the workflows the branch's protection requires. Other options: [Releases](releases.md#turning-it-on) |
 | `proofkin release auto on --repo OWNER/REPO --allow-protected --profile P` | Allow the [release flow](releases.md#releasing-a-protected-repository) for a protected repository such as `mcbelton/proofkin`, on this boss only: it then tags, publishes and deploys its releases. Only the owner at this machine can use it, in a terminal, and the profile's GitHub account needs the `admin` or `maintain` role there, checked again before each tag and publication. `proofkin release auto off --repo OWNER/REPO --profile P` removes it before the boss's next write. Other options: [Releases](releases.md#turning-it-on) |
 | `proofkin release notes set --repo OWNER/REPO --version vX.Y.Z --file notes.md --profile P` | Keep a file's text on this boss as the [notes of that version](releases.md#preparing-the-notes): its automatic release publishes them as written, then lists the merged pull requests they don't name. `show` and `clear`, with the same `--repo` and `--version`, print and remove them. Only the owner at this machine can set or clear them |
-| `proofkin repo notify --repo R --profile P` | Show repository `R`'s [messages to code owners](work-iq.md#messages-to-code-owners) in Teams: each value, where it comes from, what limits it and the last messages. `--project NAME` instead of `--repo` takes each of a project's repositories (not with `test`), and `--json` prints JSON |
-| `proofkin repo notify on\|set [--channel TEAM/CHANNEL] [--mention-channel on\|off] --repo R --profile P` | At a terminal: turn them on, once you typed yes to where and as whom they are posted and who sees them (`on`), or change only the values you give, asking the same when messages that are on would reach more (`set`). Once on, the boss posts one message when a `pr` step waits only for someone else's approval ([when](pull-request-steps.md#when-a-message-is-sent)); `tell=off` on the step stops it for that pull request |
-| `proofkin repo notify off --repo R --profile P` | Turn them off, keeping the channel |
-| `proofkin repo notify reset on\|channel\|mention-channel --repo R --profile P` | At a terminal: give one value its default again |
-| `proofkin repo notify test [--channel TEAM/CHANNEL] [--mention-channel on\|off] --repo R --profile P` | Mail a made-up message to yourself alone, with these values, without saving them |
-| `proofkin repo notify ask URL [URL…] [--send] [--json] --profile P` | Show the message that [asks for the approval](work-iq.md#ask-for-approval-of-any-open-pull-request) of up to 10 open pull requests of one repository, also ones Proofkin didn't open and while its messages are off (it needs a channel): what isn't ready, whom it asks, where and its exact text. With `--send`, at a terminal: post exactly that once you typed yes. The pull requests are only read |
+| `proofkin repo notify --repo R --profile P` | Show repository `R`'s [messages to code owners](work-iq.md#messages-to-code-owners) in Teams and by mail: each value, where it comes from, what limits it and the last messages. `--project NAME` instead of `--repo` takes each of a project's repositories (not with `test`), and `--json` prints JSON |
+| `proofkin repo notify on\|set [--channel TEAM/CHANNEL] [--mention-channel on\|off] [--mail on\|off] [--remind 8h\|off] [--working-hours "DAYS FROM-TO [ZONE]"] --repo R --profile P` | At a terminal: turn them on, once you typed yes to where and as whom they are posted and who sees them (`on`), or change only the values you give, asking the same when messages that are on would reach more (`set`). `--mail on` also sends them [by mail](work-iq.md#by-mail-to-who-can-approve) to those who can approve and whom you confirmed; without a channel, only by mail. Once on, the boss posts one message when a `pr` step waits only for someone else's approval ([when](pull-request-steps.md#when-a-message-is-sent)); `tell=off` on the step stops it for that pull request. `--remind` has [one reminder](pull-request-steps.md#the-reminder) follow after 1 to 40 working hours (`off` unless set), and `--working-hours` says which those are, such as `"mon-thu 08:00-16:30 Europe/Berlin"` (Monday to Friday, 9 to 17 in the boss's time zone unless set) |
+| `proofkin repo notify off --repo R --profile P` | Turn them off, keeping the other values |
+| `proofkin repo notify reset on\|channel\|mention-channel\|mail\|remind\|working-hours --repo R --profile P` | At a terminal: give one value its default again |
+| `proofkin repo notify test [--channel TEAM/CHANNEL] [--mention-channel on\|off] [--mail on\|off] --repo R --profile P` | Mail a made-up message to yourself alone, with these values, without saving them |
+| `proofkin repo notify ask URL [URL…] [--send] [--json] --profile P` | Show the message that [asks for the approval](work-iq.md#ask-for-approval-of-any-open-pull-request) of up to 10 open pull requests of one repository, also ones Proofkin didn't open and while its messages are off (it needs a channel, or mail on): what isn't ready, whom it asks, where, who gets a mail and its exact text. With `--send`, at a terminal: post exactly that once you typed yes. The pull requests are only read |
+| `proofkin repo notify people list [--repo R] [--json] --profile P` | Show [who you confirmed code owners are](work-iq.md#who-a-code-owner-is), and with `--repo`, how many people in its `CODEOWNERS` are confirmed and which have no address. Refused in a model's step, as it shows addresses |
+| `proofkin repo notify people set LOGIN [--host H] --name N [--mail A] [--json] --profile P` | At a terminal: save who a login on a host (github.com by default) is, once you typed yes to whom your organization's directory has with that address. Messages in Teams then mention them, and go to them by mail where that is on; without `--mail`, they only name them |
+| `proofkin repo notify people remove LOGIN [--host H] [--json] --profile P` | At a terminal: remove them and delete their address, also from the change history |
 | `/squads` | List your squads (the built-in `#any`, every peer on your allowlist, first) and which members are online |
 | `/runs` | List saved evidence runs ([EDD with agents](evidence-driven-development.md)) |
 | `/approvals` | Show approval requests waiting for you |
@@ -325,7 +328,8 @@ Every call to [Work IQ](work-iq.md) (Microsoft 365 work context), whether it is 
 failed or refused, is one line in the profile's `workiq-audit.jsonl`: time, tool, purpose (a
 step of a run with the run id, a knowledge import, a gateway task, `doctor`, a command, a
 chat question (`chat-ask`), a chat answer's card (`chat-action`: the read of its item, or its
-change), a search for people from Chat (`people-search`), a sign-off's `notice`, with its run
+change), a search for people from Chat (`people-search`), a check of someone a mail to code owners
+goes to (`people-check`), a sign-off's `notice`, with its run
 and step when it has them, a test of the
 [messages to code owners](work-iq.md#messages-to-code-owners) (`approval-message`), the
 `stand-in`, or the [Inbox](inbox.md)'s `inbox`),
@@ -342,7 +346,8 @@ sent: it fails saying which budget is used up and how to raise it, and is record
 `refused` (refused calls don't count). Use comes from the log. The stand-in's calls (purpose
 `stand-in`, like its reads of your automatic replies) and the Inbox's (purpose `inbox`) have
 their own budget of 600 a day instead, searches for people (purpose `people-search`) have
-one of 100 a day, and `workiq usage` leaves them all out.
+one of 100 a day, checks of the people a mail to code owners goes to (purpose `people-check`)
+have one of 500 a day, and `workiq usage` leaves them all out.
 
 ```text
 > proofkin workiq usage --profile alice
@@ -507,22 +512,23 @@ that helps. For example:
   Tools a model's shell needs, as they answer in its sandbox:
   OK   PowerShell 7           7.7.1 (brought by Proofkin, 256 MiB)
   OK   Node.js                24.18.0
+  OK   Python                 3.12.10
   OK   Git                    2.56.1.windows.1
   MISS Rust                   not found (only Rust work needs it): install Rust with rustup (https://rustup.rs)
 ```
 
 - **The tools:** Node.js, Git and Rust, and on Windows also PowerShell 7, which is the shell
-  itself, and MSVC and the Windows SDK for Rust work. A line gives the size of a copy Proofkin
-  brought; any other is the machine's own. Python and the tools a repository names for its own
+  itself, Python, and MSVC and the Windows SDK for Rust work. A line gives the size of a copy
+  Proofkin brought; any other is the machine's own. The tools a repository names for its own
   work aren't in these lines.
 - **The same report elsewhere.** A worker tells it to its boss: its **Details** on the Peers
   page show it, and the boss goes by it when it places a step: a Windows worker without
   PowerShell 7 isn't given a Copilot step with a shell
   ([lifecycle](lifecycle.md#a-windows-worker-and-its-shell)).
 - **Doctor installs nothing.** `proofkin doctor` only checks; on Windows `proofkin setup` brings
-  PowerShell 7 and Node.js when they are missing, and `proofkin setup --no-tools` only says so.
-- **Ready.** On Windows a missing PowerShell 7 or Git counts against doctor's **Ready.**; Node.js
-  and the Rust tools don't, as only their own work needs them. On Linux and macOS, where nothing
+  PowerShell 7, Node.js and Python when they are missing, and `proofkin setup --no-tools` only says so.
+- **Ready.** On Windows a missing PowerShell 7 or Git counts against doctor's **Ready.**; Node.js,
+  Python and the Rust tools don't, as only their own work needs them. On Linux and macOS, where nothing
   is brought, the lines don't change that verdict.
 - **What each `MISS` means** and what helps: [troubleshooting](troubleshooting.md#a-tool-a-models-shell-needs-is-missing).
 
@@ -809,7 +815,7 @@ language's benchmark harness) and the service running, if the test calls one.
 | `proofkin ui tunnel status\|setup\|start\|stop\|check\|replace\|remove [--yes] --profile <NAME>` | none | Through the running agent, as **Settings** › **Remote access** does: set up a private Dev Tunnel to the web UI and allow its host, host it as a supervised child process, check it end to end, replace one whose port the relay wedged, or remove it (replace and remove need `--yes`) ([Reach the web UI through a Dev Tunnel](web-ui.md#reach-the-web-ui-through-a-dev-tunnel)) |
 | `proofkin ui health --port <PORT>` | | Check that the web UI on this computer's port answers (exit 0, or 1 with why), sending no token: the container image's health check |
 | `proofkin github copilot-review on\|off --profile P` | `off` | Ask GitHub Copilot to review pull requests this profile's plans open and update, on any of its owner's own peers |
-| `--no-tools` | off | With `proofkin setup` on Windows: download neither PowerShell 7 nor Node.js, only say which this machine lacks ([install](install.md#the-tools-a-models-shell-needs-on-windows)). An agent's start goes by its [`bring_tools` setting](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools) |
+| `--no-tools` | off | With `proofkin setup` on Windows: download no PowerShell 7, Node.js or Python, only say which this machine lacks ([install](install.md#the-tools-a-models-shell-needs-on-windows)). An agent's start goes by its [`bring_tools` setting](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools) |
 
 Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|usage|caps|remove`,
 `proofkin invite`, `proofkin join`,
@@ -818,7 +824,7 @@ Subcommands: `proofkin auth login|status|logout`, `proofkin peers id|allow|list|
 `proofkin squad create|list|remove`, `proofkin runs list|show|verify|resume|stats`, `proofkin kb list|show|add|remove|search|learn`,
 `proofkin playbook list|explain|show`, `proofkin schedule add|list|pause|resume|remove`, `proofkin skill list|show|add|import|remove`, `proofkin agent list|show|add|remove`, `proofkin factory templates|new|match|list|show|edit|check|build|evaluate|report|init|delete`, `proofkin github login|grant|status|logout|copilot-review`, `proofkin models list|default|allow|effort`,
 `proofkin repo create|link|connect|show|list|sync|branches|pr|add-ci|unlink|lessons|deps|notify|merge-after-review`, `proofkin idea new|list|show|pause|resume|redo`, `proofkin start`, `proofkin network show|set|clear`, `proofkin tracker link|list|status|items|add|sync|unlink`, `proofkin release auto|pause|resume|notes|publish`, `proofkin monitor add|list|remove`, `proofkin ops report|incidents`, `proofkin spec check|init|import`, `proofkin design init|render`, `proofkin connect`, `proofkin ui hosts add|remove|list`, `proofkin ui github-app`, `proofkin ui github-users add|remove|list`, `proofkin ui tunnel status|setup|start|stop|check|replace|remove`, `proofkin ui health`, `proofkin audit`, `proofkin profile delete|set`, `proofkin setup [--registry <mirror>] [--no-tools]` (on Windows it first
-[downloads PowerShell 7 and Node.js](install.md#the-tools-a-models-shell-needs-on-windows) if the machine lacks them; `--no-tools` only says which are missing), `proofkin setup work-drive`. `PROOFKIN_HOME` moves the profiles folder
+[downloads PowerShell 7, Node.js and Python](install.md#the-tools-a-models-shell-needs-on-windows) if the machine lacks them; `--no-tools` only says which are missing), `proofkin setup work-drive`. `PROOFKIN_HOME` moves the profiles folder
 (and uses a separate credential store namespace). `PROOFKIN_WORK_DIR` moves the worktrees and
 clones of the profiles that set no [work folder](work-folder.md) of their own.
 `PROOFKIN_SCHEDULE_TICK_SECS` sets how

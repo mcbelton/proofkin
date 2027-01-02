@@ -90,7 +90,7 @@ pub(crate) struct Asked {
     pub(crate) prompt: String,
 }
 
-/// Where a request for a session has the CLI save long outputs.
+/// Where a request for a session has the CLI save long outputs, and what else it has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Saves {
     pub(crate) method: String,
@@ -100,6 +100,8 @@ pub(crate) struct Saves {
     pub(crate) made: bool,
     /// The sandbox of the session's shell; null if it has none.
     pub(crate) sandbox: Value,
+    /// Its MCP servers by name; null if it has none.
+    pub(crate) servers: Value,
 }
 
 /// GitHub, as the signed-in fake CLIs of one agent see it, with what they share: the sessions
@@ -275,6 +277,7 @@ impl GitHub {
                         made: folder.as_ref().is_some_and(|folder| folder.is_dir()),
                         folder,
                         sandbox: params["permissions"]["sandbox"].clone(),
+                        servers: params["mcp"]["servers"].clone(),
                     });
                     let effort = &params["inference"]["reasoningEffort"];
                     if seen.refuses_efforts && !effort.is_null() {
@@ -558,6 +561,8 @@ impl FakeCli {
             ),
             signed_out: AtomicBool::new(false),
             tools: Default::default(),
+            on_path: Vec::new(),
+            servers_env: Vec::new(),
             powershell: None,
             needs_powershell: false,
             _held: Vec::new(),

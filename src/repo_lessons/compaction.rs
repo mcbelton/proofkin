@@ -209,6 +209,12 @@ impl State {
         *self == Self::default()
     }
 
+    /// Whether a compaction may make room in skill `text`: not when it has no lessons, or the
+    /// last one left it so.
+    pub(super) fn can_compact(&self, text: &str) -> bool {
+        candidate(text) && (self.declined_at.is_some() || self.seen != digest(text))
+    }
+
     pub(super) fn observe(&mut self, text: &str) {
         if self.declined_at.is_none() {
             self.pending = candidate(text) && self.seen != digest(text);
@@ -1030,8 +1036,7 @@ pub(super) async fn draft(
 ) -> Result<Option<Draft>> {
     let local = local_candidate(repo);
     let state = Store::read(&profile.dir, repo)?.compaction;
-    if !candidate(&skill.text) || (state.declined_at.is_none() && state.seen == digest(&skill.text))
-    {
+    if !state.can_compact(&skill.text) {
         if state.pending || state.hinted() != local.as_ref() || state.opening.is_some() {
             Store::update(&profile.dir, repo, |store| {
                 store.compaction.pending = false;

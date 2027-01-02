@@ -63,6 +63,7 @@ use crate::models::Models;
 use crate::plan::{Plan, StepState, ancestors};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::protocol::{Phase, Progress};
+use crate::pulls::CommitStatus;
 use crate::pulls::retry::PullRef;
 use crate::repository_skills::lf_bytes;
 use crate::runs::RunRecord;
@@ -829,7 +830,18 @@ pub(crate) trait Github: Send + Sync {
     /// Takes `repo`'s lessons pull request `pull`, which [`Self::merge`] added at `head`, out of
     /// its base branch's merge queue (#4620). An error leaves it there.
     async fn dequeue(&self, repo: &Repo, pull: &LessonsPull, head: &str) -> Result<()>;
-    /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it.
+    /// Sets the boss's own `proofkin` status on `commit` of `repo`.
+    async fn set_status(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()>;
+    /// Says `comment` on `repo`'s lessons pull request `pull`.
+    async fn comment(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
+    /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it
+    /// first unless it is empty.
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
 }
 
@@ -1075,6 +1087,29 @@ impl Github for Account {
         self.creds.leave_merge_queue(&repo.slug, &ready).await
     }
 
+    async fn set_status(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()> {
+        crate::pulls::set_maintenance_status(&self.api, &repo.slug, commit, state, description)
+            .await
+    }
+
+    async fn comment(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+        let state = self
+            .creds
+            .pull_request_state(&repo.slug, pull.number)
+            .await?;
+        let data = crate::pulls::reviews::confirmed(state)?;
+        let id = data["repository"]["pullRequest"]["id"]
+            .as_str()
+            .context("GitHub didn't identify the pull request")?;
+        self.creds.comment_on_pull_request(id, comment).await
+    }
+
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
         let state = self
             .creds
@@ -1088,7 +1123,9 @@ impl Github for Account {
         let id = pr["id"]
             .as_str()
             .context("GitHub didn't identify the pull request")?;
-        self.creds.comment_on_pull_request(id, comment).await?;
+        if !comment.is_empty() {
+            self.creds.comment_on_pull_request(id, comment).await?;
+        }
         self.creds.close_pull_request(id).await
     }
 }
@@ -1361,6 +1398,10 @@ async fn gather(
     let Some(skill) = development_skill(&repo.path, &merged).await? else {
         return Ok(None);
     };
+    let size = lf_bytes(skill.text.as_bytes());
+    if size > MAX_SKILL_BYTES {
+        return Err(too_large(&skill.file, size));
+    }
     let Ok(provider) = crate::plan_draft::provider_for(profile, None) else {
         return Ok(None);
     };
@@ -2037,9 +2078,18 @@ fn development_name(name: &str) -> bool {
     lower == "dev" || lower.ends_with("-dev")
 }
 
+fn too_large(file: &str, size: u64) -> anyhow::Error {
+    anyhow!(
+        "Warning: {file} is {size} bytes with LF line endings, over the {MAX_SKILL_BYTES} byte \
+         limit. Merge or drop old lessons before adding more."
+    )
+}
+
 /// The repository's development skill at `commit` of its clone at `clone`: of the skills it
 /// keeps in `.proofkin/skills/`, the one named `dev` or ending in `-dev`, else its only one.
-/// None when it keeps none there, or several and none of them so named.
+/// None when it keeps none there, or several and none of them so named. It may be over its size
+/// limit, as a compaction can bring it back under (#5014); one without a body is an error then,
+/// as it has nothing to compact.
 async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> {
     let folder = format!("{}/", crate::repository_skills::DIR);
     let listing = git(clone, &["ls-tree", "-z", commit, "--", &folder]).await?;
@@ -2056,22 +2106,19 @@ async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> 
             continue;
         }
         let raw = git(clone, &["show", &format!("{commit}:{file}")]).await?;
-        let size = lf_bytes(raw.as_bytes());
         let text = raw.trim_start_matches('\u{feff}');
         let stem = file.rsplit('/').next().unwrap_or(file);
         let name = crate::skills::front_matter_name(text)
             .unwrap_or_else(|| stem.trim_end_matches(".md").to_owned());
         let development = development_name(&name);
-        let skill = if size > MAX_SKILL_BYTES {
-            Err(anyhow!(
-                "Warning: {file} is {size} bytes with LF line endings, over the {MAX_SKILL_BYTES} \
-                 byte limit. Merge or drop old lessons before adding more."
-            ))
-        } else {
-            let body = crate::skills::parse(text).1.trim();
-            if body.is_empty() {
+        let body = crate::skills::parse(text).1.trim();
+        let skill = if body.is_empty() {
+            let size = lf_bytes(raw.as_bytes());
+            if size <= MAX_SKILL_BYTES {
                 continue;
             }
+            Err(too_large(file, size))
+        } else {
             Ok(Skill {
                 name,
                 file: file.to_owned(),
@@ -2121,7 +2168,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// What [`git`] ran as, for a command whose exit code says more than whether it worked.
-async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+pub(crate) async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(dir)
@@ -2136,7 +2183,7 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     cmd.output().await.context("running git")
 }
 
-fn git_stdout(out: std::process::Output, args: &[&str]) -> Result<String> {
+pub(crate) fn git_stdout(out: std::process::Output, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         anyhow::bail!(
             "git {} failed: {}",
@@ -2511,6 +2558,8 @@ pub(crate) mod tests {
         pub(super) opened: Mutex<Vec<Opened>>,
         pub(super) lose_open_reply: Mutex<bool>,
         pub(super) lose_close_reply: Mutex<bool>,
+        /// It takes the next push on a pull request's branch, but its reply is lost.
+        pub(super) lose_push_reply: Mutex<bool>,
         /// The branch each pull request merges into, when it isn't `main`.
         pub(super) bases: Mutex<BTreeMap<u64, &'static str>>,
         /// How ready each pull request is: `ready`, `outdated`, or else waiting for checks.
@@ -2534,6 +2583,9 @@ pub(crate) mod tests {
         statuses: Mutex<BTreeMap<String, Vec<Value>>>,
         /// Each pull request's commits, with their parents.
         commits: Mutex<BTreeMap<u64, Vec<Value>>>,
+        /// It fails these writes, `comment`, `closing comment` (the one that says why the boss
+        /// closes a pull request) or `close`, once each, before it makes them.
+        pub(super) fails_once: Mutex<Vec<&'static str>>,
         /// It fails a REST read whose endpoint holds this.
         refuses_reads: Mutex<Option<&'static str>>,
         /// How many times it was asked to list compactions, which `calls` leaves out.
@@ -2572,6 +2624,15 @@ pub(crate) mod tests {
                     "state": state, "mergeCommit": commit, "createdAt": "2023-11-14T22:13:20Z"
                 }),
             );
+        }
+
+        fn may_write(&self, what: &str) -> Result<()> {
+            let mut fails = self.fails_once.lock().unwrap();
+            if let Some(at) = fails.iter().position(|write| *write == what) {
+                fails.remove(at);
+                anyhow::bail!("GitHub refused the {what}");
+            }
+            Ok(())
         }
 
         pub(super) fn closed_at(&self, number: u64, at: &str) {
@@ -2752,12 +2813,31 @@ pub(crate) mod tests {
             if let Some(part) = *self.refuses_reads.lock().unwrap() {
                 anyhow::ensure!(!endpoint.contains(part), "GET {endpoint}: Bad gateway");
             }
-            let (path, query) = endpoint.split_once('?').unwrap();
+            let (path, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
             let asked = |name: &str| {
                 let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
                 pairs.find(|(key, _)| *key == name).map(|(_, value)| value)
             };
             let parts: Vec<&str> = path.split('/').collect();
+            if let ["repos", "acme", "app", "pulls", number] = parts.as_slice() {
+                let commits = self.commits.lock().unwrap();
+                let commits = commits.get(&number.parse().unwrap());
+                let head = commits.and_then(|commits| commits.last());
+                return Ok(json!({ "head": { "sha": head.map(|head| &head["sha"]) } }));
+            }
+            if let ["repos", "acme", "app", "compare", ends] = parts.as_slice() {
+                let (from, to) = ends.split_once("...").unwrap();
+                let commits = self.commits.lock().unwrap();
+                let find = |id: &Value| commits.values().flatten().find(|c| c["sha"] == *id);
+                anyhow::ensure!(find(&json!(from)).is_some(), "gh: Not Found (HTTP 404)");
+                // Each of a fake's commits has one parent at most.
+                let mut at = find(&json!(to));
+                while let Some(commit) = at.filter(|commit| commit["sha"] != from) {
+                    at = find(&commit["parents"][0]["sha"]);
+                }
+                let base = at.map(|commit| &commit["sha"]);
+                return Ok(json!({ "merge_base_commit": { "sha": base } }));
+            }
             let ["repos", "acme", "app", of, id, list] = parts.as_slice() else {
                 anyhow::bail!("GET {endpoint}: Not Found");
             };
@@ -2772,6 +2852,10 @@ pub(crate) mod tests {
             };
             let mut rows = rows.unwrap_or_default();
             rows.reverse();
+            if *of == "pulls" {
+                // However many pages are asked for.
+                rows.truncate(250);
+            }
             if *list == "check-runs" && asked("filter") != Some("all") {
                 let mut seen = BTreeSet::new();
                 rows.retain(|run| {
@@ -2848,7 +2932,14 @@ pub(crate) mod tests {
                 act();
             }
             let state = self.readiness.lock().unwrap().get(&pull.number).copied();
+            let own_failed = self.branch(&pull.branch).is_some_and(|head| {
+                let statuses = self.statuses.lock().unwrap();
+                let mut own = statuses.get(&head).into_iter().flatten().rev();
+                own.find(|status| status["context"] == "proofkin")
+                    .is_some_and(|status| status["state"] == "failure")
+            });
             Ok(match state {
+                Some("ready") if own_failed => Readiness::Waiting(OWN_STATUS_FAILED.into()),
                 Some("ready") => Readiness::Ready {
                     id: format!("PR_{}", pull.number),
                     head: self.branch(&pull.branch).unwrap_or_default(),
@@ -2906,6 +2997,9 @@ pub(crate) mod tests {
                 .unwrap()
                 .push(format!("pushed on {branch}"));
             self.pushed_by_other(branch, commit);
+            if std::mem::take(&mut *self.lose_push_reply.lock().unwrap()) {
+                anyhow::bail!("lost push reply");
+            }
             Ok(())
         }
 
@@ -2952,7 +3046,32 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        async fn set_status(
+            &self,
+            _repo: &Repo,
+            commit: &str,
+            state: CommitStatus,
+            description: &str,
+        ) -> Result<()> {
+            self.status(commit, "proofkin", json!(state).as_str().unwrap());
+            let mut statuses = self.statuses.lock().unwrap();
+            let status = statuses.get_mut(commit).unwrap().last_mut().unwrap();
+            status["description"] = json!(description);
+            Ok(())
+        }
+
+        async fn comment(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+            self.may_write("comment")?;
+            if comment.starts_with("The boss closes this") {
+                self.may_write("closing comment")?;
+            }
+            let said = format!("commented on #{}: {comment}", pull.number);
+            self.calls.lock().unwrap().push(said);
+            Ok(())
+        }
+
         async fn close(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+            self.may_write("close")?;
             self.calls
                 .lock()
                 .unwrap()
@@ -3260,6 +3379,32 @@ pub(crate) mod tests {
         pub(super) fn audit(&self) -> Vec<AuditEntry> {
             AuditLog::read(&self.profile.audit_path(), 10).unwrap()
         }
+    }
+
+    /// Issue #5014: a development skill over the limit is the one to compact, and one that is
+    /// only blank is refused: the repository's other skill never takes its place.
+    #[tokio::test]
+    async fn a_too_large_development_skill_never_gives_way_to_an_unrelated_skill() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join(crate::repository_skills::DIR);
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(skills.join("review.md"), "Read the tests first.\n").unwrap();
+        run_git(dir.path(), &["init", "-q"]).await;
+        let found = async |dev: &str| {
+            std::fs::write(skills.join("dev.md"), dev).unwrap();
+            run_git(dir.path(), &["add", "-A"]).await;
+            run_git(dir.path(), &["commit", "-q", "-m", "Change dev.md"]).await;
+            let commit = run_git(dir.path(), &["rev-parse", "HEAD"]).await;
+            let skill = development_skill(dir.path(), &commit).await;
+            skill.map(|skill| skill.map(|skill| skill.file))
+        };
+        let over = MAX_SKILL_BYTES as usize + 1;
+        let blank = found(&" ".repeat(over)).await.unwrap_err().to_string();
+        assert!(blank.contains("dev.md is 65537 bytes"), "{blank}");
+        let full = found(&"x".repeat(over)).await.unwrap();
+        assert_eq!(full.as_deref(), Some(".proofkin/skills/dev.md"));
+        let empty = found(" ").await.unwrap();
+        assert_eq!(empty.as_deref(), Some(".proofkin/skills/review.md"));
     }
 
     #[tokio::test]

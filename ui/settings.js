@@ -90,8 +90,8 @@ const SETTINGS = [
   },
   {
     id: "bring-tools", section: "agent", name: "Tools for models' shell",
-    what: "On Windows, let Proofkin download its own copy of PowerShell 7 or Node.js when a model's shell needs one this machine lacks. On by default.",
-    words: "bring_tools powershell pwsh node nodejs download install shell windows machine worker 4895",
+    what: "On Windows, let Proofkin download its own copy of PowerShell 7, Node.js or Python when a model's shell needs one this machine lacks. On by default.",
+    words: "bring_tools powershell pwsh node nodejs python download install shell windows machine worker 4895",
     value: ({ bringTools }) => settingsOnOff(bringTools),
   },
   {
@@ -248,8 +248,8 @@ const SETTINGS = [
   },
   {
     id: "approval-messages", section: "github", name: "Ask code owners for approval",
-    what: "For each repository, whether a Teams channel gets messages that ask a pull request's code owners for their approval, which channel, and whether they mention the whole channel. Off by default.",
-    words: "merging codeowners approve approval review teams channel message mention notify test preview work iq 4783",
+    what: "For each repository, whether a Teams channel gets messages that ask a pull request's code owners for their approval, which channel, whether they mention the whole channel, whether the people who can approve get them by mail, and whether one reminder follows. Off by default.",
+    words: "merging codeowners approve approval review teams channel message mention mail email outlook notify people remind reminder working hours time zone test preview work iq 4783",
     value: ({ approvalMessages: messages }) => {
       if (!messages?.info) return messages?.error ? "Couldn't be read" : null;
       const on = messages.info.repos.filter((r) => r.on).map((r) => r.repo);

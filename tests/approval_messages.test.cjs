@@ -4,7 +4,7 @@
 // tests/fake-page.cjs, with app.js's own functions (tests/app-loader.cjs), the settings history's
 // (ui/settings-history.js) and an API that records each request and answers as the agent would.
 //
-//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|live|test-message|channel-check|card|ask|ask-ends|ask-menu>
+//   node tests/approval_messages.test.cjs <rows|dialog|confirms|history|live|test-message|channel-check|card|ask|ask-ends|ask-menu|mail|mail-card|reminder|people|reminder-card>
 //
 // rows:          each repository shows its state, where each value comes from and what limits it;
 //   the card says it loads, that a read failed (keeping its rows, with Try again), that there is no
@@ -35,6 +35,17 @@
 //   can't send, may have been sent, no answer and a refusal each say so.
 // ask-menu:      the card of a pull request step that isn't done has it in its More… menu, with its
 //   link filled in, and the focus goes back there.
+// mail:          mail has its own value and Reset in a row, is enough without a channel, and asks
+//   first; Ask for approval… shows who gets it, who doesn't and why, its subject and its text.
+// mail-card:     a card says what became of the mail beside the message, each in its own line, with
+//   one Not this one while either waits.
+// reminder:      a row says when it reminds and in which working hours, each with its own Reset; in
+//   the dialog it is off at first, each wrong field says what it needs, a time zone the agent
+//   doesn't know is refused at its field, and turned off its fields don't count.
+// people:        the dialog counts how far CODEOWNERS is confirmed; Confirm people… lists them, asks
+//   in the agent's words before it saves who someone is, and asks before it removes one.
+// reminder-card: under a sent message a card says when its reminder is due or what became of it, with
+//   one Don't remind, which asks first and stops nothing that was sent meanwhile.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -43,7 +54,7 @@ const vm = require("node:vm");
 const { Element, Node, document, $, fire, installPopovers, mount, mountSettings, newEvent } = require("./fake-page.cjs");
 const { loadApp, slice, statement } = require("./app-loader.cjs");
 
-const PARTS = ["rows", "dialog", "confirms", "history", "live", "test-message", "channel-check", "card", "ask", "ask-ends", "ask-menu"];
+const PARTS = ["rows", "dialog", "confirms", "history", "live", "test-message", "channel-check", "card", "ask", "ask-ends", "ask-menu", "mail", "mail-card", "reminder", "people", "reminder-card"];
 const [part] = process.argv.slice(2);
 assert.ok(PARTS.includes(part), `usage: approval_messages.test.cjs <${PARTS.join("|")}>`);
 
@@ -58,13 +69,20 @@ Element.prototype.reset = function reset() {
   }
 };
 
-const DIALOGS = ["approval-messages-dialog", "approval-ask-dialog", "workiq-channel-dialog", "settings-history-dialog", "confirm-dialog"];
+const DIALOGS = ["approval-messages-dialog", "approval-people-dialog", "approval-ask-dialog", "workiq-channel-dialog", "settings-history-dialog", "confirm-dialog"];
 mountSettings(index);
 for (const id of DIALOGS) mount(index, "dialog", `id="${id}"`);
 
 // ---------- the API ----------
 const requests = [];
 const answers = new Map();
+// The dialog counts the repository's code owners each time it opens.
+for (const repo of ["github.com/acme/web", "corp.ghe.com/acme/web"]) {
+  answers.set(`GET /api/approval-messages/people?repo=${encodeURIComponent(repo)}`, {
+    people: [], can_change: true, why_not: null,
+    owners: { repo, people: 0, confirmed: 0, without_address: [], unconfirmed: [], teams: [], unread: null, text: "" },
+  });
+}
 async function api(p, options = {}) {
   const at = `${options.method ?? "GET"} ${p}`;
   const body = options.body ? JSON.parse(options.body) : null;
@@ -171,13 +189,19 @@ const origin = (value, fallback, set) => ({
   value, source: set ? "set" : "default", level: "repository", fallback, modified: set,
 });
 /// A repository as the agent lists it, with `change` applied.
-function repository(repo, { on = null, channel = null, mention_channel: mention = null, ...more } = {}) {
+function repository(repo, { on = null, channel = null, mention_channel: mention = null, mail = null, remind = null, working_hours: hours = null, ...more } = {}) {
+  const [days, times, zone] = (hours ?? "mon,tue,wed,thu,fri 09:00-17:00").split(" ");
   const shown = channel && [channel.team, channel.channel ?? channel.channel_id].filter(Boolean).join("/");
   return {
-    repo, on: on ?? false, channel, channel_shown: shown, mention_channel: mention ?? false,
+    repo, on: on ?? false, channel, channel_shown: shown, mention_channel: mention ?? false, mail: mail ?? false,
+    remind: remind ?? "off", working_hours: hours ?? "mon-fri 09:00-17:00", working_hours_shown: hours ?? "mon-fri 09:00-17:00",
+    working_hours_parts: { days: days.split(","), from: times.split("-")[0], to: times.split("-")[1], zone: zone ?? null },
     origins: {
       on: origin(on ?? false, false, on !== null), channel: origin(shown, null, channel !== null),
       mention_channel: origin(mention ?? false, false, mention !== null),
+      mail: origin(mail ?? false, false, mail !== null),
+      remind: origin(remind ?? "off", "off", remind !== null),
+      working_hours: origin(hours ?? "mon-fri 09:00-17:00", "mon-fri 09:00-17:00", hours !== null),
     },
     agents: ["boss"], offline: [], sends: on === true, limits: [],
     shown: on ? `On, in ${shown}: 90 of the 100 Work IQ calls a day are left today` : "Off: nothing is sent",
@@ -316,7 +340,7 @@ async function rowsCases() {
   // Each value's Reset takes away that one alone. A refusal shows in its row, which stays as it was.
   requests.length = 0;
   await show(repository(API, { on: true, channel: RELEASES, mention_channel: true }));
-  const needed = "messages to code owners need a Teams channel while they are on: choose one, or turn them off";
+  const needed = "messages to code owners need a Teams channel or mail while they are on: choose a channel, turn mail on, or turn them off";
   answers.set("PUT /api/approval-messages", refuse(needed));
   await fire(button(API, "reset-channel"), "click");
   assert.equal(words(row(API).querySelector('[role="alert"]')), needed);
@@ -427,7 +451,7 @@ async function dialogCases() {
 
   // Save with no channel names what is missing, and sends nothing.
   await save();
-  assert.match(problem("approval-messages-team"), /^Team: choose one, or turn the messages off here$/);
+  assert.match(problem("approval-messages-team"), /^Team: choose one, turn mail on, or turn the messages off here$/);
   assert.equal(document.activeElement, $("#approval-messages-team"));
   assert.deepEqual(sent(), []);
 
@@ -740,7 +764,7 @@ async function testMessageCases() {
   await press();
   assert.equal(words($("#approval-messages-test")), "Sending…");
   await press();
-  assert.deepEqual(sent(), [{ at: TEST, body: { repo: API, channel: { team: "Web", channel: "General" }, mention_channel: true } }]);
+  assert.deepEqual(sent(), [{ at: TEST, body: { repo: API, channel: { team: "Web", channel: "General" }, mention_channel: true, mail: false } }]);
   waiting.give({ result: "sent", to: "ada@acme.example", line: "Sent to ada@acme.example only." });
   await tick();
   assert.equal(words(said), "Sent to ada@acme.example only.");
@@ -884,7 +908,9 @@ async function channelCheckCases() {
 }
 
 // ---------- card ----------
-async function cardCases() {
+/// The cases of a step's card; with `mailed`, those of its mail, and with `reminded`, those of its
+/// reminder.
+async function cardCases({ mailed = false, reminded = false } = {}) {
   const LEAVE = "POST /api/approval-messages/leave-out";
   const markup = "<img src=x onerror=alert(1)>";
   run([statement("const STATUS_TEXT ="), statement("const WAITING_ON ="), statement("const openRounds =")].join("\n"), "app.js");
@@ -916,6 +942,123 @@ async function cardCases() {
     await tick();
   };
   const waiting = { state: "waiting", text: "Waiting to send: it asks for approval in Shop/Reviews.", to: "Shop/Reviews", at_ms: Date.now() + 300_000 };
+
+  if (mailed) {
+    const lines = () => page.querySelectorAll(".approval-line").map(words);
+    const message = { state: "sent", text: "Sent: asked Ana in Shop/Reviews.", at_ms: 1 };
+    answers.set(READ, { ...message, mail: { ...waiting, text: `Waiting to send: it asks for approval by mail to ${markup}.` } });
+    await draw(step());
+    assert.equal(lines().length, 2);
+    assert.match(lines()[0], /^Sent: asked Ana in Shop\/Reviews\./);
+    assert.match(lines()[1], /by mail to <img src=x onerror=alert\(1\)>\. It goes out at .+ or later\./);
+    assert.equal(page.querySelectorAll("img").length, 0);
+    // Not this one is for the mail that still waits.
+    answers.set(LEAVE, { ...message, mail: { state: "left-out", text: "You left it out." } });
+    fire(notThis(), "click");
+    await confirmed(true);
+    await tick();
+    assert.deepEqual(sent(LEAVE).map((r) => r.body), [{ repo: WEB, number: 7 }]);
+    assert.equal(notThis(), null);
+    assert.match(lines()[1], /^You left it out\./);
+    // One that failed shows beside the other, which was sent.
+    await told({ ...message, mail: { state: "cant-send", text: "Can't send by mail: it was refused." } });
+    assert.match(lines()[0], /^Sent/);
+    assert.match(lines()[1], /^Can't send by mail: it was refused\./);
+    assert.match(page.querySelectorAll(".approval-line")[1].className, /warns/);
+    return;
+  }
+  if (reminded) {
+    const DONT = "POST /api/approval-messages/dont-remind";
+    const lines = () => page.querySelectorAll(".approval-line").map(words);
+    const dont = () => page.querySelector('[data-focus="approval-dont-remind:70"]');
+    const teams = "https://teams.microsoft.com/l/message/2";
+    const day = 86_400_000;
+    const noon = new Date();
+    noon.setHours(12, 0, 0, 0);
+    const reminder = { state: "waiting", text: "Reminds them once, unless the approval comes first.", at_ms: noon.getTime() + day };
+    const message = (then, more = {}) => ({ state: "sent", text: "Sent: asked Ana in Shop/Reviews.", at_ms: 1, reminder: then, ...more });
+    const mailed = (then) => ({ state: "sent", text: "Sent: mailed Ana.", at_ms: 1, left_out: [], reminder: then });
+
+    // When it is due, in the message's own line under it, for each way the message went, with one
+    // Don't remind for both.
+    answers.set(READ, message(reminder, { mail: mailed({ ...reminder, at_ms: noon.getTime() + 3 * day }) }));
+    await draw(step());
+    assert.equal(lines().length, 4);
+    assert.match(lines()[1], /^Reminds them tomorrow at .+, unless the approval comes first\. Don't remind$/);
+    assert.match(lines()[3], /^Reminds them by mail on .+ at .+, unless the approval comes first\.$/);
+    assert.equal(page.querySelectorAll('[data-focus="approval-dont-remind:70"]').length, 1);
+    assert.equal(dont().getAttribute("aria-label"), "Don't remind for pull request #7");
+    // Overdue, or without a time, it is the agent's own sentence.
+    await told(message({ ...reminder, at_ms: Date.now() - 1000 }));
+    assert.equal(lines()[1], "Reminds them once, unless the approval comes first. Don't remind");
+
+    // It asks first, on Cancel, and a refusal keeps the button.
+    requests.length = 0;
+    dont().focus();
+    fire(dont(), "click");
+    const said = await confirmed(false);
+    assert.equal(said.title, "Send no reminder for pull request #7?");
+    assert.match(said.body, /get no reminder for it, in the channel or by mail, and this can't be undone/);
+    assert.deepEqual([said.ok, said.focus], ["Don't remind for #7", "confirm-cancel"]);
+    assert.deepEqual(sent(), []);
+    assert.equal(document.activeElement, dont());
+    answers.set(DONT, refuse("Only the owner at this machine may do this."));
+    fire(dont(), "click");
+    await confirmed(true);
+    assert.equal(words(alert()), "Only the owner at this machine may do this.");
+    assert.ok(dont());
+    // While it runs it says so; stopped, its line has the focus and the refusal is gone.
+    const stopping = later();
+    answers.set(DONT, stopping.answer);
+    requests.length = 0;
+    dont().focus();
+    fire(dont(), "click");
+    await confirmed(true);
+    assert.equal(words(dont()), "Stopping it…");
+    assert.equal(dont().getAttribute("aria-disabled"), "true");
+    stopping.give(message({ state: "off", text: "No reminder follows: you stopped it." }));
+    await tick();
+    assert.deepEqual(sent(DONT).map((r) => r.body), [{ repo: WEB, number: 7 }]);
+    assert.equal(alert(), null);
+    assert.equal(lines()[1], "No reminder follows: you stopped it.");
+    assert.equal(document.activeElement, page.querySelector("[data-reminder]"));
+
+    // Sent while it asked: nothing is stopped, and the page says so.
+    await told(message(reminder));
+    requests.length = 0;
+    fire(dont(), "click");
+    const went = { state: "sent", text: `Sent: reminded ${markup} of the approval.`, at_ms: Date.now(), link: teams };
+    await told(message(went));
+    await confirmed(true);
+    assert.deepEqual(sent(), []);
+    assert.match(toasts.at(-1).text, /^The reminder for pull request #7 wasn't stopped\. Sent: reminded/);
+    // The others, as text, each said once as it changes.
+    assert.match(lines()[1], /^Sent: reminded <img src=x onerror=alert\(1\)> of the approval\. \(.+\) Open in Teams$/);
+    assert.equal(page.querySelectorAll("img").length, 0);
+    document.activeElement = document.body;
+    await told(message({ state: "cant-send", text: "Can't send the reminder: it was refused." }));
+    assert.equal(document.getElementById("undo-status").textContent, "Pull request #7: Can't send the reminder: it was refused.");
+    assert.match(page.querySelector("[data-reminder]").className, /warns/);
+    // A refused one is over, and nothing is left to stop. One that waits for what stops it does.
+    assert.equal(dont(), null);
+    const blocked = { state: "cant-send", text: "Can't send the reminder by mail: who they are couldn't be checked.", pending: true };
+    await told(message(went, { mail: mailed(blocked) }));
+    assert.match(lines()[3], /couldn't be checked\. Don't remind$/);
+    answers.set(DONT, message(went, { mail: mailed({ state: "off", text: "No reminder follows: you stopped it." }) }));
+    requests.length = 0;
+    fire(dont(), "click");
+    await confirmed(true);
+    await tick();
+    assert.deepEqual(sent(DONT).map((r) => r.body), [{ repo: WEB, number: 7 }]);
+    assert.equal(lines()[3], "No reminder follows: you stopped it.");
+    assert.equal(dont(), null);
+
+    // While the message itself still waits, Not this one is all there is.
+    await told({ ...waiting });
+    assert.equal(dont(), null);
+    assert.ok(notThis());
+    return;
+  }
 
   // Not on: no line. As the boss queues a moment after the page has the step's report, it is
   // read twice more, and then no more, however often the card is drawn again.
@@ -1328,8 +1471,309 @@ async function askMenuCases() {
   assert.equal(document.activeElement, more);
 }
 
+// ---------- mail ----------
+async function mailCases() {
+  // A row says that mail is on and where that comes from, with its own Reset.
+  await show(repository(WEB), repository(API, { on: true, channel: RELEASES, mail: true }));
+  assert.doesNotMatch(words(row(WEB)), /Mail/);
+  assert.match(words(row(API)), /Mail: on/);
+  assert.match(words(button(API, "edit")), /Edit…/);
+  put({ on: true, channel: RELEASES, channel_shown: "Payments/Releases" });
+  await fire(button(API, "reset-mail"), "click");
+  await tick();
+  assert.deepEqual(sent().map((r) => r.body), [{ repo: API, mail: null }]);
+
+  // In the dialog it is off, and is enough without a channel, for Save and for the test. Saving
+  // it asks first, in the agent's words.
+  requests.length = 0;
+  preview();
+  put();
+  await show(repository(WEB));
+  answers.set("GET /api/approval-messages/teams", { teams: [], more: false });
+  await open(WEB);
+  assert.equal($("#approval-messages-mail").checked, false);
+  await save();
+  assert.match(problem("approval-messages-way-pick"), /no team is listed/);
+  await check("approval-messages-mail", true);
+  answers.set("POST /api/approval-messages/preview", (body) => ({
+    html: "<b>x</b>", text: "x", to: null, note: "This is an example, and nothing was sent.",
+    ...(body.mail ? { subject: "Approval needed: <b>acme</b>/web PR 101" } : {}),
+  }));
+  await check("approval-messages-mention", true);
+  await pause();
+  assert.equal(words($("#approval-messages-preview-note")), "No channel: only by mail. The mail's subject: "
+    + "Approval needed: <b>acme</b>/web PR 101. This is an example, and nothing was sent.");
+  const TEST = "POST /api/approval-messages/test";
+  answers.set(TEST, { result: "sent", to: "ada@acme.example", line: "Sent to ada@acme.example only." });
+  await fire($("#approval-messages-test"), "click");
+  await tick();
+  assert.deepEqual(sent(TEST).map((r) => r.body), [{ repo: WEB, channel: null, mention_channel: true, mail: true }]);
+  await check("approval-messages-mention", false);
+  const effects = ["Pull requests in acme/web will send mail as Ada, without asking you about each."];
+  asksFirst("PUT /api/approval-messages", () => effects);
+  await save();
+  const asks = await confirmed(true);
+  assert.match(asks.body, /will send mail as Ada/);
+  const puts = sent("PUT /api/approval-messages").map((r) => r.body);
+  assert.deepEqual(puts, [{ repo: WEB, on: true, mail: true }, { repo: WEB, on: true, mail: true, agreed: effects }]);
+
+  // Ask for approval… shows the mail too: who gets it, who doesn't and why, its subject and text.
+  const mail = {
+    to: [{ name: "Ana <i>Silva</i>", address: "ana@acme.example" }, { name: "Ben", address: "ben@acme.example" }],
+    left_out: [{ name: "Cy", why: "you haven't confirmed who they are" }], why_not: null,
+    subject: "Approval needed: acme/web PR 7", html: "<p>x</p>", text: "Please approve <b>#7</b> by mail", pulls: [7],
+  };
+  const parts = $("#approval-ask-parts");
+  await show(repository(WEB, { channel: RELEASES, mail: true }));
+  // Cut short, it shows none.
+  for (const incomplete of [{ ...mail, to: undefined }, { ...mail, subject: null, why_not: null }]) {
+    answers.set(ASK, asked({ mail: incomplete }));
+    await askOpened();
+    assert.match(askError(), /incomplete/);
+    await fire($("#approval-ask-cancel"), "click");
+    if ($("#confirm-dialog").open) await confirmed(true);
+  }
+  answers.set(ASK, asked({ mail }));
+  await askOpened();
+  assert.match(words(parts), /^In Payments\/Releases, as ada@acme\.example, once\..+By mail to 2 people, as ada@acme\.example, once\./);
+  assert.match(words(parts), /Who gets the mail Ana <i>Silva<\/i>, ana@acme\.example Ben, ben@acme\.example/);
+  assert.match(words(parts), /Not mailed Cy: you haven't confirmed who they are/);
+  assert.match(words(parts), /The mail Subject: Approval needed: acme\/web PR 7 Please approve <b>#7<\/b> by mail$/);
+  assert.equal(parts.querySelectorAll(".message-preview").length, 2);
+  assert.equal(parts.querySelectorAll("b, i").length, 0);
+  // Without an answer it says both places to look in.
+  answers.set(CONFIRM, refuse("The agent didn't answer", { unanswered: true }));
+  await askSend();
+  assert.match(askSaid(), /look in Payments\/Releases and in your Sent Items before you ask again/);
+  await fire($("#approval-ask-cancel"), "click");
+
+  // The mail alone, where the channel can't take the message, and the message alone.
+  answers.set(ASK, asked({ html: null, text: null, to: "mail to Ana", no_post: "it was posted there", mail: { ...mail, to: [mail.to[0]] } }));
+  await askOpened();
+  assert.match(words(parts), /^By mail to 1 person, as ada@acme\.example, once\. Not in the channel: it was posted there/);
+  assert.ok(!$("#approval-ask-send").hidden);
+  await fire($("#approval-ask-cancel"), "click");
+  answers.set(ASK, asked({ mail: { to: [], left_out: mail.left_out, why_not: "no one who can approve it gets mail", subject: null, html: null, text: null, pulls: [] } }));
+  await askOpened();
+  assert.match(words(parts), /Not by mail: no one who can approve it gets mail/);
+  assert.equal(parts.querySelectorAll(".message-preview").length, 1);
+}
+
+// ---------- the reminder ----------
+async function reminderCases() {
+  // A row says when it reminds and within which hours, each with where it comes from.
+  const PUT = "PUT /api/approval-messages";
+  const on = { on: true, channel: RELEASES };
+  await show(repository(WEB, on), repository(API, { ...on, remind: "1h", working_hours: "sun,mon 08:30-24:00 Asia/Jerusalem" }));
+  assert.doesNotMatch(words(row(WEB)), /Reminder|Working hours/);
+  assert.match(words(row(API)), /Reminder: after 1 working hour Modified/);
+  assert.match(words(row(API)), /Working hours: sun,mon 08:30-24:00 Asia\/Jerusalem Modified/);
+  put({ ...on });
+  await fire(button(API, "reset-working_hours"), "click");
+  assert.doesNotMatch(words(row(API)), /Reminder|Working hours/);
+  await show(repository(API, { ...on, remind: "off" }));
+  assert.match(words(row(API)), /Reminder: off Modified Set for this repository/);
+  await fire(button(API, "reset-remind"), "click");
+  assert.deepEqual(sent().map((r) => r.body), [{ repo: API, working_hours: null }, { repo: API, remind: null }]);
+
+  // Off at first, with its fields hidden; turned on as it stands, only that is saved.
+  requests.length = 0;
+  preview();
+  answers.set("GET /api/approval-messages/teams", { teams: [], more: false });
+  await show(repository(WEB, on));
+  await open(WEB);
+  const fields = $("#approval-messages-remind-fields");
+  assert.deepEqual([$("#approval-messages-remind").checked, fields.hidden], [false, true]);
+  await check("approval-messages-remind", true);
+  assert.equal(fields.hidden, false);
+  assert.equal($("#approval-messages-remind-after").value, "8");
+  assert.deepEqual(fields.querySelectorAll("input:checked").map((n) => n.value), ["mon", "tue", "wed", "thu", "fri"]);
+  put({ ...on, remind: "8h" });
+  await save();
+  assert.deepEqual(sent(PUT).map((r) => r.body), [{ repo: WEB, remind: "8h" }]);
+  assert.match(words(row(WEB)), /Reminder: after 8 working hours/);
+
+  // Each wrong field says what it needs, and nothing is sent.
+  requests.length = 0;
+  await open(WEB);
+  await type("approval-messages-remind-after", "41");
+  for (const day of ["mon", "tue", "wed", "thu", "fri"]) await check(`approval-messages-day-${day}`, false);
+  await type("approval-messages-from", "9");
+  await type("approval-messages-to", "24:30");
+  await save();
+  assert.match(problem("approval-messages-remind-after"), /a whole number from 1 to 40/);
+  assert.match(problem("approval-messages-day-mon"), /choose this or another working day/);
+  assert.match(problem("approval-messages-from"), /a time such as 09:00/);
+  assert.match(problem("approval-messages-to"), /a time such as 17:00/);
+  assert.equal(document.activeElement.id, "approval-messages-remind-after");
+  await type("approval-messages-remind-after", "40");
+  assert.equal(problem("approval-messages-remind-after"), "");
+  await check("approval-messages-day-sat", true);
+  assert.equal(problem("approval-messages-day-mon"), "");
+  await type("approval-messages-from", "9:00");
+  await type("approval-messages-to", "09:30");
+  await save();
+  assert.match(problem("approval-messages-to"), /at least an hour after From/);
+  assert.deepEqual(sent(PUT), []);
+  // The agent alone knows the time zones: its refusal is at that field, which keeps its text.
+  await type("approval-messages-to", "24:00");
+  await type("approval-messages-zone", "Mars/Base");
+  const unknown = "this machine knows no time zone “Mars/Base”: give its IANA name";
+  answers.set(PUT, refuse(unknown, { body: { error: unknown, field: "working_hours" } }));
+  await save();
+  assert.deepEqual(sent(PUT).map((r) => r.body), [{ repo: WEB, remind: "40h", working_hours: "sat 09:00-24:00 Mars/Base" }]);
+  assert.equal(words($("#approval-messages-error")), unknown);
+  assert.equal(document.activeElement.id, "approval-messages-zone");
+  assert.equal($("#approval-messages-zone").getAttribute("aria-invalid"), "true");
+
+  // Turned off, its fields are hidden and no longer count, wrong or not.
+  requests.length = 0;
+  await type("approval-messages-from", "");
+  await check("approval-messages-remind", false);
+  assert.equal(fields.hidden, true);
+  put({ ...on });
+  await save();
+  assert.deepEqual(sent(PUT).map((r) => r.body), [{ repo: WEB, remind: "off" }]);
+}
+
+// ---------- who the code owners are ----------
+async function peopleCases() {
+  const READ = `GET /api/approval-messages/people?repo=${encodeURIComponent(WEB)}`;
+  const PUT = "PUT /api/approval-messages/people";
+  const markup = "<img src=x onerror=alert(1)>";
+  const ana = { host: "github.com", login: "ana", name: markup, address: "ana@acme.example", mentioned: true, why_not: null };
+  const ben = { host: "github.com", login: "ben", name: "Ben", address: null, mentioned: false, why_not: "no address is confirmed for them" };
+  const away = { ...ana, host: "corp.ghe.com", login: "away" };
+  const owners = (more = {}) => ({
+    repo: WEB, people: 3, confirmed: 2, without_address: ["ben"], unconfirmed: ["cy"], teams: ["@acme/core"], unread: null, text: "", ...more,
+  });
+  const people = (more = {}) => ({ people: [ana, ben, away], owners: owners(), can_change: true, why_not: null, ...more });
+  const said = () => words($("#approval-messages-people-said"));
+  const box = $("#approval-people-list");
+  const act = (key) => box.querySelector(`[data-person="${key}"]`);
+  const submit = async () => {
+    fire($("#approval-people-form"), "submit");
+    await tick();
+  };
+  preview();
+  answers.set("GET /api/approval-messages/teams", { teams: [], more: false });
+  await show(repository(WEB));
+
+  // The count says that it loads, that it failed, with Try again, and what CODEOWNERS covers.
+  const slow = later();
+  answers.set(READ, slow.answer);
+  await open(WEB);
+  assert.equal(said(), "Looking up its code owners…");
+  slow.give(people());
+  await tick();
+  assert.equal(said(), "CODEOWNERS: 2 confirmed, 1 of them without an address, 1 not confirmed.");
+  for (const [answer, text] of [
+    [people({ owners: owners({ people: 0, confirmed: 0, unconfirmed: [], without_address: [] }) }), "CODEOWNERS names only teams, not a person."],
+    [people({ owners: owners({ people: 0, confirmed: 0, unconfirmed: [], without_address: [], teams: [] }) }), "CODEOWNERS names no one."],
+    [people({ owners: owners({ unread: "its default branch has none", text: `The CODEOWNERS of ${WEB} couldn't be read: its default branch has none` }) }),
+      `The CODEOWNERS of ${WEB} couldn't be read: its default branch has none. You can still confirm people by their login.`],
+  ]) {
+    $("#approval-messages-dialog").close();
+    answers.set(READ, answer);
+    await open(WEB);
+    assert.equal(said(), text);
+  }
+  $("#approval-messages-dialog").close();
+  answers.set(READ, refuse("the agent is busy"));
+  await open(WEB);
+  assert.equal(said(), "Couldn't look up its code owners: the agent is busy Try again");
+  answers.set(READ, people());
+  await fire($("#approval-messages-people-said").querySelector("button"), "click");
+  await tick();
+  assert.match(said(), /^CODEOWNERS: 2 confirmed/);
+
+  // The list: who isn't confirmed first, then those of this host alone, and the teams, as text.
+  await fire($("#approval-messages-people"), "click");
+  assert.ok($("#approval-people-dialog").open);
+  assert.equal(document.activeElement, act("confirm:cy"));
+  assert.match(words(box), /Not confirmed cy Confirm… Confirmed on github\.com ana : <img src=x onerror=alert\(1\)>, ana@acme\.example Edit… Remove… ben : Ben, no address Edit… Remove…/);
+  assert.match(words(box), /Teams are only named, as their members aren't looked up: @acme\/core\.$/);
+  assert.equal(box.querySelectorAll("img").length, 0);
+  assert.equal(act("edit:away"), null);
+
+  // Confirm… fills in the login; what is missing is said, and what is typed isn't lost unasked.
+  await fire(act("confirm:cy"), "click");
+  assert.equal($("#approval-person-login").value, "cy");
+  assert.equal(document.activeElement.id, "approval-person-name");
+  await submit();
+  assert.match(problem("approval-person-name"), /give the person's name/);
+  await type("approval-person-name", "Cy Young");
+  fire(act("edit:ana"), "click");
+  await tick();
+  assert.match((await confirmed(false)).title, /^Discard/);
+  assert.equal($("#approval-person-name").value, "Cy Young");
+
+  // A refusal is at its field. Then it asks in the agent's words, on Cancel, and saves just that.
+  await type("approval-person-address", "cy@other.example");
+  const outside = "cy@other.example isn't the address of a member";
+  answers.set(PUT, refuse(outside, { body: { error: outside, field: "address" } }));
+  await submit();
+  assert.equal(words($("#approval-people-error")), outside);
+  assert.equal(document.activeElement.id, "approval-person-address");
+  await type("approval-person-address", "cy@acme.example");
+  assert.equal(words($("#approval-people-error")), "");
+  const cy = { host: "github.com", login: "cy", name: "Cy Young", address: "cy@acme.example", mentioned: true, why_not: null };
+  const agree = ["cy on github.com is Cy Young, with the address cy@acme.example: Cy Young in your organization's directory."];
+  answers.set(PUT, () => cy);
+  asksFirst(PUT, () => agree);
+  requests.length = 0;
+  await submit();
+  const no = await confirmed(false);
+  assert.deepEqual([no.title, no.body, no.ok, no.focus], ["Is cy Cy Young?", agree[0], "Confirm cy", "confirm-cancel"]);
+  assert.equal(sent(PUT).length, 1);
+  assert.equal($("#approval-person-name").value, "Cy Young");
+  await submit();
+  answers.set(READ, people({ people: [ana, ben, cy, away], owners: owners({ confirmed: 3, unconfirmed: [] }) }));
+  await confirmed(true);
+  const given = { host: "github.com", login: "cy", name: "Cy Young", address: "cy@acme.example" };
+  assert.deepEqual(sent(PUT).slice(1).map((r) => r.body), [given, { ...given, agreed: agree }]);
+  assert.equal(act("confirm:cy"), null);
+  assert.equal(document.activeElement, act("edit:cy"));
+  assert.equal($("#approval-person-login").value, "");
+  assert.match(said(), /3 confirmed, 1 of them without an address, 0 not confirmed/);
+
+  // Remove… asks first, on Cancel, says that it runs, and the person is gone.
+  const REMOVE = "DELETE /api/approval-messages/people?host=github.com&login=ben";
+  fire(act("remove:ben"), "click");
+  await tick();
+  const removal = await confirmed(false);
+  assert.equal(removal.focus, "confirm-cancel");
+  assert.match(removal.body, /Their address is deleted, also from the settings history/);
+  assert.deepEqual(sent(REMOVE), []);
+  answers.set(REMOVE, refuse("the file is locked"));
+  fire(act("remove:ben"), "click");
+  await tick();
+  await confirmed(true);
+  assert.equal(words($("#approval-people-error")), "the file is locked");
+  const removing = later();
+  answers.set(REMOVE, removing.answer);
+  act("remove:ben").focus();
+  fire(act("remove:ben"), "click");
+  await tick();
+  await confirmed(true);
+  assert.equal(words(act("remove:ben")), "Removing…");
+  answers.set(READ, people({ people: [ana, cy, away], owners: owners({ unconfirmed: ["ben"], without_address: [] }) }));
+  removing.give({ removed: { host: "github.com", login: "ben", name: "Ben" } });
+  await tick();
+  assert.equal(act("edit:ben"), null);
+  assert.ok(act("confirm:ben"));
+
+  // Closed, the focus goes back to what opened it, and nothing of the settings was saved.
+  await fire($("#approval-people-cancel"), "click");
+  assert.ok(!$("#approval-people-dialog").open && $("#approval-messages-dialog").open);
+  assert.equal(document.activeElement.id, "approval-messages-people");
+  assert.deepEqual(sent("PUT /api/approval-messages"), []);
+}
+
 const CASES = {
+  reminder: reminderCases, people: peopleCases, "reminder-card": () => cardCases({ reminded: true }),
   ask: askCases, "ask-ends": askEndsCases, "ask-menu": askMenuCases,
+  mail: mailCases, "mail-card": () => cardCases({ mailed: true }),
   rows: rowsCases, dialog: dialogCases, confirms: confirmsCases, history: historyCases, live: liveCases,
   "test-message": testMessageCases, "channel-check": channelCheckCases, card: cardCases,
 };

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) use shell_places::sets_temp;
 use shell_places::{Places, Wildcards};
-use tools::{FoundTool, NODE, POWERSHELL, Search};
+use tools::{FoundTool, NODE, POWERSHELL, PYTHON, Search, Tool};
 
 /// Why a shell command that names the home folder is refused, and one that names a URL.
 const HOME_REFUSAL: &str = "shell commands may not reference the home folder: name files in the \
@@ -780,8 +780,8 @@ impl FoundLinker {
 /// What a model's shell runs besides the Rust toolchain on a Windows worker, whose sandbox
 /// grants only what it is told to: PowerShell 7, the shell itself, the MSVC linker and C
 /// compiler, with the MSVC environment a developer prompt has for them, the Windows SDK they
-/// use, and Node.js. The table of the tools ([`tools::TOOLS`]) says how each is found, what of
-/// it the sandbox grants and what goes on `PATH`.
+/// use, Node.js and Python. The table of the tools ([`tools::TOOLS`]) says how each is found,
+/// what of it the sandbox grants and what goes on `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildTools {
     /// The MSVC linker found, if one was.
@@ -799,6 +799,11 @@ pub struct BuildTools {
     pub powershell: Option<FoundTool>,
     /// The Node.js the shell runs, as [`NODE`] finds it.
     pub node: Option<FoundTool>,
+    /// The Python the shell runs, as [`PYTHON`] finds it.
+    pub python: Option<FoundTool>,
+    /// The folder with the `python3` that runs it, where it has none of its own
+    /// ([`tools::python3_for`]).
+    pub python3: Option<PathBuf>,
 }
 
 /// How often a copy that can't be held, as an agent removes it, is looked for. Its folder goes at
@@ -808,10 +813,16 @@ const HOLD_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl BuildTools {
     /// This machine's: on Windows, the linker and compiler the cc crate finds, and the
-    /// PowerShell 7 and Node.js the table finds; elsewhere none, since the sandboxes there read
-    /// system folders anyway.
+    /// PowerShell 7, Node.js and Python the table finds; elsewhere none, since the sandboxes
+    /// there read system folders anyway.
     pub fn from_env() -> Self {
         Self::locate(Self::linker_here(), Some(&Search::here()))
+    }
+
+    /// As [`Self::from_env`], with the Python to use if it starts in the sandbox, for a check
+    /// that finds out.
+    pub(super) fn to_check() -> Self {
+        Self::locate_with(Self::linker_here(), Some(&Search::here()), Tool::search)
     }
 
     fn linker_here() -> Option<FoundLinker> {
@@ -821,11 +832,13 @@ impl BuildTools {
         None
     }
 
-    /// This machine's linker and compiler with the PowerShell 7 and Node.js of `shell`.
+    /// This machine's linker and compiler with the PowerShell 7, Node.js and Python of `shell`.
     pub(super) fn with_shell_of(shell: &Self) -> Self {
         Self {
             powershell: shell.powershell.clone(),
             node: shell.node.clone(),
+            python: shell.python.clone(),
+            python3: shell.python3.clone(),
             ..Self::locate(Self::linker_here(), None)
         }
     }
@@ -840,12 +853,35 @@ impl BuildTools {
     /// `Windows Kits`): the variables hold the rest of the machine's too. Each kept folder is
     /// an existing one at an absolute path in Unicode, which a sandbox policy can name.
     pub fn locate(found: Option<FoundLinker>, search: Option<&Search>) -> Self {
+        Self::locate_with(found, search, Tool::proven)
+    }
+
+    /// [`Self::locate`], with the Python that `python` picks.
+    fn locate_with(
+        found: Option<FoundLinker>,
+        search: Option<&Search>,
+        python: fn(&Tool, &Search) -> Option<FoundTool>,
+    ) -> Self {
         let search = search.filter(|search| search.windows);
         let mut tools = Self {
             powershell: search.and_then(|search| POWERSHELL.search(search)),
             node: search.and_then(|search| NODE.search(search)),
+            python: search.and_then(|search| python(&PYTHON, search)),
             ..Self::default()
         };
+        if let Some((python, search)) = tools.python.as_ref().zip(search) {
+            let places = [&search.tools, &search.user_tools].into_iter().flatten();
+            let places: Vec<&Path> = places.map(PathBuf::as_path).collect();
+            tools.python3 = tools::python3_for(python, &places).unwrap_or_else(|error| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!(
+                        "  copilot: a model's shell has no `python3`, only `python`: {error}"
+                    );
+                });
+                None
+            });
+        }
         let Some(found) = found else {
             return tools;
         };
@@ -906,22 +942,62 @@ impl BuildTools {
     }
 
     /// The folders the shell's `PATH` starts with, in the table's order: PowerShell 7's, then
-    /// that of a Node.js Proofkin brought. Only those among `granted`, what the sandbox may
-    /// read and run ([`RustToolchain::readable_with`]).
+    /// that of a Node.js Proofkin brought, then that of the `python3` made for Python, whose own
+    /// folder may have a `python3` that is another program, and Python's. Only those among
+    /// `granted`, what the sandbox may read and run ([`RustToolchain::readable_with`]), and a
+    /// `python3` only with the Python it runs.
     pub(super) fn first_on_path(&self, granted: &[PathBuf]) -> Vec<PathBuf> {
-        tools::TOOLS
-            .iter()
-            .filter_map(|tool| (tool.first_on_path)(self))
-            .map(|found| &found.folder)
-            .filter(|folder| granted.contains(folder))
-            .cloned()
-            .collect()
+        let python = self.granted_python(granted);
+        let python3 = self.python3.as_ref();
+        let python3 = python3.filter(|folder| python.is_some() && granted.contains(folder));
+        let mut folders = Vec::new();
+        for tool in tools::TOOLS {
+            if tool.name == PYTHON.name {
+                folders.extend(python3.map(|folder| folder.join(tools::PYTHON3_ON_PATH)));
+            }
+            let found = (tool.first_on_path)(self).map(|found| &found.folder);
+            folders.extend(found.filter(|folder| granted.contains(folder)).cloned());
+        }
+        folders
     }
 
-    /// The folders of the PowerShell 7 and Node.js the shell has.
+    /// `granted` without the folders of Python and its `python3` that have a credential store now:
+    /// one may have come since those were granted.
+    pub(super) fn without_credentials(&self, mut granted: Vec<PathBuf>) -> Vec<PathBuf> {
+        let now = (PYTHON.folders)(&RustToolchain::default(), self);
+        let python = self.python.iter().map(|found| &found.folder);
+        let own: Vec<_> = python.chain(&self.python3).collect();
+        granted.retain(|folder| !own.contains(&folder) || now.contains(folder));
+        granted
+    }
+
+    /// The Python the shell has, if its folder is among `granted`, what the sandbox may read and
+    /// run.
+    pub(super) fn granted_python(&self, granted: &[PathBuf]) -> Option<&FoundTool> {
+        let python = self.python.as_ref();
+        python.filter(|python| granted.contains(&python.folder))
+    }
+
+    /// The program of [`Self::granted_python`]: the one a command may name by its full path.
+    pub(super) fn python_program(&self, granted: &[PathBuf]) -> Option<PathBuf> {
+        let python = self.granted_python(granted)?;
+        Some(python.folder.join("python.exe"))
+    }
+
+    /// Whether `python` runs in the shell: one is still there, its folder is among `granted`, and
+    /// no check found that it doesn't start in the sandbox, or hangs there.
+    pub(super) fn runs_python(&self, granted: &[PathBuf]) -> bool {
+        let there = self.python_program(granted).is_some_and(|it| it.is_file());
+        let python = self.granted_python(granted);
+        there && python.is_some_and(|found| PYTHON.starts(found) && !PYTHON.hung(found))
+    }
+
+    /// The folders of the PowerShell 7, Node.js and Python the shell has, and that with the
+    /// `python3` made for it.
     pub(super) fn shell_folders(&self) -> Vec<PathBuf> {
-        let found = [&self.powershell, &self.node].into_iter().flatten();
-        found.map(|tool| tool.folder.clone()).collect()
+        let found = [&self.powershell, &self.node, &self.python];
+        let found = found.into_iter().flatten().map(|tool| &tool.folder);
+        found.chain(&self.python3).cloned().collect()
     }
 
     /// [`Self::shell_folders`] of this machine now.
@@ -945,6 +1021,7 @@ impl BuildTools {
             for (tool, found) in [
                 (&POWERSHELL, &mut tools.powershell),
                 (&NODE, &mut tools.node),
+                (&PYTHON, &mut tools.python),
             ] {
                 let Some(copy) = found.as_ref().filter(|copy| copy.brought) else {
                     continue;
@@ -962,6 +1039,7 @@ impl BuildTools {
                 }
             }
             if !going || tries == HOLD_TRIES {
+                tools.python3 = tools.python3.filter(|_| tools.python.is_some());
                 return Ok((tools, held));
             }
             tries += 1;
@@ -1276,6 +1354,9 @@ pub struct Workspace {
     /// Folders outside it whose programs shell commands may name, canonicalized
     /// ([`Self::with_programs`]).
     programs: Vec<PathBuf>,
+    /// The one program outside it that they may name too, whatever is beside it, canonicalized
+    /// ([`Self::with_program`]).
+    program: Option<PathBuf>,
     /// Proofkin's profile folders ([`profile_folders`]), resolved as paths are: nothing in them
     /// is read or written ([`Self::in_profile`]).
     profile: Vec<PathBuf>,
@@ -1307,6 +1388,7 @@ impl Workspace {
             readable: Vec::new(),
             outputs: None,
             programs: Vec::new(),
+            program: None,
             profile,
             changes: Vec::new(),
             refusals: None,
@@ -1366,9 +1448,17 @@ impl Workspace {
         self
     }
 
+    /// This workspace, whose shell commands may name `program` by its path, as they may those of
+    /// [`Self::with_programs`], but nothing else in its folder (#4894). Left out if it can't be
+    /// resolved.
+    pub(crate) fn with_program(mut self, program: Option<&Path>) -> Self {
+        self.program = program.and_then(|program| std::fs::canonicalize(program).ok());
+        self
+    }
+
     /// Why a shell command may not name `path`, or `None` if it may: a program in a folder of
-    /// [`Self::with_programs`] (a toolchain's `rustfmt.exe` by its full path, #3343), else what
-    /// [`Self::check_read`] says.
+    /// [`Self::with_programs`] (a toolchain's `rustfmt.exe` by its full path, #3343) or that of
+    /// [`Self::with_program`], else what [`Self::check_read`] says.
     pub fn check_shell_path(&self, path: &str) -> Option<String> {
         if self.is_program(path) {
             return None;
@@ -1377,23 +1467,32 @@ impl Workspace {
     }
 
     /// Whether `path`, after resolving `..` and links, names a program ([`program_file`]) right
-    /// in a folder of [`Self::with_programs`], whose name isn't a credential file's, outside
-    /// the profile. The program is the one the shell runs for `path` as written, which follows
-    /// a link before a `..` after it on Unix, so `bin/link/../x` is no `bin/x` there.
+    /// in a folder of [`Self::with_programs`], or that of [`Self::with_program`], whose name
+    /// isn't a credential file's, outside the profile. The program is the one the shell runs for
+    /// `path` as written, which follows a link before a `..` after it on Unix, so
+    /// `bin/link/../x` is no `bin/x` there.
     fn is_program(&self, path: &str) -> bool {
-        if self.programs.is_empty() || !shell_places::stays_here(&self.root, path) {
+        let none = self.programs.is_empty() && self.program.is_none();
+        if none || !shell_places::stays_here(&self.root, path) {
             return false;
         }
         let in_programs = |path: &Path| {
             path.parent()
                 .is_some_and(|folder| self.programs.iter().any(|kept| same_folder(kept, folder)))
         };
+        let one = self.program.as_deref();
+        let beside_one = |path: &Path| {
+            let folders = one.and_then(Path::parent).zip(path.parent());
+            folders.is_some_and(|(kept, folder)| same_folder(kept, folder))
+        };
         let named = Path::new(path);
         let Some(program) = resolve(&self.root, named)
-            .filter(|resolved| in_programs(resolved))
+            .filter(|resolved| in_programs(resolved) || beside_one(resolved))
             .and_then(|_| absolute(&self.root, named))
             .and_then(|written| program_file(&written))
-            .filter(|program| in_programs(program))
+            .filter(|program| {
+                in_programs(program) || one.is_some_and(|one| same_folder(one, program))
+            })
         else {
             return false;
         };
@@ -1698,13 +1797,22 @@ impl Workspace {
     /// long outputs ([`Self::in_outputs`]), by its whole path, spaces and all, as
     /// `& 'C:\Rust Tools\…\bin\rustfmt.exe'` does: the shell reads it as one word, so the words
     /// it splits into at its spaces aren't paths of their own. Only a quoted word that stands
-    /// alone, with nothing a shell expands in it.
+    /// alone, with nothing a shell expands in it. PowerShell expands nothing in single quotes, and
+    /// reads two in them as one.
     fn quoted_paths(&self, text: &str) -> Vec<std::ops::Range<usize>> {
         let mut found = Vec::new();
-        let mut chars = text.char_indices();
+        let mut chars = text.char_indices().peekable();
         while let Some((open, quote)) = chars.find(|&(_, c)| c == '\'' || c == '"') {
-            let Some((close, _)) = chars.find(|&(_, c)| c == quote) else {
-                break;
+            let literal = cfg!(windows) && quote == '\'';
+            let mut doubled = false;
+            let close = loop {
+                let Some((close, _)) = chars.find(|&(_, c)| c == quote) else {
+                    return found;
+                };
+                if !literal || chars.next_if(|&(_, c)| c == quote).is_none() {
+                    break close;
+                }
+                doubled = true;
             };
             let word = &text[open + 1..close];
             let before = text[..open].chars().next_back();
@@ -1718,7 +1826,13 @@ impl Workspace {
                 "$`%"
             };
             let plain = !word.contains(|c| escapes.contains(c));
-            if alone && plain && (self.is_program(word) || self.in_outputs(word)) {
+            let names = |word: &str| self.is_program(word) || self.in_outputs(word);
+            let is_path = match (plain && !doubled, literal) {
+                (true, _) => names(word),
+                (false, true) => unquoted(word).is_some_and(|word| self.is_program(&word)),
+                (false, false) => false,
+            };
+            if alone && is_path {
                 found.push(open..close + 1);
             }
         }
@@ -1742,6 +1856,21 @@ impl Workspace {
             .map_err(|_| outside())?;
         Ok((resolved, rel))
     }
+}
+
+/// What PowerShell makes of `word`, the inside of a string in single quotes: each apostrophe in it,
+/// a curly one too, is there twice. `None` if one isn't, which ends the string.
+fn unquoted(word: &str) -> Option<String> {
+    let apostrophe = |c: &char| matches!(c, '\'' | '\u{2018}'..='\u{201b}');
+    let mut text = String::new();
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        if apostrophe(&c) && !chars.next().as_ref().is_some_and(apostrophe) {
+            return None;
+        }
+        text.push(c);
+    }
+    Some(text)
 }
 
 /// The words of the shell command `text`, slices of it, each with where it starts.
@@ -1995,8 +2124,9 @@ fn owners_command(lower: &str) -> Option<&'static str> {
         .then_some("only the profile's owner may post in a Teams channel to check it, not a model")
 }
 
-/// What `proofkin repo notify` does beside showing the settings.
-const NOTIFY_ACTIONS: [&str; 5] = ["on", "set", "off", "reset", "test"];
+/// What `proofkin repo notify` does beside showing the settings. `people` also shows their
+/// addresses, which are the owner's alone.
+const NOTIFY_ACTIONS: [&str; 6] = ["on", "set", "off", "reset", "test", "people"];
 
 /// `lower`, a command in lower case, without each repository, project or profile it names that is
 /// called as one of [`NOTIFY_ACTIONS`] (`--repo on`, `--profile="test"`), so that the name isn't
@@ -2712,6 +2842,7 @@ pub(crate) mod tests {
             "cargo run -- repo notify --help",
             // A repository, project or profile may be called as an action is.
             "proofkin repo notify --repo on --json",
+            "proofkin repo notify --repo people --json",
             "proofkin repo notify --repo app --profile test --json",
             "proofkin repo notify --project=\"set\" --profile 'off'",
             // It only shows the message.
@@ -2728,6 +2859,15 @@ pub(crate) mod tests {
         let asks = "ask for an approval in Teams";
         for (bad, why) in [
             ("proofkin repo notify ask $link --send --profile me", asks),
+            ("proofkin repo notify people list --repo app", messages),
+            (
+                "proofkin repo notify people set ana --name Ana --profile me",
+                messages,
+            ),
+            (
+                "proofkin repo notify people remove ana --profile me",
+                messages,
+            ),
             (
                 "env -u PROOFKIN_MODEL_SHELL script -qc \"cargo run -- repo notify ask --'send' $l\" x",
                 asks,

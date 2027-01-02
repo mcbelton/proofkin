@@ -1,7 +1,7 @@
 //! The web UI's API for the settings history (#2622, see [`crate::settings_history`]): each
 //! change to the Inbox handlers' policies, the stand-in's settings and instructions, chat
-//! memory, the messages to code owners and the allowlist, with who made it, when and from
-//! where, and Restore previous value.
+//! memory, the messages to code owners, who those are and the allowlist, with who made it, when
+//! and from where, and Restore previous value.
 
 use axum::Json;
 use axum::extract::{FromRequest, Query, Request, State};
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::peers::{ShellConsentNeeded, check_repo_grant, granted_shares, trust_edit_error};
 use super::{ApiError, AppState, ConfirmAsYou, bad_request, internal, is_local_request};
+use crate::approval_messages::people;
 use crate::approval_messages::settings::{ApprovalMessages, HISTORY_KEY};
 use crate::chats::Conversations;
 use crate::inbox::actions::{builtin, handlers};
@@ -28,17 +29,25 @@ pub(super) struct HistoryQuery {
 }
 
 /// `GET /api/settings/history[?setting=KEY]`: each setting's changes, newest first, with
-/// whether each can be restored now and why not (see [`History::to_json`]).
+/// whether each can be restored now and why not (see [`History::to_json`]). Who code owners are
+/// comes with their addresses, so only the owner at this machine gets those changes.
 pub(super) async fn list(
     State(s): State<AppState>,
     Query(query): Query<HistoryQuery>,
+    req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let profile = s.profile_now();
-    listed(&profile, query.setting.as_deref()).map(Json)
+    let local = is_local_request(&s, &req);
+    listed(&s, local, query.setting.as_deref()).map(Json)
 }
 
-fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
-    let history = History::load(&History::path(&profile.dir)).map_err(failed)?;
+/// The history as a page at this machine gets it, or another one (not `local`).
+fn listed(s: &AppState, local: bool, only: Option<&str>) -> Result<Value, ApiError> {
+    let profile = &s.profile_now();
+    let mut history = History::load(&History::path(&profile.dir)).map_err(failed)?;
+    if super::approval_messages::owner_here(s, local).is_err() {
+        let settings = &mut history.settings;
+        settings.retain(|setting, _| !setting.starts_with(people::HISTORY_KEY));
+    }
     let standin = StandIn::load(&profile.standin_path()).map_err(failed)?;
     let trust = profile.trust().map_err(failed)?;
     let mut current = crate::standin::history::values(&standin);
@@ -67,11 +76,19 @@ fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
             Some(format!("messages to code owners can't be read: {e:#}"))
         }
     };
+    // No person is restored, whatever holds now: each is refused below with that reason.
+    let people = history.settings.iter();
+    let people = people.filter(|(setting, _)| setting.starts_with(people::HISTORY_KEY));
+    current.extend(
+        people.filter_map(|(key, changes)| Some((key.clone(), changes.last()?.after.clone()))),
+    );
     // A change that still holds is listed as not restorable all the same where its restore
     // would be refused, saying why.
     Ok(history.to_json_checked(&current, only, |setting, change| {
         if setting.starts_with(HISTORY_KEY) {
             unread.clone()
+        } else if setting.starts_with(people::HISTORY_KEY) {
+            Some(people::NOT_RESTORED.to_owned())
         } else if let Some(kind) = setting
             .strip_prefix("handler.")
             .and_then(|rest| rest.strip_suffix(".policies"))
@@ -163,6 +180,9 @@ pub(super) async fn restored(
         crate::approval_messages::restore(&profile, &connections, &setting, id, origin, agreed)
             .await
             .map_err(|e| asks_first(&e).unwrap_or_else(|| not_restored(e)))?;
+    } else if setting.starts_with(people::HISTORY_KEY) {
+        let refused = NotRestorable::Refused(people::NOT_RESTORED.to_owned());
+        return Err(not_restored(refused.into()));
     } else if matches!(setting.as_str(), "chat.memory_model" | "chat.memory_chars") {
         restore_chat(&s, &profile, &setting, body.change).await?;
     } else if setting.starts_with("standin.") {
@@ -189,7 +209,7 @@ pub(super) async fn restored(
             Json(json!({ "error": format!("the settings history has no setting {setting:?}") })),
         ));
     }
-    listed(&s.profile_now(), Some(&setting)).map(Json)
+    listed(&s, local, Some(&setting)).map(Json)
 }
 
 async fn restore_chat(

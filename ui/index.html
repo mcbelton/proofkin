@@ -1195,7 +1195,7 @@
             <div class="card-head"><h3 id="setting-bring-tools-h">Tools for models' shell</h3></div>
             <div class="setting-about"></div>
             <button type="button" role="switch" class="merge-switch" id="plan-bring-tools" aria-checked="false" aria-describedby="plan-bring-tools-hint" disabled>Let Proofkin bring the tools a model's shell needs</button>
-            <p class="muted small setting-what" id="plan-bring-tools-hint">On by default. On Windows, when this machine lacks PowerShell 7 or Node.js as the agent starts, Proofkin downloads its own copy for its models' shell. With this off, install them yourself: without PowerShell 7, this agent takes no Copilot steps with a shell.</p>
+            <p class="muted small setting-what" id="plan-bring-tools-hint">On by default. On Windows, when this machine lacks PowerShell 7, Node.js or a Python for all users as the agent starts, Proofkin downloads its own copy for its models' shell. With this off, install them yourself: without PowerShell 7, this agent takes no Copilot steps with a shell.</p>
             <p class="form-error" id="plan-bring-tools-error" role="alert"></p>
           </section>
           <section class="card setting" aria-labelledby="setting-auto-limits-h" data-setting="auto-limits">
@@ -1501,7 +1501,7 @@
           <section class="card setting" aria-labelledby="setting-approval-messages-h" data-setting="approval-messages">
             <div class="card-head"><h3 id="setting-approval-messages-h">Ask code owners for approval</h3></div>
             <div class="setting-about"></div>
-            <p class="muted small">Once only someone else's approval is missing, a plan's pull request step asks for it in the channel. Send a test to yourself first. To see whether your organization lets Proofkin post in a channel, use Check a channel… on the Work IQ card.</p>
+            <p class="muted small">Once only someone else's approval is missing, a plan's pull request step asks for it in the channel, by mail or both. Send a test to yourself first. To see whether your organization lets Proofkin post in a channel, use Check a channel… on the Work IQ card.</p>
             <div class="approval-ask-open">
               <button type="button" class="btn small" id="approval-ask-open" data-icon="send" aria-describedby="approval-ask-open-hint">Ask for approval…</button>
               <p class="muted small" id="approval-ask-open-hint">For any open pull requests, by their links, also while messages are off. You see the message before it is sent.</p>
@@ -4074,11 +4074,11 @@
     <form id="approval-messages-form" novalidate>
       <div class="inbox-repo-head">
         <h2 id="approval-messages-h">Messages to the code owners</h2>
-        <p class="muted small">A message in a Teams channel that asks a pull request's code owners for their approval. Nothing changes until you press Save changes.</p>
+        <p class="muted small">A message in a Teams channel, by mail or both that asks a pull request's code owners for their approval. Nothing changes until you press Save changes.</p>
       </div>
       <div class="inbox-repo-body" id="approval-messages-body">
         <label class="check"><input type="checkbox" id="approval-messages-on" aria-describedby="approval-messages-on-hint"><span>Send messages for this repository</span></label>
-        <p class="muted small" id="approval-messages-on-hint">On: Proofkin may post them as you, in the channel below. Save first checks the channel, then shows you who can read it and asks. Off: nothing is sent.</p>
+        <p class="muted small" id="approval-messages-on-hint">On: Proofkin may send them as you, in the channel below, by mail or both. Save first checks the channel, then shows you who gets them and asks. Off: nothing is sent.</p>
         <fieldset class="field">
           <legend>Teams channel</legend>
           <label class="check"><input type="radio" name="approval-messages-way" id="approval-messages-way-pick" value="pick"><span>Choose from my teams</span></label>
@@ -4109,6 +4109,54 @@
         </fieldset>
         <label class="check"><input type="checkbox" id="approval-messages-mention" aria-describedby="approval-messages-mention-hint"><span>Mention the whole channel</span></label>
         <p class="muted small" id="approval-messages-mention-hint">On: each message can notify everyone in the channel. Off: it mentions only the people who can approve.</p>
+        <label class="check"><input type="checkbox" id="approval-messages-mail" aria-describedby="approval-messages-mail-hint"><span>Mail the people who can approve</span></label>
+        <p class="muted small" id="approval-messages-mail-hint">On: the same message also goes by mail, from your account, to those whose address you confirmed: at most 5 for a pull request, never its author, who pushed to it last or a team's members. Without a channel, it goes by mail only. Off: no mail.</p>
+        <section class="approval-people" aria-labelledby="approval-messages-people-h">
+          <h3 id="approval-messages-people-h">Who its code owners are</h3>
+          <p class="muted small" id="approval-messages-people-hint">GitHub gives only logins. Once you confirm who someone is, messages can mention them, and mail can reach them.</p>
+          <div class="approval-list-said" id="approval-messages-people-said" role="status"></div>
+          <button type="button" class="btn small" id="approval-messages-people" data-icon="invite" aria-describedby="approval-messages-people-hint">Confirm people…</button>
+        </section>
+        <fieldset class="field">
+          <legend>Reminder</legend>
+          <label class="check"><input type="checkbox" id="approval-messages-remind" aria-describedby="approval-messages-remind-hint"><span>Remind them once</span></label>
+          <p class="muted small" id="approval-messages-remind-hint">On: when the approval is still missing after the time below, one reminder goes the way the message went: in the channel, by mail or both. You can stop it on the step's card. Off: no reminder.</p>
+          <div class="inbox-repo-fields" id="approval-messages-remind-fields" hidden>
+            <div class="field narrow">
+              <label for="approval-messages-remind-after">Remind after, in working hours</label>
+              <input id="approval-messages-remind-after" type="number" min="1" max="40" step="1" inputmode="numeric" autocomplete="off" aria-describedby="approval-messages-remind-after-hint">
+              <span class="muted small" id="approval-messages-remind-after-hint">1 to 40. Only time within the working hours below counts, and the reminder goes only then.</span>
+            </div>
+            <div class="field">
+              <span id="approval-messages-days-h">Working days</span>
+              <div class="day-toggles" id="approval-messages-days" role="group" aria-labelledby="approval-messages-days-h">
+                <label class="day"><input type="checkbox" id="approval-messages-day-mon" value="mon"><span>Mon</span></label>
+                <label class="day"><input type="checkbox" id="approval-messages-day-tue" value="tue"><span>Tue</span></label>
+                <label class="day"><input type="checkbox" id="approval-messages-day-wed" value="wed"><span>Wed</span></label>
+                <label class="day"><input type="checkbox" id="approval-messages-day-thu" value="thu"><span>Thu</span></label>
+                <label class="day"><input type="checkbox" id="approval-messages-day-fri" value="fri"><span>Fri</span></label>
+                <label class="day"><input type="checkbox" id="approval-messages-day-sat" value="sat"><span>Sat</span></label>
+                <label class="day"><input type="checkbox" id="approval-messages-day-sun" value="sun"><span>Sun</span></label>
+              </div>
+            </div>
+            <div class="approval-hours">
+              <div class="field narrow">
+                <label for="approval-messages-from">From</label>
+                <input id="approval-messages-from" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 09:00…" aria-describedby="approval-messages-hours-hint">
+              </div>
+              <div class="field narrow">
+                <label for="approval-messages-to">To</label>
+                <input id="approval-messages-to" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. 17:00…" aria-describedby="approval-messages-hours-hint">
+              </div>
+            </div>
+            <span class="muted small" id="approval-messages-hours-hint">On a 24-hour clock, at least an hour, ending on the same day: 24:00 at the latest.</span>
+            <div class="field">
+              <label for="approval-messages-zone">Time zone</label>
+              <input id="approval-messages-zone" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Europe/Berlin…" aria-describedby="approval-messages-zone-hint">
+              <span class="muted small" id="approval-messages-zone-hint">Empty: this machine's own.</span>
+            </div>
+          </div>
+        </fieldset>
         <section class="approval-preview" aria-labelledby="approval-messages-preview-h">
           <h3 id="approval-messages-preview-h">Preview</h3>
           <div class="message-preview small" id="approval-messages-preview"></div>
@@ -4131,12 +4179,51 @@
   </template>
   </dialog>
 
+  <dialog id="approval-people-dialog" aria-labelledby="approval-people-h">
+  <template>
+    <form id="approval-people-form" novalidate>
+      <div class="inbox-repo-head">
+        <h2 id="approval-people-h">Who the code owners are</h2>
+        <p class="muted small">You say whose login it is. It is kept on this machine only, for every repository on the same host, and Save shows you what you confirm first.</p>
+      </div>
+      <div class="inbox-repo-body" id="approval-people-body">
+        <div class="approval-people-list" id="approval-people-list"></div>
+        <section class="approval-person" aria-labelledby="approval-person-h">
+          <h3 id="approval-person-h">Confirm a person</h3>
+          <div class="field">
+            <label for="approval-person-login">Login</label>
+            <input id="approval-person-login" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="e.g. octocat…" aria-describedby="approval-person-login-hint">
+            <span class="muted small" id="approval-person-login-hint"></span>
+          </div>
+          <div class="field">
+            <label for="approval-person-name">Name</label>
+            <input id="approval-person-name" type="text" spellcheck="false" autocomplete="off" placeholder="e.g. Ana Silva…" aria-describedby="approval-person-name-hint">
+            <span class="muted small" id="approval-person-name-hint">As messages name them.</span>
+          </div>
+          <div class="field">
+            <label for="approval-person-address">Work address (optional)</label>
+            <input id="approval-person-address" type="email" spellcheck="false" autocomplete="off" placeholder="e.g. ana@contoso.com…" aria-describedby="approval-person-address-hint">
+            <span class="muted small" id="approval-person-address-hint">A member of your organization: its directory is asked. Without one, messages name them, but don't mention them, and no mail reaches them.</span>
+          </div>
+        </section>
+      </div>
+      <div class="form-footer inbox-repo-foot">
+        <p class="form-error" id="approval-people-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" data-icon="close" id="approval-people-cancel">Close</button>
+          <button type="submit" class="btn primary" id="approval-people-save" data-icon="save">Save this person…</button>
+        </div>
+      </div>
+    </form>
+  </template>
+  </dialog>
+
   <dialog id="approval-ask-dialog" aria-labelledby="approval-ask-h">
   <template>
     <form id="approval-ask-form" novalidate>
       <div class="inbox-repo-head">
         <h2 id="approval-ask-h">Ask for approval</h2>
-        <p class="muted small">Asks in the repository's Teams channel for the approval that open pull requests still need. You see the message first, and nothing is sent until you press Send the message.</p>
+        <p class="muted small">Asks in the repository's Teams channel, and by mail where that is on, for the approval that open pull requests still need. You see the message first, and nothing is sent until you press Send the message.</p>
       </div>
       <div class="inbox-repo-body" id="approval-ask-body">
         <div class="field">
