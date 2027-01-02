@@ -21,6 +21,7 @@ proofkin setup work-drive --profile worker
 - [Consent and a dry run](#consent-and-a-dry-run)
 - [Windows](#windows)
 - [The mount task](#the-mount-task)
+- [When the drive isn't there](#when-the-drive-isnt-there)
 - [WSL](#wsl)
 - [macOS](#macos)
 - [Linux](#linux)
@@ -214,18 +215,73 @@ After the setup, on a laptop that uses Fast Startup:
    do), and that the battery is charged. Stop the agent.
 2. **Shut down** the laptop (not *Restart*), disconnect the power, and start it on battery.
 3. Sign in, still on battery. Within about a minute, the drive's letter is there in File
-   Explorer.
+   Explorer. An agent that starts at sign-in waits for it, up to two minutes; otherwise start the
+   agent now.
 4. Check the task: `schtasks /Query /TN "Proofkin\Mount work drive" /V /FO LIST`. Its *Last
    Result* should be 0.
 5. Run `proofkin doctor --profile P`: it should show the drive and the task as fine, and no last
-   failure, or one older than this start, in `mount.log`.
+   failure, or one older than this start, in `mount.log`. On the boss, Peers shows the worker
+   without a missing-drive line, and a step sent to it runs.
 6. Read the log: `Get-Content C:\ProgramData\Proofkin\mount.log`. There is none when no attempt
    ever failed. Only failures are in it: a few from this start, with the drive there now, are
    the retries doing their job.
+7. To see the missing-drive case, stop the agent, detach the drive (Disk Management › right-click
+   the drive's disk › Detach VHD), and start the agent, still on battery. Once it has started
+   (after its two minutes' wait, when the sign-in service starts it), [what the worker
+   does](#when-the-drive-isnt-there) shows: Peers and `proofkin doctor --profile P` give the
+   missing-drive line and no advice to install the tools on the drive, and a step sent to the
+   worker is refused with that reason.
+8. Mount the drive again, still on battery (attach the file in Disk Management, or run the task as
+   below), and leave the agent running. Doctor shows the drive at once. The agent looks within a
+   minute, then measures its tools: Peers drops the line and shows their versions, and the refused
+   step, sent again or resumed, runs.
 
 If the letter isn't there, `mount.log` says why. To try again without a restart, run `schtasks
 /Run /TN "Proofkin\Mount work drive"` in an administrator's terminal, or run `proofkin setup
 work-drive --profile P`.
+
+## When the drive isn't there
+
+The mount task makes the drive appear, but it can be late or fail, and the worker must not
+mistake that for a broken machine. An agent knows its drive is missing when its work folder, or
+a toolchain cache a variable moved (`CARGO_HOME`, `RUSTUP_HOME`, npm's cache and the like), is on
+a drive letter Windows has no drive for (or, with the setup's record of the drive, has another
+volume for). Then:
+
+- **At sign-in it waits.** An agent that starts when someone signs in waits for its drive, up to
+  two minutes, before it goes on. With the drive there in time, it notices nothing.
+- **It says one thing.** When the drive is still missing, the agent says so, and nothing else:
+
+  > The work drive Z: isn't mounted: restart Windows, or run `proofkin setup work-drive
+  > --profile belton`
+
+  The letter is the missing drive's and the profile is the agent's own. When the work folder and
+  the caches are on more than one missing drive, it adds the others: *Not mounted either: Y:*.
+- **It takes no work.** The agent refuses new steps, with that line as the reason, until the
+  drive is there. It doesn't run them with no work folder, so no check fails for a tool it can't
+  find. It refuses pull request reviews too. Send or resume the refused work once the drive is
+  back. When the drive goes while a pull request step runs, the step's next round waits for it.
+- **It looks again every minute.** When the drive is there, the agent measures its tools anew,
+  and goes on, with no restart of the agent or of Windows. If its work folder can't be used
+  then, it says so instead, and doctor says why.
+- **Claude and Codex need their Node.js.** When that is on the missing drive, their agent can't
+  connect until the drive is back: meanwhile Peers shows it offline, and its own output and doctor
+  give the line.
+- **Peers and doctor show the one line** in place of the tools that are missing because of the
+  drive. Peers doesn't say *Rust doesn't answer there: its clippy, fmt and test checks will
+  fail*, and neither it nor `proofkin doctor --profile <profile>` says *MISS Rust: install Rust
+  with rustup*. Doctor shows it as `MISS work drive`. Doctor's other lines, and any tool that
+  is broken and isn't on the drive, stay as they were.
+
+**Reinstalling Rust or Node.js isn't the remedy.** They are installed: rustup's toolchains and
+Cargo live in the drive's `RUSTUP_HOME` and `CARGO_HOME`, and the `PATH` folders of Node.js or
+another tool may be on it too. While the drive isn't there, they can't be found, and a new rustup
+elsewhere finds no toolchain; `winget install Rustlang.Rustup` says that it is installed
+already, and a second copy installed elsewhere is not what the caches and the setup expect.
+What is missing is the drive: mount it by restarting Windows, or with `proofkin setup
+work-drive --profile P`, which repairs the [mount task](#the-mount-task) too. A tool installed
+somewhere else, such as in Program Files, is not explained by the drive, and keeps its own line
+and advice.
 
 ## WSL
 

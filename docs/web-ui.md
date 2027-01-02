@@ -1650,6 +1650,11 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   that helps on its machine. A peer that reports PowerShell 7 as missing takes no Copilot steps
   with a shell: its row says so, and why, without opening **Details**, unless only the check in
   the sandbox got no answer, which refuses nothing. **Auto** prefers another peer for such a task.
+  When a peer reports that its [work drive](work-drive.md) isn't mounted
+  ([#5056](https://github.com/mcbelton/proofkin/issues/5056)), its row says so in one line, with
+  what to do. The peer leaves out the tools that went with the drive, so each tool and warning
+  that is still listed is a problem of its own. The line goes once the drive is back and the peer
+  has measured its tools again.
   A peer that doesn't share its machine's readings lists PowerShell 7 alone, and one that sends no
   report, such as one on an older release, shows no list. **Settings › This agent › Tools for
   models' shell** (`bring_tools`, on by default) lets

@@ -77,7 +77,7 @@ line after the heading says which set it and whether the agent can use it:
 | --- | --- | --- |
 | `OK work folder`: `D:\proofkin (the profile's own setting): the worktrees in D:\proofkin\worktrees\worker, the clones in D:\proofkin\repos\worker` | The folder is there. The line also says when the profile's own setting wins over `PROOFKIN_WORK_DIR`. | Nothing. |
 | `NOTE work folder`: `… isn't made yet: the agent makes it as it starts` | A folder above it is there, it isn't. | Nothing. |
-| `MISS work folder`: `… isn't there, nor is its drive: the agent won't start until it is (mount the drive), or change it: proofkin profile set work-dir <folder> --profile worker` | No folder above it is there either, so the agent can't make it, and refuses to start. | Mount the drive, or set another work folder. |
+| `MISS work folder`: `… isn't there, nor is its drive: the agent takes no work until it is (mount the drive), or change it: proofkin profile set work-dir <folder> --profile worker` | No folder above it is there either, so the agent can't make it. On Windows it starts without the drive and [refuses work until it is there](work-drive.md#when-the-drive-isnt-there); a network share that isn't there keeps it from starting. | Mount the drive, or set another work folder. |
 | `MISS work folder`: `… isn't an absolute path: the agent won't start with it, and the worktrees and clones stay next to the profiles folder` | `PROOFKIN_WORK_DIR`, or a profile edited by hand, names a relative path. | Set an absolute path: `proofkin profile set work-dir <folder> --profile worker`. |
 
 ## Windows

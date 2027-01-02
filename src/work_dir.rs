@@ -158,8 +158,9 @@ pub fn set(profile: &Profile, dir: Option<&Path>) -> Result<Change> {
 
 /// Checks, as an agent starts with `profile`, that its work folder, if it has one, can be used:
 /// an absolute path, which it makes if it isn't there and writes in, outside the folders tasks
-/// may not use. So its tasks never start in a work folder that is gone, on a drive that isn't
-/// mounted, say. Fails saying what set it and how to fix it.
+/// may not use. So its tasks never start in a work folder that is gone. Fails saying what set it
+/// and how to fix it. Without its drive, an agent on Windows starts and takes no work
+/// ([`crate::agent::WorkDrive`]).
 pub fn ready(profile: &Profile) -> Result<()> {
     let env = profile.work_dir_env();
     let Some(set) = profile.work_dir_setting_with(env.as_deref()) else {
@@ -237,8 +238,8 @@ pub(crate) fn finding(profile: &Profile, env: Option<&OsStr>) -> Option<Finding>
         (
             Status::Miss,
             format!(
-                "{path} ({from}) isn't there, nor is its drive: the agent won't start until it \
-                 is (mount the drive), or change it: {fix}"
+                "{path} ({from}) isn't there, nor is its drive: the agent takes no work until \
+                 it is (mount the drive), or change it: {fix}"
             ),
         )
     };

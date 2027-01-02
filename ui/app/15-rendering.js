@@ -914,6 +914,7 @@ function peerCard(p, boss) {
         }) : null,
         // When it is usually away, learned from when it connected and went away (#1943).
         away ? el("span", { class: "peer-absences", title: away.title, text: ` · usually ${away.list}` }) : null),
+      peerDriveWarning(p),
       peerNoShell(p),
       peerRustWarnings(p),
       el("div", { class: "peer-details", id: detailsId, hidden: !open },
@@ -2110,6 +2111,20 @@ function machineChart(chart) {
     el("span", { class: "chart-said", text: chart.said }));
 }
 
+/** Whether `tool` is a peer's line of a work drive it can't use now (#5056), by the name
+ * src/agent/work_drive.rs gives it. The peer leaves out of its report what went with the drive, so
+ * everything else it says stands. */
+function isDriveLine(tool) {
+  return tool.name === "Work drive" && !tool.ok;
+}
+
+/** Why a peer takes no work without its work drive, in its words, as a warning chip. Null when it
+ * has no such line, as an older one never does. */
+function peerDriveWarning(p) {
+  const why = p.tools?.find(isDriveLine)?.why;
+  return why ? el("span", { class: "machine-warnings" }, el("span", { class: "badge warn", text: why })) : null;
+}
+
 /** A warning chip for each of a peer's folders whose Rust toolchain will fail its Cargo
  * checks, as its agent measured it ("app: Rust 1.93.1, needs 1.94: its clippy and test checks
  * will fail"), and for each tool those checks need that is missing or too old there, with its
@@ -2128,10 +2143,11 @@ function peerToolchainWarnings(p) {
 /** The tools a model's shell needs, as the peer reports them (#4895), a line each: OK with its
  * version, its size when Proofkin brought it, and, while that is an older copy, that a newer one
  * is on its way or why it couldn't be brought; one that Proofkin is bringing there; or MISS
- * with why, with why Proofkin couldn't bring it, and what helps on its machine. Null for a peer
- * that sends no report, as older ones don't: that says nothing of them. */
+ * with why, with why Proofkin couldn't bring it, and what helps on its machine. Its work drive's
+ * line is on its row (peerDriveWarning). Null for a peer that sends no report, as older ones don't:
+ * that says nothing of them. */
 function peerTools(p) {
-  const tools = p.tools ?? [];
+  const tools = (p.tools ?? []).filter((tool) => !isDriveLine(tool));
   if (!tools.length) return null;
   return el("ul", { class: "peer-tools", "aria-label": "Tools for its models' shell" }, tools.map((tool) => {
     const name = [tool.name, tool.version].filter(Boolean).join(" ");

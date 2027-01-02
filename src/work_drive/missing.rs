@@ -79,6 +79,11 @@ impl MissingDrive {
         self.on_path.iter().any(named)
     }
 
+    /// Whether `path` is on one of the drives that aren't mounted.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        letter_of(path).is_some_and(|on| on == self.letter || self.others.contains(&on))
+    }
+
     /// Whether rustup's toolchains are on the drive, so that a rustup elsewhere finds none.
     pub fn has_toolchains(&self) -> bool {
         self.toolchains

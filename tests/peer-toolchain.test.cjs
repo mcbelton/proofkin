@@ -7,7 +7,7 @@ const { loadApp, slice } = require("./app-loader.cjs");
 
 const code = slice("function peerToolchainWarnings(", "/** The peer whose machine limits");
 const vmApi = vm.runInContext(
-  `${code};({ peerToolchainWarnings, peerRustWarnings, peerTools, peerNoShell })`,
+  `${code};({ peerToolchainWarnings, peerRustWarnings, peerTools, peerNoShell, peerDriveWarning })`,
   Object.assign(loadApp({}), { el: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat().filter(Boolean) }) }),
 );
 const chips = (peer) => JSON.parse(JSON.stringify(vmApi.peerToolchainWarnings(peer) ?? null));
@@ -117,6 +117,48 @@ const unchecked = { name: "PowerShell 7", ok: false, unchecked: true, why: "the 
 assert.equal(vmApi.peerNoShell({ tools: [unchecked] }), null);
 assert.deepEqual(toolLines([unchecked]), [["badge warn", "MISS PowerShell 7 · the sandbox didn't start"]]);
 
+// A work drive that isn't there (#5056): a line of `tools` by the name and with the words of
+// src/agent/work_drive.rs, which leaves out of the report what the drive took away. All a card says
+// of its tools, its row first, then its Details:
+const shownOf = (peer) => ["peerDriveWarning", "peerNoShell", "peerRustWarnings", "peerToolchainWarnings", "peerTools"]
+  .flatMap((name) => nodes(plain(vmApi[name](peer)) ?? "").filter((n) => n.tag === "li" || /^badge warn/.test(n.attrs?.class ?? "")))
+  .filter((n, _, all) => !all.some((li) => li.tag === "li" && li !== n && nodes(li).includes(n))).map(said);
+const notMounted = "The work drive Z: isn't mounted: restart Windows, or run `proofkin setup work-drive --profile P`";
+const drive = (why) => ({ name: "Work drive", ok: false, why });
+const seven = { name: "PowerShell 7", ok: true, version: "7.7.1" };
+const rustThere = { name: "Rust", ok: true, version: "1.101.0" };
+// One line, in the peer's words: a drive, two at once, and one that is back without a usable folder.
+for (const why of [notMounted, `${notMounted}. Not mounted either: W:`,
+  "The work folder can't be used: run `proofkin doctor --profile P`"]) {
+  assert.deepEqual(shownOf({ name: "bob", tools: [drive(why)], toolchain_warnings: [] }), [why]);
+}
+// What the peer still reports isn't the drive's: a Rust and a Node.js that it didn't take away too.
+const noRust = { name: "Rust", ok: false, why: "not found", help: "install Rust with rustup (https://rustup.rs)" };
+const oldNode = { name: "Node.js", ok: false, why: "16.20.2 is too old: it needs 18.0.0 or later", help: "install Node.js 18 or later (https://nodejs.org)" };
+const noChecks = [
+  { share: "app", text: "Rust doesn't answer there: its clippy, fmt and test checks will fail" },
+  { share: "web", text: "Node isn't installed: its test check will fail; fix: install Node.js (nvm install --lts, or https://nodejs.org)" },
+];
+const own = (tools) => [
+  "Takes no Copilot steps with a shell: PowerShell 7 is missing there (not found)",
+  ...noChecks.map((w) => `${w.share}: ${w.text}`),
+  ...tools,
+  `MISS PowerShell 7 · not found · On its machine: ${install}`,
+  `MISS Rust · not found · On its machine: ${noRust.help}`,
+  `MISS Node.js · ${oldNode.why} · On its machine: ${oldNode.help}`,
+];
+const others = { tools: [git, missing, noRust, oldNode], toolchain_warnings: noChecks };
+assert.deepEqual(shownOf({ ...others, tools: [drive(notMounted), ...others.tools] }), [notMounted, ...own(["OK Git 2.54.0"])]);
+// The drive is back and the tools were measured anew: its line goes. Without it nothing is hidden.
+assert.deepEqual(shownOf({ tools: [seven, rustThere], toolchain_warnings: [] }), ["OK PowerShell 7 7.7.1", "OK Rust 1.101.0"]);
+assert.deepEqual(shownOf(others), own(["OK Git 2.54.0"]));
+// An older peer sends no tools: its folders' warnings stay as they were.
+assert.deepEqual(shownOf({ toolchain_warnings: noChecks }), noChecks.map((w) => `${w.share}: ${w.text}`));
+// A connected peer's row and a digital worker's say it before Details opens.
+assert.match(render, /peerDriveWarning\(p\),\s*peerNoShell\(p\),/);
+assert.match(require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "ui", "workers.js"), "utf8"),
+  /peerDriveWarning\(peer\) : null,\s*peer \? peerNoShell\(peer\)/);
+
 // A peer's words stay text, never markup.
 const markup = "<img src=x onerror=alert(1)>";
 const hostile = plain(vmApi.peerTools({ tools: [
@@ -135,9 +177,10 @@ assert.match(render, /peerToolchainWarnings\(p\),\s*peerTools\(p\),/);
 console.log("ok: peer toolchain chips");
 
 // With a page's state (tests/ui.rs, a_workers_tools_reach_its_row_on_the_peers_page): what each
-// peer's row, then its Details, say of its tools.
+// peer's row (its work drive first), then its Details, say of its tools.
 if (process.argv[3]) {
   const { peers } = JSON.parse(require("node:fs").readFileSync(process.argv[3], "utf8"));
   console.log(JSON.stringify(Object.fromEntries(peers.map((p) => [p.name,
-    [vmApi.peerNoShell(p) ? noShell(p.tools) : null, ...(vmApi.peerTools(p) ? toolLines(p.tools).map(([, text]) => text) : [])]]))));
+    [vmApi.peerDriveWarning(p) ? said(plain(vmApi.peerDriveWarning(p))) : vmApi.peerNoShell(p) ? noShell(p.tools) : null,
+      ...(vmApi.peerTools(p) ? toolLines(p.tools).map(([, text]) => text) : [])]]))));
 }

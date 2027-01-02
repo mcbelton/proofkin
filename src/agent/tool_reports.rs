@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use iroh::EndpointId;
 
+use super::work_drive::Away;
 use super::{Agent, Inner, TOOLCHAIN_POLL};
 use crate::llm::policy::tools::{POWERSHELL, PYTHON, TOOLS, no_powershell};
 use crate::protocol::ToolReport;
-use crate::tool_check::ToolCheck;
+use crate::tool_check::{ToolCheck, explained};
 
 /// How long after a check that didn't find in the sandbox the PowerShell 7 the machine has, found
 /// no sandbox or got no answer of it or of Python, it is made again: what kept it from starting, such as a busy
@@ -32,9 +33,25 @@ pub(super) struct KnownTools {
     found: Option<Vec<ToolReport>>,
     /// Those Proofkin is bringing, until a check has seen them, and those it couldn't bring.
     brought: Vec<ToolReport>,
+    /// The work drive that isn't there: its line stands for the tools it took away (#5056).
+    drive: Option<Away>,
 }
 
 impl KnownTools {
+    /// Takes in where the work drive is now. Once it went, what was found of the tools it took
+    /// away no longer holds.
+    pub(super) fn set_drive(&mut self, drive: Option<Away>) {
+        if let (Some(away), Some(checked)) = (&drive, &mut self.checked) {
+            checked.retain(|tool| !away.missing.explains(&tool.name) || !tool.ok);
+        }
+        self.drive = drive;
+    }
+
+    /// The line of the work drive that isn't there.
+    pub(super) fn drive_line(&self) -> Option<ToolReport> {
+        self.drive.as_ref().map(Away::line)
+    }
+
     /// Its report to its peers, a line a tool. None while there is nothing to say of any.
     pub(super) fn report(&self) -> Option<Vec<ToolReport>> {
         let mut report = self.checked.clone().unwrap_or_default();
@@ -67,6 +84,10 @@ impl KnownTools {
                 None if self.has(&tool.name) => {}
                 None => report.push(tool.clone()),
             }
+        }
+        if let Some(away) = &self.drive {
+            report.retain(|tool| !explained(tool, &away.missing));
+            report.insert(0, away.line());
         }
         (!report.is_empty()).then_some(report)
     }
@@ -143,7 +164,7 @@ impl Agent {
 impl Inner {
     /// Takes in what `learn` learned of the tools, and tells the peers when that changes the
     /// report.
-    fn know_tools(&self, learn: impl FnOnce(&mut KnownTools)) {
+    pub(super) fn know_tools(&self, learn: impl FnOnce(&mut KnownTools)) {
         let mut slots = self.slots.lock().unwrap();
         let before = slots.tools.report();
         learn(&mut slots.tools);
@@ -173,7 +194,10 @@ impl Inner {
         }
     }
 
-    async fn check_tools(&self, tools: &dyn ToolCheck) {
+    /// One check at a time: what one that began before the work drive came back found never
+    /// replaces what a later one did.
+    pub(super) async fn check_tools(&self, tools: &dyn ToolCheck) {
+        let _measuring = self.measuring.lock().await;
         // What the check finds is there, so an earlier look mustn't say that it isn't.
         self.look_for_shell_tools().await;
         let there: Vec<String> = {
@@ -182,6 +206,8 @@ impl Inner {
             brought.map(|tool| tool.name.clone()).collect()
         };
         let reports = tools.check().await;
+        // Before its peers hear of tools that only went with the drive.
+        self.notice_missing_drive().await;
         self.know_tools(|known| {
             known.take_check(reports);
             let seen = |tool: &ToolReport| tool.brought && there.contains(&tool.name);
@@ -611,6 +637,7 @@ pub(crate) mod tests {
                 checked: Some(vec![copy(version)]),
                 found: Some(vec![copy(version)]),
                 brought: vec![tool.clone()],
+                ..KnownTools::default()
             };
             let report = known.report();
             assert_eq!(no_powershell(report.as_deref()), None);
@@ -691,6 +718,7 @@ pub(crate) mod tests {
             checked: Some(vec![no_sandbox]),
             found: Some(vec![powershell(None)]),
             brought: vec![failed],
+            ..KnownTools::default()
         };
         let report = known.report().unwrap();
         assert!(!report[0].ok && report[0].failed.is_some(), "{report:?}");

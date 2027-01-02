@@ -61,6 +61,7 @@ mod slots;
 mod tasks;
 mod tool_reports;
 mod upgrade_holds;
+mod work_drive;
 mod workspace;
 pub(crate) use approvals::ApprovalSteps;
 pub use approvals::{Answer, ApprovalAsk, ApprovalInfo, CHANGES_ASKED};
@@ -93,6 +94,7 @@ pub use queues::{PeerQueue, QueuePlace};
 use slots::Slots;
 pub(crate) use tasks::PAST_LIMIT;
 pub use upgrade_holds::{BranchHold, BranchHolds, PinnedWait};
+pub use work_drive::{WORK_DRIVE, WorkDrive};
 
 #[cfg(test)]
 use chat::ContextReleasePause;
@@ -309,6 +311,9 @@ pub struct AgentConfig {
     /// [`crate::llm::policy::tools::look`]), often: one that isn't there isn't in the sandbox
     /// either. None: it looks for none.
     pub shell_tools: Option<ShellToolsProbe>,
+    /// Looks for the drive of its work folder and toolchain caches (#5056): it takes no work
+    /// while that isn't mounted. None: it has no such drive to look for.
+    pub work_drive: Option<WorkDrive>,
     /// Reviews pull requests for peers its owner opts in for (see
     /// [`crate::pulls::peer_review`]). None: it reviews for no one.
     pub reviewer: Option<Arc<dyn crate::pulls::peer_review::PeerReviewer>>,
@@ -421,6 +426,7 @@ impl AgentConfig {
             shell_tools: None,
             tool_path: None,
             tool_check: None,
+            work_drive: None,
             reviewer: None,
             accounts: None,
             peer_usage: None,
@@ -1634,6 +1640,12 @@ struct Inner {
     shell_tools: Option<tokio::sync::Mutex<ShellToolsProbe>>,
     /// Whether it checks them in the sandbox (see [`AgentConfig::tool_check`]).
     checks_tools: bool,
+    /// See [`AgentConfig::work_drive`], and why it takes no work while that isn't there.
+    work_drive: Option<WorkDrive>,
+    drive_away: watch::Sender<Option<work_drive::Away>>,
+    /// Held while its tools are measured, so that what an earlier measure found never replaces
+    /// what a later one did.
+    measuring: tokio::sync::Mutex<()>,
     /// Asks GitHub about its linked repositories (see [`Inner::watch_github_policy`]).
     github_policy: Option<Arc<dyn crate::github_policy::GithubPolicy>>,
     /// What GitHub last answered, by folder: the repository checked, when it was asked, and
@@ -1921,6 +1933,9 @@ impl Agent {
             .map_or(config.model_refusal_wait, |profile| {
                 profile.config.model_refusal_wait()
             });
+        let away = (config.work_drive.as_ref())
+            .and_then(|drive| drive.missing.clone())
+            .map(work_drive::Away::new);
         let inner = Arc::new(Inner {
             name: config.name,
             upgrades: peer_upgrade::Upgrades::new(
@@ -1984,6 +1999,9 @@ impl Agent {
             share_tools: Mutex::default(),
             shell_tools: config.shell_tools.map(tokio::sync::Mutex::new),
             checks_tools: config.tool_check.is_some(),
+            work_drive: config.work_drive,
+            drive_away: watch::Sender::new(away.clone()),
+            measuring: Default::default(),
             github_policy: config.github_policy,
             repo_checks: Mutex::default(),
             github_recheck: config.github_recheck,
@@ -2093,6 +2111,7 @@ impl Agent {
                 .watch_delegation
                 .then(|| Mutex::new(crate::unusual::Watch::default())),
         });
+        inner.slots.lock().unwrap().tools.set_drive(away);
         if inner.machine.is_some() {
             tokio::spawn(inner.clone().watch_machine());
         }
@@ -2102,6 +2121,7 @@ impl Agent {
         if inner.rust_tools.is_some() || inner.tool_path.is_some() {
             tokio::spawn(inner.clone().watch_toolchains());
         }
+        tokio::spawn(inner.clone().watch_work_drive(config.tool_check.clone()));
         if let Some(tools) = config.tool_check {
             tokio::spawn(inner.clone().watch_tools(tools));
         }
@@ -3254,10 +3274,15 @@ impl Inner {
         let toolchains = self.toolchains.lock().unwrap();
         let share_tools = self.share_tools.lock().unwrap();
         let repo_checks = self.repo_checks.lock().unwrap();
+        let away = self.drive_away.borrow().clone();
         for share in &mut shares {
             share.links_read = !unread;
             share.toolchain = toolchains.get(&share.name).cloned();
             share.tools = share_tools.get(&share.name).cloned().unwrap_or_default();
+            if let Some(away) = &away {
+                let folders = self.shares.lock().unwrap();
+                away.clear(share, folders.get(&share.name).map(|s| s.path.as_path()));
+            }
             share.github_check = repo_checks
                 .get(&share.name)
                 .filter(|(slug, _, _)| {
@@ -3423,49 +3448,62 @@ impl Inner {
         }
         let mut shutdown = self.shutdown.subscribe();
         loop {
-            let shares = self.shares.lock().unwrap().shares.clone();
-            let due = self.toolchains.lock().unwrap().due(&shares, Instant::now());
-            if !due.is_empty() {
-                let (rust, path) = (self.rust_tools.clone(), self.tool_path.clone());
-                let root = self.worktrees_dir.clone();
-                let measured = tokio::task::spawn_blocking(move || {
-                    due.into_iter()
-                        .map(|share| {
-                            let toolchain = rust.as_ref().and_then(|rust| {
-                                crate::setup::share_toolchain(&**rust, &share, &root)
-                            });
-                            let tools = path
-                                .as_deref()
-                                .map(|path| crate::check_tools::share_tools(&share, path))
-                                .unwrap_or_default();
-                            (share, toolchain, tools)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default();
-                let now = Instant::now();
-                let changed = {
-                    let mut toolchains = self.toolchains.lock().unwrap();
-                    let mut share_tools = self.share_tools.lock().unwrap();
-                    share_tools.retain(|name, _| shares.iter().any(|s| &s.name == name));
-                    measured
-                        .into_iter()
-                        .fold(false, |changed, (share, toolchain, tools)| {
-                            let rust_changed = toolchains.record(&share, now, toolchain);
-                            let told = share_tools.insert(share.name.clone(), tools.clone());
-                            rust_changed || told.unwrap_or_default() != tools || changed
-                        })
-                };
-                if changed {
-                    self.send_shares();
-                }
-            }
+            self.measure_toolchains(false).await;
             tokio::select! {
                 _ = tokio::time::sleep(TOOLCHAIN_POLL) => {}
                 _ = self.shares_changed.notified() => {}
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
             }
+        }
+    }
+
+    /// Measures those of [`Inner::watch_toolchains`] that are due, or all of them `anew`, as once
+    /// the work drive is back (#5056).
+    async fn measure_toolchains(&self, anew: bool) {
+        let _measuring = self.measuring.lock().await;
+        if anew {
+            *self.toolchains.lock().unwrap() = Default::default();
+        }
+        let shares = self.shares.lock().unwrap().shares.clone();
+        let due = self.toolchains.lock().unwrap().due(&shares, Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        let (rust, path) = (self.rust_tools.clone(), self.tool_path.clone());
+        let root = self.worktrees_dir.clone();
+        let measured = tokio::task::spawn_blocking(move || {
+            due.into_iter()
+                .map(|share| {
+                    let toolchain = rust
+                        .as_ref()
+                        .and_then(|rust| crate::setup::share_toolchain(&**rust, &share, &root));
+                    let tools = path
+                        .as_deref()
+                        .map(|path| crate::check_tools::share_tools(&share, path))
+                        .unwrap_or_default();
+                    (share, toolchain, tools)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        // Before its peers hear of tools that only went with the drive.
+        self.notice_missing_drive().await;
+        let now = Instant::now();
+        let changed = {
+            let mut toolchains = self.toolchains.lock().unwrap();
+            let mut share_tools = self.share_tools.lock().unwrap();
+            share_tools.retain(|name, _| shares.iter().any(|s| &s.name == name));
+            measured
+                .into_iter()
+                .fold(false, |changed, (share, toolchain, tools)| {
+                    let rust_changed = toolchains.record(&share, now, toolchain);
+                    let told = share_tools.insert(share.name.clone(), tools.clone());
+                    rust_changed || told.unwrap_or_default() != tools || changed
+                })
+        };
+        if changed {
+            self.send_shares();
         }
     }
 

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UNMOUNTED-WORK-DRIVE-SHOWN-5056",
+      "area": "ui",
+      "claim": "A worker whose work drive isn't mounted says so on its row under Connected peers, in its own words (the work drive's name and how to mount it), and the tools it still reports as missing stay in its Details (issue #5056).",
+      "tests": [
+        "ui::a_workers_unmounted_work_drive_shows_on_its_row_and_missing_tools_stay_in_details"
+      ]
+    }
+  ]
+}

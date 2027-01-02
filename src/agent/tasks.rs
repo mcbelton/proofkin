@@ -850,6 +850,7 @@ impl Inner {
         origin: Option<&Origin>,
         run: &mut TaskRun,
     ) -> Result<Served> {
+        self.refuse_without_drive().await?;
         if task.question_only
             && (task.team.is_some()
                 || !task.mcp.is_empty()
@@ -973,6 +974,12 @@ impl Inner {
             ready
                 .await
                 .expect("a queued task stays until scheduled or cancelled");
+            // While it waited, the work drive may have gone.
+            if let Err(e) = self.refuse_without_drive().await {
+                run.granted = None;
+                self.uncount(id, run);
+                return Err(e);
+            }
             // While it waited, the owner may have taken back what their folder gave this worker.
             let given: Vec<String> = ctx
                 .mcp

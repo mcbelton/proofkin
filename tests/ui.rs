@@ -855,6 +855,50 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
     );
 }
 
+/// #5056: The worker's row shows its drive warning verbatim; missing tools stay in Details.
+#[tokio::test]
+async fn a_workers_unmounted_work_drive_shows_on_its_row_and_missing_tools_stay_in_details() {
+    let home = tempfile::tempdir().unwrap();
+    let (page, server) = signoff_page(Profile::open_in(home.path(), "boss").unwrap(), None).await;
+    let missing = |name: &str, why: &str| proofkin::protocol::ToolReport {
+        name: name.into(),
+        why: Some(why.into()),
+        ..Default::default()
+    };
+    let warning = "The work drive W: isn't mounted: restart Windows, or run `proofkin setup \
+                   work-drive --profile w4`";
+    let no_drive = missing(proofkin::agent::WORK_DRIVE, warning);
+    let tools = vec![no_drive, missing("Rust", "not found")];
+    let mut config = AgentConfig::new("w4", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.trust.allow(signoff_peer("boss", page.agent.id()));
+    config.tool_check = Some(Arc::new(FoundTools(tools)));
+    let (worker, _events) = Agent::bind(config).await.unwrap();
+    page.agent.allow(signoff_peer("w4", worker.id()));
+    page.agent.connect(worker.addr()).await.unwrap();
+    let ready = || page.agent.peers().len() == 1 && page.agent.peer_tools().len() == 1;
+    wait_until("the boss was told the worker's tools", ready).await;
+
+    let state = fresh_state(page.port, &page.token, "/api/state").await;
+    let shown = home.path().join("page-state.json");
+    std::fs::write(&shown, state.to_string()).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("peer-toolchain.test.cjs"))
+        .arg(root.join("ui").join("app.js"))
+        .arg(&shown)
+        .output()
+        .expect("node must be installed to run the peer toolchain tests");
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let drawn: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(drawn, json!({"w4": [warning, "MISS Rust · not found"]}));
+    page.agent.shutdown().await;
+    server.stopped().await.unwrap();
+    worker.shutdown().await;
+}
+
 /// Issue #5269: the verdict on a progress event's draw, from given times and counts
 /// (tests/task-draw-budget.test.cjs): the same page passes on a runner half as fast, and one that
 /// draws twice the cards, or twice as slowly, fails at both speeds.
