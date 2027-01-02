@@ -387,6 +387,7 @@ function workerNode(w) {
       el("span", { class: "sub", text: `${runs} · ${where}` }),
       workerHasNode(w),
       // The tools its models' shell needs, as it reports them while it is connected (#4895).
+      peer ? peerDriveWarning(peer) : null,
       peer ? peerNoShell(peer) : null,
       peer ? peerTools(peer) : null,
       ...workerUnshared(w).map((f) => workerUnsharedNode(w, f, "row")),

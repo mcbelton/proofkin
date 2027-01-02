@@ -115,6 +115,7 @@ The change is refused, and nothing moves, while:
 ## When the agent starts
 
 An agent checks its profile's work folder as it starts: it makes the folder if it isn't there
-yet, and writes a file in it. If it can't, on a drive that isn't mounted say, it refuses to
-start, saying what set the folder and how to fix it, so its tasks never start in a folder that
-is gone.
+yet, and writes a file in it. If it can't, it refuses to start, saying what set the folder and
+how to fix it, so its tasks never start in a folder that is gone. When Windows has no such drive
+now, the agent starts, but [takes no work until the drive is
+there](work-drive.md#when-the-drive-isnt-there).

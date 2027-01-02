@@ -274,20 +274,22 @@ pub(crate) async fn doctor_lines(missing: Option<&MissingDrive>) -> (Vec<String>
     (lines, !cfg!(windows) || all_work_has_its_tools(&reports))
 }
 
-/// The lines of `reports`, without the tools that `missing` explains: those not found that were
-/// on it, and a Rust that says no version whose toolchains were. A tool that answers otherwise,
-/// such as with a version too old, is elsewhere, and keeps its line.
-fn tool_lines(reports: &[ToolReport], missing: Option<&MissingDrive>) -> Vec<String> {
-    let (not_found, no_version) = (Why::NotFound.text(), Why::NoVersion(None).text());
-    let explained = |report: &ToolReport| {
-        let (Some(missing), Some(why)) = (missing, &report.why) else {
-            return false;
-        };
-        let no_toolchain = report.name == RUST.name && why.starts_with(&no_version);
-        (*why == not_found && missing.explains(&report.name))
-            || (no_toolchain && missing.has_toolchains())
+/// Whether `missing` explains why `report`'s tool is MISS: it isn't found and was on it, or is a
+/// Rust that says no version whose toolchains were. A tool that answers otherwise, such as with
+/// a version too old, is elsewhere.
+pub(crate) fn explained(report: &ToolReport, missing: &MissingDrive) -> bool {
+    let Some(why) = &report.why else {
+        return false;
     };
-    let shown = reports.iter().filter(|report| !explained(report));
+    let no_toolchain = report.name == RUST.name && why.starts_with(&Why::NoVersion(None).text());
+    (*why == Why::NotFound.text() && missing.explains(&report.name))
+        || (no_toolchain && missing.has_toolchains())
+}
+
+/// The lines of `reports`, without the tools that `missing` explains.
+fn tool_lines(reports: &[ToolReport], missing: Option<&MissingDrive>) -> Vec<String> {
+    let gone = |report: &ToolReport| missing.is_some_and(|missing| explained(report, missing));
+    let shown = reports.iter().filter(|report| !gone(report));
     shown.map(doctor_line).collect()
 }
 

@@ -874,6 +874,11 @@ impl Inner {
         ask: &ReviewAsk,
         taken: OnTaken,
     ) -> Result<ReviewAnswer, String> {
+        // A review needs a checkout in the work folder (#5056).
+        if name.is_some() {
+            let there = self.refuse_without_drive().await;
+            there.map_err(|missing| missing.to_string())?;
+        }
         let reviewer = self
             .reviewer
             .clone()

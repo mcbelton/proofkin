@@ -14067,8 +14067,9 @@ impl proofkin::tool_check::ToolCheck for FoundTools {
 
 /// #4895: the report a worker sends of its tools is in GET /api/state (`tools`), and the page
 /// draws it: why the worker takes no Copilot steps with a shell on its row, and a line a tool in its
-/// Details. A worker that sends none, as an older one, has neither
-/// (tests/peer-toolchain.test.cjs, run in node on that state).
+/// Details. A worker that sends none, as an older one, has neither. One whose work drive isn't
+/// mounted (#5056) says so on its row in its own words, and the tools it still reports as missing
+/// stay in its Details (tests/peer-toolchain.test.cjs, run in node on that state).
 #[tokio::test]
 async fn a_workers_tools_reach_its_row_on_the_peers_page() {
     use proofkin::protocol::ToolReport;
@@ -14109,6 +14110,14 @@ async fn a_workers_tools_reach_its_row_on_the_peers_page() {
         size: Some(256 << 20),
         ..ok("PowerShell 7", "7.7.1")
     };
+    let missing = |name: &str, why: &str| ToolReport {
+        name: name.into(),
+        why: Some(why.into()),
+        ..ToolReport::default()
+    };
+    let not_mounted = "The work drive W: isn't mounted: restart Windows, or run `proofkin setup \
+                       work-drive --profile w4`";
+    let no_drive = missing(proofkin::agent::WORK_DRIVE, not_mounted);
     let mut config = AgentConfig::new("boss", boss_key.clone());
     config.network = Network::Local;
     config.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -14117,6 +14126,7 @@ async fn a_workers_tools_reach_its_row_on_the_peers_page() {
         ("w1", Some(vec![blocked, ok("Git", "2.56.1")])),
         ("w2", Some(vec![brought])),
         ("w3", None),
+        ("w4", Some(vec![no_drive, missing("Rust", "not found")])),
     ] {
         let key = SecretKey::generate();
         let mut member = AgentConfig::new(name, key.clone());
@@ -14132,7 +14142,7 @@ async fn a_workers_tools_reach_its_row_on_the_peers_page() {
         boss.connect(member.addr()).await.unwrap();
     }
     wait_until("the boss was told its members' tools", || {
-        boss.peers().len() == 3 && boss.peer_tools().len() == 2
+        boss.peers().len() == 4 && boss.peer_tools().len() == 3
     })
     .await;
     let info = UiInfo {
@@ -14202,6 +14212,7 @@ async fn a_workers_tools_reach_its_row_on_the_peers_page() {
             ],
             "w2": [null, "OK PowerShell 7 7.7.1 · brought by Proofkin, 256 MiB"],
             "w3": [null],
+            "w4": [not_mounted, "MISS Rust · not found"],
         })
     );
     page.agent.shutdown().await;

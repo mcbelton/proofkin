@@ -497,14 +497,15 @@ impl Slots {
         });
         let held = !self.held.is_empty() && !self.queue.is_empty();
         let free = self.task_slots().saturating_sub(self.holding.len());
-        serves && !paused && !machine_full && !held && free > self.queue.len()
+        let drive_there = self.tools.drive_line().is_none();
+        serves && !paused && drive_there && !machine_full && !held && free > self.queue.len()
     }
 
     /// What `peer` gets in place of [`Self::load_for`] when this machine's readings are
     /// withheld from it (#1214): its slots and whether there's room, without the machine, what
     /// it holds the queue or its checks for, what the agent's work keeps on it, or its tools,
-    /// but for whether it has the PowerShell 7 its models' shell needs: a task it refuses for
-    /// that says so too.
+    /// but for whether it has the PowerShell 7 its models' shell needs, and that its work drive
+    /// isn't there: a task it refuses for that says so too.
     pub(super) fn load_without_machine(
         &self,
         peer: &EndpointId,
@@ -527,7 +528,14 @@ impl Slots {
             *room = Some(self.has_room(serves, paused));
             *machine_withheld = true;
             *housekeeping = None;
-            *tools = tools.take().and_then(powershell_only);
+            let powershell = tools.take().and_then(powershell_only).unwrap_or_default();
+            let told: Vec<_> = self
+                .tools
+                .drive_line()
+                .into_iter()
+                .chain(powershell)
+                .collect();
+            *tools = (!told.is_empty()).then_some(told);
             queue_holds.clear();
             check_holds.clear();
         }
@@ -630,6 +638,7 @@ impl Inner {
         folder: Option<&str>,
         what: Option<&str>,
     ) -> Place<'_> {
+        self.wait_for_drive(peer, task_id).await;
         let (place, wait) = self
             .queue_task(peer, task_id, folder, what, false)
             .expect("unbounded");

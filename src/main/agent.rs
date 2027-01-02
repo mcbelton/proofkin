@@ -170,8 +170,9 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     // Its tasks never start in a work folder that is gone (#2268): it makes it, or says why it
-    // can't and how to fix it.
-    proofkin::work_dir::ready(&profile)?;
+    // can't and how to fix it. Without the drive it is on, it starts and takes no work (#5056).
+    let mut drive = proofkin::agent::WorkDrive::of(&profile)?;
+    drive.start(service).await?;
     // Before anything starts: a profile in use refuses to start under a new identity.
     let key = profile.identity()?;
     // Whether this machine is company-managed, and the Dev Box it is, which its hello tells its
@@ -186,14 +187,22 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
     let executor: Option<Arc<SdkExecutor>> = if args.providers.is_empty() {
         None
     } else {
-        Some(
-            SdkExecutor::start(ExecutorConfig {
+        Some(loop {
+            let started = SdkExecutor::start(ExecutorConfig {
                 providers: args.providers.clone(),
                 bridge_script: args.bridge.path(),
                 profile: profile.clone(),
-            })
-            .await?,
-        )
+            });
+            match started.await {
+                Ok(executor) => break executor,
+                // Claude and Codex run in Node.js, which went with the drive.
+                Err(error) if drive.took_node() => {
+                    eprintln!("its models can't start without the work drive: {error:#}");
+                    drive.until_back().await?;
+                }
+                Err(error) => return Err(error),
+            }
+        })
     };
     let local = TaskContext::new(args.access, std::path::absolute(&args.workspace)?);
     // A digital worker takes no task with more access in a folder than its owner allows there
@@ -275,6 +284,7 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         config.devbox_waker = Some(Arc::new(proofkin::devbox_wake::Waker::new()?));
         config.models = profile.models();
         config.worktrees_dir = profile.worktrees_dir();
+        config.work_drive = Some(drive);
         // It cleans what its tasks leave by itself, by its owner's limits (#1614).
         config.housekeeping = Some(profile.clone());
         // It tells its workers what its runs still need of their steps' branches (#4182).
@@ -414,9 +424,14 @@ pub(super) async fn run_agent(args: RunArgs) -> Result<ExitCode> {
         executor.clone().map(|e| e as Arc<dyn Executor>),
         Duration::from_secs(2),
     );
-    // It brings the tools its models' shells need that its machine lacks (#4895).
+    // It brings the tools its models' shells need that its machine lacks (#4895), once what is on
+    // its work drive is there to be found.
     if args.serve {
-        proofkin::workers::tools::spawn(agent.clone(), profile.clone());
+        let (agent, profile) = (agent.clone(), profile.clone());
+        tokio::spawn(async move {
+            agent.work_drive_there().await;
+            proofkin::workers::tools::spawn(agent, profile);
+        });
     }
     // Peers pick from the models its accounts offer: listed once it runs.
     if let Some(executor) = executor.clone() {
