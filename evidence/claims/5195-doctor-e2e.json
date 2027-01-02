@@ -1,0 +1,14 @@
+{
+  "claims": [
+    {
+      "id": "DOCTOR-E2E-LOCKED-5195",
+      "area": "setup",
+      "claim": "For a folder whose e2e check runs e2e-changed.mjs (issue #5195), proofkin doctor's e2e line also gives the exact Playwright version its e2e/package-lock.json asks for, not package.json's range. The line is MISS, with each reason, when the script, the lockfile, npm, Cargo, Chromium or the Node.js version e2e/package.json asks for is missing, or the lockfile is malformed or locks no exact version. Folders with another e2e command keep the line they had.",
+      "tests": [
+        "lib::e2e::the_locked_playwright_version_is_read_or_what_is_wrong_with_the_lockfile_is_said",
+        "lib::setup::doctor_shows_the_playwright_version_an_e2e_checks_lockfile_asks_for",
+        "lib::setup::doctor_says_what_an_e2e_check_of_a_changes_tests_lacks"
+      ]
+    }
+  ]
+}

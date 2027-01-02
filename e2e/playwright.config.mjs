@@ -1,10 +1,21 @@
 // The UX check of the web UI (issue #1395): Playwright runs tests/ against the test agent
 // (agent/start.mjs), headless, in the light and dark themes. See README.md, "The UX check".
+//
+// Each Playwright worker starts an agent of its own on a port the system picks, and its pages
+// open that agent's link (ux/fixtures.mjs): no address is set here. E2E_OUTPUT_DIR names a folder
+// for what a run writes (test-results/ and ux-report/), so that two runs in one checkout don't
+// empty each other's. Unset, it is this one, where CI collects them.
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig, devices } from "@playwright/test";
+
+const output = path.resolve(path.dirname(fileURLToPath(import.meta.url)), process.env.E2E_OUTPUT_DIR || ".");
+// Playwright takes its base address from this variable: one inherited would be another agent's.
+delete process.env.PLAYWRIGHT_TEST_BASE_URL;
 
 export default defineConfig({
   testDir: "tests",
-  outputDir: "test-results",
+  outputDir: path.join(output, "test-results"),
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
   // The measurements don't change from one try to the next: a retry would only repeat them.
@@ -14,9 +25,9 @@ export default defineConfig({
   expect: { timeout: 20000 },
   reporter: [
     ["list"],
-    ["json", { outputFile: "ux-report/report.json" }],
-    ["html", { outputFolder: "ux-report/html", open: "never" }],
-    ["./ux/summary-reporter.mjs", { outputFile: "ux-report/summary.md" }],
+    ["json", { outputFile: path.join(output, "ux-report", "report.json") }],
+    ["html", { outputFolder: path.join(output, "ux-report", "html"), open: "never" }],
+    ["./ux/summary-reporter.mjs", { outputFile: path.join(output, "ux-report", "summary.md") }],
   ],
   use: {
     ...devices["Desktop Chrome"],

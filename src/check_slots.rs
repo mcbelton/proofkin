@@ -1695,6 +1695,19 @@ mod tests {
         assert_waits(&slots, "test", "echo ready").await;
     }
 
+    /// #5195: changes without browser tests pass at once, and the next may build and run them.
+    #[tokio::test]
+    async fn the_check_of_a_changes_browser_tests_takes_a_slot_however_quick_its_last_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let slots = one_slot(home.path());
+        let _holder = slots.acquire(|_| panic!("the slot is free")).await.unwrap();
+        let command = "node scripts/e2e-changed.mjs";
+        let history = slots.history("e2e", command);
+        record_runs(&history, [500; 5]).await;
+        assert!(history.is_quick());
+        assert_waits(&slots, "e2e", command).await;
+    }
+
     #[tokio::test]
     async fn light_slotted_runs_make_a_check_quick_even_with_a_slow_median() {
         let home = tempfile::tempdir().unwrap();

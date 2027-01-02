@@ -7555,6 +7555,23 @@ fn the_release_bundle_keeps_the_pages_scripts_in_order_and_maps_them_back() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The worker's e2e check (#5195) picks a change's browser specs, sets up only what is missing
+/// and tells a failure of the machine from one of the specs (tests/e2e_changed.test.cjs, with
+/// stand-ins for npm, Cargo and Playwright).
+#[test]
+fn the_e2e_check_runs_a_changes_browser_specs_and_sets_up_only_what_is_missing() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_changed.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the e2e check's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+}
+
 #[test]
 fn the_page_builds_each_dialog_once_on_first_use() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dialogs.test.cjs");
@@ -7715,6 +7732,30 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
     assert!(
         stdout.lines().any(|line| line.trim() == "# pass 8"),
         "all eight cases must run and pass: {stdout}"
+    );
+}
+
+/// Each run of the UX check's test agent (e2e/agent/start.mjs, tests/e2e_agent_isolation.test.cjs,
+/// #5195) is its own: two that overlap, beside an agent of neither, have a live agent, port and
+/// profile each, whatever settings they inherit; one that stops, fails to start, is cancelled or
+/// exits without stopping its agent ends that agent and removes its own folder only; an agent that
+/// can't be started doesn't hold its caller; and the Playwright configuration sets no agent's
+/// address and can write to a folder of the run's own.
+#[test]
+fn overlapping_ux_check_runs_each_have_their_own_agent_and_end_only_that_one() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_agent_isolation.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the test agent's isolation tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 5"),
+        "all five cases must run and pass: {stdout}"
     );
 }
 
