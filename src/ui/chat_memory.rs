@@ -370,7 +370,7 @@ pub(super) async fn correction(
 mod tests {
     use std::sync::Mutex;
 
-    use axum::extract::Query;
+    use axum::extract::{Query, Request};
     use serde_json::json;
     use tokio::sync::Semaphore;
 
@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(off["memory_chars"], 800);
 
         let query = Query(serde_json::from_value(json!({})).unwrap());
-        let Json(history) = settings_history::list(State(s.clone()), query)
+        let Json(history) = settings_history::list(State(s.clone()), query, Request::default())
             .await
             .unwrap();
         let changes = |key: &str| {

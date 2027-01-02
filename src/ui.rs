@@ -2542,11 +2542,21 @@ async fn start_inner(
         let approval_file = ApprovalMessages::path(&pump.info.profile);
         let refusals_file = crate::workiq::channel_refusals::path(&pump.info.profile);
         let sent_file = (pump.info.profile.dir).join(crate::approval_messages::outbox::FILE);
+        let mails_file = (pump.info.profile.dir).join(crate::approval_messages::outbox::MAILS_FILE);
+        let unreminded_file =
+            (pump.info.profile.dir).join(crate::approval_messages::outbox::UNREMINDED_FILE);
+        let unreminded_mails_file =
+            (pump.info.profile.dir).join(crate::approval_messages::outbox::UNREMINDED_MAILS_FILE);
+        let people_file = crate::approval_messages::people::People::path(&pump.info.profile);
         let stamps = move || {
             (
+                standin_versions::stamp(&people_file),
                 standin_versions::stamp(&approval_file),
                 standin_versions::stamp(&refusals_file),
                 standin_versions::stamp(&sent_file),
+                standin_versions::stamp(&mails_file),
+                standin_versions::stamp(&unreminded_file),
+                standin_versions::stamp(&unreminded_mails_file),
             )
         };
         let mut approval_seen = stamps();
@@ -2587,9 +2597,9 @@ async fn start_inner(
                     });
                     match looked.await {
                         // Saved in a page, by a restore or by the CLI (#4783), or a channel's
-                        // check was refused or posts again, or a message was sent, or a
-                        // repository was connected or disconnected, or a peer that may have one
-                        // came or went.
+                        // check was refused or posts again, or a message was sent, or who a code
+                        // owner is changed, or a repository was connected or disconnected, or a
+                        // peer that may have one came or went.
                         Ok((files, connected)) => {
                             let connected = connected.unwrap_or_else(|| connected_seen.clone());
                             if files != approval_seen || connected != connected_seen {
@@ -3530,10 +3540,20 @@ async fn start_inner(
             "/api/approval-messages/leave-out",
             post(approval_messages::leave_out),
         )
+        .route(
+            "/api/approval-messages/dont-remind",
+            post(approval_messages::dont_remind),
+        )
         .route("/api/approval-messages/ask", post(approval_messages::ask))
         .route(
             "/api/approval-messages/ask/confirm",
             post(approval_messages::confirm),
+        )
+        .route(
+            "/api/approval-messages/people",
+            get(approval_messages::people_list)
+                .put(approval_messages::people_put)
+                .delete(approval_messages::people_remove),
         )
         .route(
             "/api/approval-messages/connections",

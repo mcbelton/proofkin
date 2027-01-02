@@ -11,7 +11,7 @@ const threads = [
 ];
 // Beside what the wait asks for: the owner can still hold the merge before answering (#3976).
 const holds = ["Pause step", "Hold merge", "More…",
-  "Ask for approval…In the repository's Teams channel. You see the message first."];
+  "Ask for approval…In the repository's Teams channel, and by mail where that is on. You see the message first."];
 const mark = { action: "mark_handled", what: "Reply and resolve the threads you handled." };
 const actions = [
   mark,

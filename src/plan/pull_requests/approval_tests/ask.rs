@@ -7,7 +7,7 @@ use super::*;
 use crate::approval_messages::ask::{Confirmed, Preview, confirm, preview};
 use crate::inbox::repos::Invalid;
 
-fn link(number: u64) -> String {
+pub(super) fn link(number: u64) -> String {
     format!("https://github.com/acme/web/pull/{number}")
 }
 
