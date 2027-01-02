@@ -1464,16 +1464,11 @@ fn still_failing(
                 failed_checks(std::slice::from_ref(result), false)
             );
         }
-        // A log may name a test by its function alone.
-        let is = |asked: &str, name: &str| {
-            asked == name || (!asked.contains("::") && name.ends_with(&format!("::{asked}")))
-        };
-        let asked = command.split_once(" -- ").map_or("", |(_, asked)| asked);
         let mut others = Vec::new();
         for name in named {
-            if let Some(test) = tests.iter().find(|test| is(test, &name)) {
+            if let Some(test) = tests.iter().find(|test| names_test(test, &name)) {
                 failing.push(test.clone());
-            } else if asked.split_whitespace().any(|asked| is(asked, &name)) {
+            } else if runs_test(command, &name) {
                 failing.push(name);
             } else {
                 others.push(name);
@@ -1493,6 +1488,52 @@ fn still_failing(
         }
     }
     Ok(left)
+}
+
+/// Whether `asked`, a failed test as CI's log names it, which may be by its function alone, is
+/// the Rust test `name`.
+fn names_test(asked: &str, name: &str) -> bool {
+    asked == name || (!asked.contains("::") && name.ends_with(&format!("::{asked}")))
+}
+
+/// Whether the cargo `command` of a batch of failed tests asks for the test `name`.
+fn runs_test(command: &str, name: &str) -> bool {
+    let asked = command.split_once(" -- ").map_or("", |(_, asked)| asked);
+    asked
+        .split_whitespace()
+        .any(|asked| names_test(asked, name))
+}
+
+/// The output of a cargo `command` of failed `tests` that said `said` before it `timed_out`,
+/// when another test failed in it: that test's failure, which [`still_failing`] then reads.
+/// None when only tests CI named failed by then.
+fn failed_before_timeout(
+    tests: &[String],
+    command: &str,
+    said: &str,
+    timed_out: &str,
+) -> Option<String> {
+    if command.starts_with("node --test") {
+        return None;
+    }
+    let mut others = String::new();
+    for line in said.lines().map(strip_ansi) {
+        let Some((name, outcome)) = line
+            .trim()
+            .strip_prefix("test ")
+            .and_then(|rest| rest.split_once(" ... "))
+        else {
+            continue;
+        };
+        let name = name.strip_suffix(" - should panic").unwrap_or(name);
+        if outcome.starts_with("FAILED")
+            && !tests.iter().any(|test| names_test(test, name))
+            && !runs_test(command, name)
+        {
+            others += &format!("test {name} ... FAILED\n");
+        }
+    }
+    (!others.is_empty()).then(|| crate::redact::redact(&format!("{others}{timed_out}")).0)
 }
 
 /// What a review round's report says of the tests that still fail where it pushed (#4940).
@@ -3293,11 +3334,14 @@ impl Inner {
     /// Runs each of the `commands` that run failed tests by name in `dir`, as the check named
     /// with it in `names`, and gives their results in the same order. Each has a deadline of its
     /// own: one that times out doesn't keep the next from running, as another stop of the
-    /// machine does.
+    /// machine does. One in which a test other than CI's failed `tests` failed before it timed
+    /// out counts as that failure instead ([`failed_before_timeout`]).
+    #[allow(clippy::too_many_arguments)]
     async fn run_failed_tests(
         &self,
         (id, task_id): (&EndpointId, u64),
         dir: &Path,
+        tests: &[String],
         names: &[String],
         commands: &[String],
         attempt: (u32, u32),
@@ -3307,10 +3351,34 @@ impl Inner {
         for (name, command) in names.iter().zip(commands) {
             let batch = [(name, Some(command))];
             let batch = batch.as_slice();
-            let (ran, _) = on_heap(move || {
-                self.run_task_checks(id, task_id, dir, batch, attempt, timeout, None, None)
+            let (live, mut lines) = tokio::sync::mpsc::unbounded_channel();
+            let mut perf = Vec::new();
+            let perf = &mut perf;
+            let (mut ran, _) = on_heap(move || {
+                self.run_task_checks_with(
+                    id,
+                    task_id,
+                    dir,
+                    batch,
+                    attempt,
+                    timeout,
+                    None,
+                    None,
+                    perf,
+                    None,
+                    Some(live),
+                )
             })
             .await;
+            let mut said = String::new();
+            while let Ok(text) = lines.try_recv() {
+                said += &text;
+            }
+            for result in ran.iter_mut().filter(|r| r.timed_out()) {
+                if let Some(output) = failed_before_timeout(tests, command, &said, &result.output) {
+                    result.output = output;
+                }
+            }
             let stopped = ran
                 .iter()
                 .any(|r| r.stop_reason().is_some() && !r.timed_out());
@@ -3384,7 +3452,15 @@ impl Inner {
             let names = failing_tests_names(share, &[], commands.len());
             let step = (id, task_id);
             let results = self
-                .run_failed_tests(step, &wt.path, &names, &commands, (1, 1), timeout)
+                .run_failed_tests(
+                    step,
+                    &wt.path,
+                    review_ci.tests(),
+                    &names,
+                    &commands,
+                    (1, 1),
+                    timeout,
+                )
                 .await;
             wt.reset_to(&tip).await?;
             if let Some((_, why)) = results
@@ -6212,6 +6288,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                         .run_failed_tests(
                             (id, task_id),
                             &ctx.workspace,
+                            retry.review_ci.tests(),
                             &named,
                             &commands,
                             (used, attempts),
@@ -6936,6 +7013,48 @@ mod tests {
         // A failure it counts but doesn't name isn't a known one either.
         let unnamed = known.replace("2 failed", "3 failed");
         assert!(left((false, &unnamed), (true, "")).is_err());
+    }
+
+    /// Issue #4940: a test CI didn't name that fails before the named run times out isn't lost
+    /// with that run's output: it is an error, as in a run that ends. Where only a test CI named
+    /// failed by then, the run stays a timeout of the tests it ran.
+    #[tokio::test]
+    async fn a_named_run_that_times_out_still_says_that_another_test_failed_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let tests = ["app::hangs".to_owned(), "app::fails".to_owned()];
+        let other = "app::hangs_extra";
+        let hangs = r#"node -e "setTimeout(() => {}, 60000)" -- app::hangs app::fails"#;
+        let commands =
+            [other, "app::fails"].map(|failed| format!("echo test {failed} ... FAILED&& {hangs}"));
+        let names = ["failing-tests", "failing-tests-2"].map(str::to_owned);
+        let (agent, _events) = crate::agent::Agent::bind(crate::agent::tests::local_peer("w1"))
+            .await
+            .unwrap();
+        let id = agent.id();
+        let timeout = Duration::from_secs(5);
+        let results = agent
+            .inner
+            .run_failed_tests(
+                (&id, 1),
+                dir.path(),
+                &tests,
+                &names,
+                &commands,
+                (1, 1),
+                timeout,
+            )
+            .await;
+        agent.shutdown().await;
+        let [unknown, known] = results.as_slice() else {
+            panic!("both commands run: {results:?}");
+        };
+        // It goes back to the model, as a failure of the work and not of the machine.
+        assert!(!unknown.passed && unknown.stop_reason().is_none());
+        let left = |at: usize| still_failing(&tests, &commands[at..=at], &results[at..=at]);
+        let error = left(0).unwrap_err();
+        assert!(error.to_string().contains(other), "{error:#}");
+        assert!(known.timed_out(), "{known:?}");
+        assert_eq!(left(1).unwrap(), tests);
     }
 
     /// A worktree with Node.js test files `tests/menu.test.cjs` and `tests/ui/plan.test.mjs`,

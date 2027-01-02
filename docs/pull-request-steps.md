@@ -1370,10 +1370,10 @@ ship after ok pr @alice:shop
   test that still fails goes back to the model. If it still fails in the round's last try, the
   round pushes its other fixes, and its comment and report say "`round.test.cjs` still fails: a
   CI fix of it comes before another review round". The next round is then that CI fix, even with
-  another comment open and after a restart. If that run also fails a test CI didn't name, the
-  round pushes nothing. A run that times out counts each of its tests as still failing, and the
-  other tests still run. Right before its push, also one that waited for GitHub, the round reads
-  CI once more and runs the tests that failed since its checks on the commit it pushes. One that
+  another comment open and after a restart. If that run also fails a test CI didn't name, even
+  one that failed before the run timed out, the round pushes nothing. Any other run that times
+  out counts each of its tests as still failing, and the other tests still run. Right before
+  its push, also one that waited for GitHub, the round reads CI once more and runs the tests that failed since its checks on the commit it pushes. One that
   fails there doesn't go back to the model: it is left to a CI fix too. If the base was merged
   into that commit after the round's checks, the tests that failed before run again there too,
   and only that run counts. A test whose check passed in CI meanwhile no longer counts as
