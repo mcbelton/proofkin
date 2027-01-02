@@ -113,6 +113,8 @@ pub struct Message {
     pub holding_up: Option<usize>,
     /// The channel to mention as a whole, only when the owner chose that.
     pub mention_channel: Option<Channel>,
+    /// Whether it reminds of a message that asked for the same approvals.
+    pub reminder: bool,
 }
 
 /// The facts of one pull request. An empty or absent one that the message always has stops it.
@@ -177,8 +179,8 @@ pub enum Approver {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
     pub name: String,
-    /// Their Microsoft Entra object ID, once the owner confirmed who they are: they are
-    /// mentioned. Anyone else is shown as a plain name.
+    /// Their Microsoft Entra object ID, once the owner confirmed who they are with an address
+    /// (see [`super::people`]): they are mentioned. Anyone else is shown as a plain name.
     pub user_id: Option<String>,
 }
 
@@ -318,6 +320,8 @@ pub struct Rendered {
     pub text: String,
     /// The pull requests it asks for, in its order.
     pub pulls: Vec<AskedFor>,
+    /// See [`Message::reminder`].
+    pub reminder: bool,
 }
 
 /// A pull request a message asks for, as the message says it.
@@ -392,8 +396,12 @@ fn render_in(message: &Message, room: &Room) -> Result<Rendered, Refused> {
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut mentions = Mentions::default();
+    let needed = match message.reminder {
+        true => "Reminder: approval still needed for",
+        false => "Approval needed:",
+    };
     let mut blocks = vec![Block::Title(format!(
-        "Approval needed: {} in {repository}",
+        "{needed} {} in {repository}",
         counted(count, "pull request")
     ))];
     if let Some(channel) = &message.mention_channel {
@@ -455,6 +463,7 @@ fn render_in(message: &Message, room: &Room) -> Result<Rendered, Refused> {
         html: html(&blocks),
         mentions: mentions.entries,
         text: text(&blocks),
+        reminder: message.reminder,
         pulls: pulls
             .iter()
             .map(|pull| AskedFor {
@@ -528,6 +537,7 @@ pub fn sample() -> Message {
         pulls: vec![first, second],
         holding_up: Some(3),
         mention_channel: None,
+        reminder: false,
     }
 }
 

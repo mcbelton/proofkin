@@ -1024,17 +1024,18 @@ follow-up's turns, but only if the label policy allows it
 ## Asking code owners in a Teams channel
 
 ([#4783](https://github.com/mcbelton/proofkin/issues/4783).) A repository can be set to tell the
-people who can approve its pull requests in a Teams channel
-([settings, and when it is sent](pull-request-steps.md#asking-code-owners-for-approval-4783)).
+people who can approve its pull requests in a Teams channel and, if the owner turns it on, by
+mail ([settings, and when it is sent](pull-request-steps.md#asking-code-owners-for-approval-4783)).
 The boss then posts one message there, in the owner's name, when a pull request step waits only
-for someone else's approval. A reply or a reaction in the channel approves nothing: approving
-happens on the pull request's host, and nothing here changes who may approve.
+for someone else's approval. A reply or a reaction in the channel, or to the mail, approves
+nothing: approving happens on the pull request's host, and nothing here changes who may approve.
 
-- **Off by default.** With nothing set, nothing is sent. *On* needs a channel.
+- **Off by default.** With nothing set, nothing is sent. *On* needs a channel or mail. **Mail is
+  off also when the channel is on**, and so is the reminder.
 - **Only the owner, at this machine, changes it.** `proofkin repo notify on`, `set`, `off`,
-  `reset` and `test`, and Settings › Merging and **Restore previous value** in the owner's web
-  UI, are the only ways. A plan, a model's step, a peer, an MCP tool or a file in a repository
-  can't turn it on or change a channel:
+  `reset`, `test` and `people`, and Settings › Merging and **Restore previous value**
+  in the owner's web UI, are the only ways. A plan, a model's step, a peer, an MCP tool or a file
+  in a repository can't turn it on, turn mail on, or change a channel, a person or an address:
   - What a model runs and a task's checks carry the mark `PROOFKIN_MODEL_SHELL`: a model's shell,
     its session's MCP servers and those Proofkin starts itself among them. The commands are
     refused there, and a model's shell command that names one is refused before it runs. `on`,
@@ -1044,16 +1045,17 @@ happens on the pull request's host, and nothing here changes who may approve.
     `tell=off`, can only stop a message. The web UI takes a
     change only with its access token, from a page open at this machine.
   - A file in the repository is never read for it, since it would let anyone who can push choose
-    where messages go in the owner's name.
+    where messages go, and to whom, in the owner's name. That includes an address written in
+    `CODEOWNERS`: it is not a recipient.
 
   These are guards, not a hard boundary: code that runs unsandboxed as you could change your
   files itself, [as with a protected repository's releases](#releasing-a-protected-repository).
 - **It is kept in the owner's profile on the boss** (`approval-messages.json`, owner-only), per
   repository (host, owner and name), not in the repository, not for the whole profile and not as
   a project setting.
-- **What reaches more is agreed to first.** Turning it on, another channel while it is on, and
-  mentioning the whole channel say where and as whom messages are posted and who sees them, after
-  a check that the account may post in the channel and is a member of it. A channel that people
+- **What reaches more is agreed to first.** Turning it on, another channel while it is on,
+  mentioning the whole channel, and mail say where and as whom messages are posted and who sees
+  them, after a check that the account may post in the channel and is a member of it. A channel that people
   outside the organization can read, or may, is warned of there, before anything is saved. The
   server saves only exactly what the owner agreed to: what changed since is asked anew. Each
   change is in the [change history](settings.md#the-change-history), and a restore asks the same.
@@ -1062,11 +1064,42 @@ happens on the pull request's host, and nothing here changes who may approve.
   it changes, its size, the state of its checks and comments, which approval the policy still
   needs and for which folders, the names of the people who can give it, what happens after
   approval, how many more pull requests wait for it, and who asks. Never a diff, file contents,
-  logs or a link other than the pull requests' own. Nobody is mentioned by name in this version:
-  people are plain names, taken only from the base branch's `CODEOWNERS`, or on Azure Repos from
-  the reviewers its branch policies wait for, and a team isn't expanded into its members. The
+  logs or a link other than the pull requests' own. People are taken only from the base branch's
+  `CODEOWNERS`, or on Azure Repos from the reviewers its branch policies wait for, and a team
+  isn't expanded into its members. Only a person the owner confirmed is mentioned by name, and
+  only one with a confirmed address is mailed; anyone else is plain text. The
   whole channel is mentioned only if the owner turned that on. At most 5 people are named for a
-  pull request, and at most 20 messages are posted a day for a repository.
+  pull request. At most 20 messages are posted a day for a repository and, apart from them, at most
+  20 mails sent, reminders included.
+- **Mail goes only where the owner said.** It is off by default, also when the channel is on, and
+  is sent only to an address the owner confirmed for that person, in the organization of the
+  Work IQ account: an address is never guessed from a login, or taken from a commit, `CODEOWNERS`
+  or the pull request. The organization's directory must have it as a member's, not a guest's or
+  another organization's account, when the owner confirms it and again just before each mail: while
+  the directory can't be read, no mail goes out. Never to the author, a bot or whoever the step or
+  the host says pushed last, by any login the owner confirmed for them, and to no one while the
+  last pusher isn't known. Never to someone who already approved this head. A team or group isn't expanded into mail to its
+  members: the channel serves that. Someone without a confirmed address is left out, and the
+  step's card says so. The mail is sent from the owner's account, says it is sent by Proofkin
+  for them, and carries the same untrusted-text rules as the channel's message.
+- **People are kept once for the profile, and only what the owner confirmed.** For each: host
+  and login, a name, the confirmed address and its entry's ID in which organization's directory, in
+  the owner's profile on the boss (`approval-people.json`, owner-only), not in a repository, not as a project setting, and never shared with a peer or a worker. They
+  exist so that mail and mentions reach the person the owner meant: a login says nothing about
+  a mailbox, and a file anyone may push to must not choose one. **Removing a person deletes their
+  address** at once, also from the [change history](settings.md#the-change-history), which until
+  then has it and afterwards keeps only the login, the name and that they were removed. On Azure
+  Repos, where the login is an address, it keeps nothing of them. No person is restored from it.
+  The logs of sent messages name people, and hold no address. Only the owner sees the addresses:
+  `people list` is refused in a model's step.
+- **The reminder adds at most one message** to the same people and places, only while the
+  approval is still missing (the boss reads the pull request again first), within the same 20 a
+  day. An approval, a merge or a close, `tell=off`, *Not this one*, *Don't remind* and turning
+  the messages, mail or the reminder off cancel it. It is saved before it is sent and never sent
+  twice, as a message is. A message the owner asked for by a link is reminded of only while a step
+  follows its pull request and the repository's messages are on.
+- **Only `CODEOWNERS` is read** for whom to ask in this version; `owners.txt`
+  ([#4620](https://github.com/mcbelton/proofkin/issues/4620)) isn't.
 - **Pull request text is untrusted.** A title or summary is plain text, cut and redacted: a link,
   a mention or markup in it arrives as text, and the only links are the pull requests' own. Only
   the boss posts, never a worker or a model. Whether the whole channel is mentioned comes from the
@@ -1080,9 +1113,10 @@ happens on the pull request's host, and nothing here changes who may approve.
   repository, does it go by the step's report, cut to the length of an honest one: the link must
   be to that pull request in the repository the step's folder is linked to, else nothing is asked
   for it. The plan's `tell=off` and `approvers=none` hold whatever a worker reports.
-- **Never twice.** The boss saves that it is about to send before it calls Work IQ. After a
+- **Never twice.** The boss saves that it is about to send, for the channel's message and for
+  the mail each, before it calls Work IQ. After a
   crash, a restart or a timeout it doesn't send again: the step's card says that the message *may
-  have   been sent*, and to look in the channel before asking again. A refusal isn't tried again
+  have been sent*, and to look in the channel (or your Sent Items) before asking again. A refusal isn't tried again
   until its cause is gone: you choose another channel or, when the tenant's policy refused it, a
   [channel check](work-iq.md#checking-a-teams-channel) posts there. A message that certainly
   wasn't posted is tried again an hour later: Work IQ couldn't be reached or didn't start in 2
@@ -1092,27 +1126,25 @@ happens on the pull request's host, and nothing here changes who may approve.
   off stops a message that is still on its way.
   A new head sends a new message only once its checks pass, and at most every 4 hours for a pull
   request. A message that fails never fails or delays the step.
-- **What is kept of each message.** The pull requests, the people it named, the time and the
-  outcome, not the message's text: in `approval-messages-sent.jsonl` in the owner's profile on
-  the boss (owner-only), from which nothing is removed, as from the audit log. The Work IQ audit
+- **What is kept of each message.** The pull requests, the people it named, without an address, the time and the outcome, not the message's text, for the channel's message, the mail and the reminder each: in `approval-messages-sent.jsonl` in the owner's profile on the boss (owner-only), from which nothing is removed, as from the audit log. Mails have a log of their own there, `approval-mails-sent.jsonl`, with who was left out and why, and no address. So each has its own outcome, and one that fails never sends the other again. The Work IQ audit
   line of the call keeps only the SHA-256 and length of the query, as for any Work IQ call, with
   the purpose `approval-message`.
 - **Asking for a pull request by its link** is for the owner at this machine too, in the web UI or
   with `proofkin repo notify ask --send`
   ([Ask for approval](work-iq.md#ask-for-approval-of-any-open-pull-request)), also for one that
   Proofkin didn't open and while the repository's messages are off. The boss shows the exact
-  message, its channel and the people it names, and posts it only once the owner confirms that
+  message, its channel, the people it names and, with mail on, the confirmed addresses it would go
+  to, and sends it only once the owner confirms that
   one: when anything in it would be different by then, it posts nothing and shows it anew.
   `--send` asks for that in a terminal, and is refused as `on` is for a model's step, a check, a
   hook, an MCP server and a digital worker, under the same limits as the guards above. Without
   `--send` it only shows the message, which a model's step may do too. A link counts only as the
-  `https` page of a pull request, and where its repository has no channel, nothing is read. A
-  message shown is kept in memory only, for an hour, and sent at most once. Everything above holds
+  `https` page of a pull request, and where its repository has neither a channel nor mail
+  on, nothing is read. A message shown is kept in memory only, for an hour, and sent at most once. Everything above holds
   for it, *never twice* and the daily limit included, but it isn't tried again by itself. The
   pull requests are only read.
-- **Leaving a pull request out** (*Not this one*) is for the owner at this machine too. A plan's
-  author can only turn the message off for a step, with `tell=off`.
-- **The test message goes to the owner only**, never to the channel. The channel check
+- **Leaving a pull request out** (*Not this one*) and **Don't remind** are for the owner at this machine too. A plan's author can only turn the message off for a step, with `tell=off`.
+- **The test message goes to the owner only**, never to the channel or a code owner. The channel check
   (`proofkin workiq check-writes --channel`) is the one post the owner's own command makes in a
   real channel; besides the boss's message from a pull request step and the ones the owner asks
   for, no plan step, test or worker posts in one. All of them go through the audited Work IQ

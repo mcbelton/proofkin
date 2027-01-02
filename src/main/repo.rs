@@ -273,21 +273,30 @@ examples:
         #[command(flatten)]
         profile: ProfileArg,
     },
-    /// Messages in Teams that ask a pull request's code owners for their approval: turn them on
-    /// or off for a repository or each of a project's, change or reset one value, mail yourself
-    /// a test, or ask for the approval of pull requests you name. With none of these, show what
-    /// is set, where each value comes from, what limits it and the last messages.
+    /// Messages in Teams and by mail that ask a pull request's code owners for their approval:
+    /// turn them on or off for a repository or each of a project's, change or reset one value,
+    /// mail yourself a test, or ask for the approval of pull requests you name. With none of
+    /// these, show what is set, where each value comes from, what limits it and the last
+    /// messages.
     #[command(after_help = "\
-They are off by default and need a Teams channel. While they are on, a plan's pull request
-steps ask there once only someone else's approval is missing (tell=off on a step: not for
-that one). test shows you what one looks like.
+They are off by default and need a Teams channel, or mail turned on. While they are on, a
+plan's pull request steps ask there once only someone else's approval is missing (tell=off on a
+step: not for that one). test shows you what one looks like.
 
-on first checks through your Work IQ account that you may post in the channel, then says what
-is sent, where and as whom, and turns them on only once you type yes. set changes only the
-values you give, and asks the same when messages that are on would go to another channel or
-start to mention the whole one. off keeps the channel. reset gives one value its default
-again. test mails a made-up message to your Work IQ account's own address and to no one else,
-with the values you give, which it doesn't save.
+With --mail on, the same message also goes by mail to those who can approve and whose address
+you confirmed (proofkin repo notify people): at most 5 for each pull request, never its author
+or who pushed to it last. Mail is off by default, also when the channel is on.
+
+With --remind, one reminder follows a message after that many working hours without the
+approval, the same way the message went; --working-hours says which those are, Monday to
+Friday from 9 to 17 in this machine's time zone by default.
+
+on first checks through your Work IQ account that you may post in the channel, if one is
+chosen, then says what is sent, where and as whom, and turns them on only once you type yes.
+set changes only the values you give, and asks the same when messages that are on would go to
+another channel, start to mention the whole one or start to go by mail. off keeps the other
+values. reset gives one value its default again. test mails a made-up message to your Work IQ
+account's own address and to no one else, with the values you give, which it doesn't save.
 
 With --project, on, set, off and reset change each of its repositories or, on an error, none.
 One that isn't connected and has no settings stops on and set; the others leave it out and
@@ -304,6 +313,10 @@ examples:
   proofkin repo notify --repo shop --profile alice
   proofkin repo notify on --repo acme/shop --channel \"Payments/Reviews\" --profile alice
   proofkin repo notify set --repo shop --mention-channel on --profile alice
+  proofkin repo notify set --repo shop --mail on --profile alice
+  proofkin repo notify set --repo shop --remind 8h --profile alice
+  proofkin repo notify set --repo shop --working-hours \"mon-thu 08:00-16:30 Europe/Berlin\" \\
+    --profile alice
   proofkin repo notify reset mention-channel --repo shop --profile alice
   proofkin repo notify off --project checkout --profile alice
   proofkin repo notify test --repo shop --json --profile alice

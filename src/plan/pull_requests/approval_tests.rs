@@ -28,6 +28,7 @@ use crate::repo_account::RepoRef;
 use crate::workiq::audit::{self, Clock};
 
 mod ask;
+mod mail;
 
 const PACE: Duration = Duration::from_millis(20);
 /// One pull request, opened by the step `ship`.
@@ -211,6 +212,7 @@ fn needed(number: u64) -> ApprovalNeeded {
         title: format!("Change {number}"),
         approvals: Some(1),
         folders: vec!["src/".into()],
+        pusher: Some("dev".into()),
         people: vec![ApprovalPerson {
             name: "alice".into(),
             ..ApprovalPerson::default()
@@ -281,6 +283,56 @@ async fn nothing_is_queued_or_sent_until_the_owner_turns_messages_on_and_never_w
     let posts = boss.posts();
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(asked(&posts[0]), [1]);
+}
+
+/// Only someone the owner confirmed with an address is mentioned, by their confirmed name.
+/// Anyone else who can approve stays a plain name, also one confirmed on another host alone.
+#[tokio::test]
+async fn only_a_confirmed_person_is_mentioned_and_everyone_else_stays_a_plain_name() {
+    use crate::approval_messages::people::{self, Given};
+    use crate::settings_history::Origin;
+
+    let boss = Boss::on(&json!({}));
+    for (host, login, name, address) in [
+        ("github.com", "Alice", "Ana Silva", "ana@contoso.example"),
+        ("corp.ghe.com", "bob", "Ben Okafor", "ben@contoso.example"),
+    ] {
+        let given = Given {
+            host: host.into(),
+            login: login.into(),
+            name: name.into(),
+            address: Some(address.into()),
+        };
+        let checked = people::check(&boss.profile, &given).await.unwrap();
+        people::save(&boss.profile, checked, &Origin::cli()).unwrap();
+    }
+    let mut both = needed(1);
+    both.people.push(ApprovalPerson {
+        name: "bob".into(),
+        ..ApprovalPerson::default()
+    });
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(both));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    let sent = boss.shows(1, "sent").await;
+    assert_eq!(sent["people"], json!(["Ana Silva", "bob"]), "{sent}");
+
+    let posts = boss.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let mentions = posts[0]["jsonBody"]["mentions"].as_array().unwrap();
+    assert_eq!(mentions.len(), 1, "{mentions:?}");
+    assert_eq!(mentions[0]["mentionText"], "Ana Silva");
+    assert_eq!(
+        mentions[0]["mentioned"]["user"]["id"],
+        "a11a0000-0000-4000-8000-000000000001"
+    );
+    let html = posts[0]["jsonBody"]["body"]["content"].as_str().unwrap();
+    assert!(
+        html.contains("bob") && !html.contains("Ben Okafor"),
+        "{html}"
+    );
+    assert!(!html.contains("contoso.example"), "{html}");
 }
 
 /// Two plans' pull requests in one repository make one message in the repository's channel, in
@@ -442,6 +494,51 @@ async fn hostile_text_in_a_workers_report_arrives_as_short_plain_text() {
     }
     assert!(posts[0]["jsonBody"]["mentions"].is_null(), "{}", posts[0]);
     assert!(html.len() < 10_000, "{}", html.len());
+}
+
+/// Where the owner set a reminder, one is posted in the channel once its working hours are over,
+/// but not for a pull request that was merged or that the owner's Don't remind names.
+#[tokio::test]
+async fn one_reminder_is_posted_but_not_of_a_merged_one_or_after_dont_remind() {
+    let boss = Boss::on(&json!({ "remind": "1h" }));
+    let mut plans: [ApprovalNews; 3] = std::array::from_fn(|_| ApprovalNews::default());
+    for (news, number) in plans.iter_mut().zip(1..) {
+        boss.hears(news, PLAN, "ship", &reports(needed(number)));
+        boss.shows(number, "waiting").await;
+    }
+    boss.wait(5);
+    let reminder = async |number: u64, state: &str| {
+        let is = |card: &Value| card["reminder"]["state"] == state;
+        let what = format!("reminder {state}");
+        boss.card_with(number, &what, is).await["reminder"].clone()
+    };
+    for number in 1..=3 {
+        let at = Local.with_ymd_and_hms(2026, 6, 10, 10, 0, 0).unwrap();
+        let waiting = reminder(number, "waiting").await;
+        assert_eq!(waiting["at_ms"], at.timestamp_millis(), "{waiting}");
+    }
+    boss.desk.dont_remind(&web(), 2).unwrap();
+    reminder(2, "off").await;
+    let merged = Delivered {
+        ok: true,
+        ..Delivered::default()
+    };
+    plans[2].ended("ship", Some(&Ok(merged)));
+    boss.shows(3, "none").await;
+
+    boss.wait(115);
+    let sent = reminder(1, "sent").await;
+    let text = "Sent: reminded alice of the approval in Payments/General.";
+    assert_eq!(sent["text"], text, "{sent}");
+    let text = "Sent: asked alice for approval in Payments/General.";
+    assert_eq!(boss.card(1)["text"], text);
+    boss.wait(24 * 60);
+    tokio::time::sleep(PACE * 10).await;
+    let posts = boss.posts();
+    assert_eq!(posts.len(), 2, "{posts:?}");
+    assert_eq!(asked(&posts[1]), [1]);
+    let html = posts[1]["jsonBody"]["body"]["content"].as_str().unwrap();
+    assert!(html.contains("Reminder: approval still needed"), "{html}");
 }
 
 /// Before its message goes, an approval, a merge, a close and the owner's Not this one each take

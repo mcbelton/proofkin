@@ -24,15 +24,26 @@
 //!   is saved before the call, counts as one of the day's, and keeps the queue from asking for the
 //!   same head again, also when it wasn't posted or was refused, whatever is changed after that:
 //!   only the owner asks again then.
+//! - **At most one reminder each time an approval is needed** ([`Kind::Reminder`]), for a head
+//!   that a posted message asked for, once its repository's [`Reminder`] says so and only within
+//!   those working hours. It waits in the same queue, so all else here holds for it too: what
+//!   cancels a message cancels it, it is looked at again, saved before the call and counts as one
+//!   of the day's. The owner can stop it alone ([`Outbox::dont_remind`]).
 //! - **What is left out stays out**: an approval, a merge or a close drops a pull request that
 //!   isn't sent yet, as does the owner ([`Outbox::leave_out`]). A message on its way can't be
 //!   taken back. One that lacks a detail waits until its step reports other facts, or an hour.
 //!   The others in its message still go.
+//! - **The channel and mail don't wait for each other**: each has an outbox with a log of its own,
+//!   so all of this holds for each on its own, also the day's limit and the reminder, which goes
+//!   the way its message went, and one that fails doesn't send the other's again. A mail goes only
+//!   to those [`super::mail`] found, and not at all while there is no one: then it waits, and its
+//!   card says why.
 //!
 //! What waits is only in memory, as it holds the pull requests' text: after a restart, the next
-//! report of each starts its 5 minutes anew. The log ([`FILE`] in the profile's folder,
-//! owner-only) keeps each message's pull requests, recipients, time and outcome, never its text.
-//! Like the audit logs it is append-only, and nothing removes its lines.
+//! report of each starts its 5 minutes anew, and its reminder is counted from what the log has.
+//! The logs ([`FILE`] and [`MAILS_FILE`] in the profile's folder, owner-only) keep each message's
+//! pull requests, recipients by name, time and outcome, never its text or an address. Like the
+//! audit logs they are append-only, and nothing removes their lines.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -43,19 +54,23 @@ use async_trait::async_trait;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 
+use super::mail::{self, Whom};
 use super::message::{Checks, MAX_PULLS, Message, PullRequest, Refused, Rendered, render};
+use super::reminder::Reminder;
 use crate::chats::receipts::{append_line, read_lines};
 use crate::inbox::repos::ChannelRef;
 use crate::repo_account::RepoRef;
 use crate::repo_settings::same_repo;
 use crate::store::FileLock;
 use crate::workiq::audit::Clock;
-use crate::workiq::notice::clean_to;
+use crate::workiq::notice::{clean_to, without_addresses};
 use crate::workiq::write_check::Answer;
 
-/// The log's file in the profile's folder.
+/// The log's file in the profile's folder, of messages in channels.
 pub const FILE: &str = "approval-messages-sent.jsonl";
-/// The most messages a day for a repository.
+/// The same of mails.
+pub const MAILS_FILE: &str = "approval-mails-sent.jsonl";
+/// The most messages a day for a repository, and the most mails.
 pub const MAX_A_DAY: usize = 20;
 
 const MINUTE_MS: i64 = 60_000;
@@ -73,6 +88,49 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The most characters kept of why a message failed.
 const WHY_CHARS: usize = 300;
 
+/// Where a message goes: all of an outbox's go the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum To {
+    Channel(ChannelRef),
+    Mail(Whom),
+}
+
+impl To {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Channel(channel) => channel.describe(),
+            Self::Mail(whom) => whom.describe(),
+        }
+    }
+
+    fn channel_id(&self) -> Option<String> {
+        match self {
+            Self::Channel(channel) => channel.channel_id.clone(),
+            Self::Mail(_) => None,
+        }
+    }
+
+    fn mailed(&self) -> Option<Mailed> {
+        self.whom().map(|whom| Mailed {
+            people: whom.names(),
+            left_out: whom.left_out.clone(),
+        })
+    }
+
+    /// Why nothing can go there, when it is a mail to no one.
+    fn no_one(&self) -> Option<String> {
+        let whom = self.whom().filter(|whom| whom.people.is_empty());
+        whom.map(Whom::why_no_one)
+    }
+
+    fn whom(&self) -> Option<&Whom> {
+        match self {
+            Self::Channel(_) => None,
+            Self::Mail(whom) => Some(whom),
+        }
+    }
+}
+
 /// A pull request that waits only for someone else's approval, as its step reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -80,8 +138,19 @@ pub struct Report {
     /// The commit that needs the approval.
     pub head: String,
     pub pull: PullRequest,
-    /// The channel the settings choose for its repository now.
-    pub to: ChannelRef,
+    /// The channel the settings choose for its repository now, or who can approve it by mail.
+    pub to: To,
+    /// When they say people are reminded, if at all.
+    pub remind: Option<Reminder>,
+}
+
+/// What a pull request waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The message that asks for its approval.
+    Ask,
+    /// The reminder of one that asked for it.
+    Reminder,
 }
 
 /// Why a pull request needs no approval any more.
@@ -96,7 +165,8 @@ pub enum Over {
 /// What a [`Sender`] adds to a repository's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
-    pub to: ChannelRef,
+    /// The channel. A mail's people are those its pull requests were found to have instead.
+    pub to: To,
     /// Who asks, what the pull requests hold up and whether the channel is mentioned. The
     /// outbox sets its repository and pull requests.
     pub message: Message,
@@ -126,9 +196,15 @@ pub trait Sender: Send + Sync {
     /// is asked again on each [`Outbox::send_due`] until one can.
     fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String>;
 
-    /// Posts `message`, of `repo`, in the channel `to`, in one call that is never made again,
-    /// unless the settings changed since [`Sender::draft`] gave `to`.
-    async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer;
+    /// The last check of whom a mail may go to, of all that [`Sender::still`] found for it: takes
+    /// those out who may not get it. An error says why that isn't known, and then none is sent.
+    async fn checked(&self, _reports: &mut [Report]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Sends `message`, of `repo`, to `to`, in one call that is never made again, unless the
+    /// settings changed since [`Sender::draft`] gave `to`, or who a mail's people are.
+    async fn send(&self, repo: &RepoRef, to: &To, message: &Rendered) -> Answer;
 }
 
 /// How a message ended.
@@ -163,6 +239,7 @@ impl Default for Outcome {
 impl From<Answer> for Outcome {
     fn from(answer: Answer) -> Self {
         let clean = |text: String| clean_to(&text, WHY_CHARS);
+        let said = |why: String| clean(without_addresses(&why));
         match answer {
             Answer::Posted { link, .. } => Self::Sent { link },
             Answer::Refused {
@@ -171,17 +248,17 @@ impl From<Answer> for Outcome {
                 fix,
                 policy,
             } => Self::Refused {
-                why: clean(why),
+                why: said(why),
                 who,
                 fix: clean(fix),
                 policy,
             },
             Answer::NotSent { why, fix } => Self::NotSent {
-                why: clean(why),
+                why: said(why),
                 fix: clean(fix),
             },
             Answer::NoAnswer { why } => Self::MayHaveBeenSent {
-                why: Some(clean(why)),
+                why: Some(said(why)),
             },
         }
     }
@@ -194,17 +271,31 @@ pub struct Asked {
     /// Unix time in milliseconds just before the call.
     pub at_ms: i64,
     pub repo: RepoRef,
-    /// The channel, in words.
+    /// The channel, or whom it was mailed to, in words.
     pub to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
+    /// Whom it was mailed to; none when it went to a channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<Mailed>,
     pub pulls: Vec<AskedPull>,
     /// The owner sent it with Ask for approval, not the queue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_hand: bool,
+    /// It reminds of a message before it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reminder: bool,
     /// The log has it on a line of its own, once it is known.
     #[serde(skip)]
     pub outcome: Outcome,
+}
+
+/// Whom a mail went to, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mailed {
+    pub people: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<mail::LeftOut>,
 }
 
 /// A pull request a message asked for.
@@ -232,7 +323,7 @@ impl Asked {
         !matches!(self.outcome, Outcome::NotSent { .. })
     }
 
-    /// Whether it is in the channel, or may be.
+    /// Whether it went out, or may have.
     fn may_be_posted(&self) -> bool {
         matches!(
             self.outcome,
@@ -240,9 +331,9 @@ impl Asked {
         )
     }
 
-    /// Whether it keeps another message from asking for the same head in the channel `to`. The
-    /// desk reports nothing while a policy's refusal is on record, so one never counts here.
-    fn settles(&self, to: &ChannelRef) -> bool {
+    /// Whether it keeps another message to `to` from asking for the same head. The desk reports
+    /// nothing while a policy's refusal is on record, so one never counts here.
+    fn settles(&self, to: &To) -> bool {
         match &self.outcome {
             // Only the owner asks again after theirs, also once what refused it is gone.
             Outcome::NotSent { .. } | Outcome::Refused { .. } if self.by_hand => true,
@@ -252,7 +343,10 @@ impl Asked {
         }
     }
 
-    fn went_to(&self, to: &ChannelRef) -> bool {
+    fn went_to(&self, to: &To) -> bool {
+        let To::Channel(to) = to else {
+            return self.mail.is_some();
+        };
         match (&self.channel_id, &to.channel_id) {
             (Some(went), Some(id)) => went == id,
             _ => self.to == to.describe(),
@@ -265,7 +359,7 @@ impl Asked {
 pub(super) struct Before {
     /// Those the owner left out.
     pub left_out: Vec<u64>,
-    /// The messages in the channel, or that may be, that asked for any of them, oldest first.
+    /// The messages that went out, or may have, that asked for any of them, oldest first.
     pub messages: Vec<Asked>,
     /// Whether the repository has all of today's messages.
     pub full: bool,
@@ -278,10 +372,21 @@ impl Before {
     }
 }
 
+/// How the last messages for some pull requests ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// None asked for one of them at its head yet, or that need is over.
+    New,
+    /// Each went out, or may have.
+    Went,
+    /// One didn't.
+    Failed,
+}
+
 /// A message the owner looked at and sends with Ask for approval.
 pub(super) struct ByHand<'a> {
     pub repo: &'a RepoRef,
-    pub to: &'a ChannelRef,
+    pub to: &'a To,
     pub rendered: &'a Rendered,
     /// The head of each of its pull requests, by its number.
     pub heads: &'a [(u64, String)],
@@ -290,7 +395,8 @@ pub(super) struct ByHand<'a> {
     pub before: &'a [String],
 }
 
-/// What the outbox has of a pull request, for its card.
+/// What the outbox has of a pull request's message, for its card. The message's reminder has a
+/// [`ReminderState`] of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     /// It waits for no message, and none asks for it.
@@ -305,6 +411,21 @@ pub enum State {
     Sending,
     /// The last message that asked for it, and how that ended.
     Asked(Box<Asked>),
+}
+
+/// What the outbox has of the reminder of a pull request's message, for its card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReminderState {
+    /// It goes at this time (Unix milliseconds), unless something changes.
+    Waiting { at_ms: i64 },
+    /// It can't go now: why.
+    Stopped { why: String },
+    /// The owner stopped it with Don't remind.
+    Off,
+    /// It is being sent.
+    Sending,
+    /// It was sent, and how that ended.
+    Ended(Box<Asked>),
 }
 
 /// A line of the log.
@@ -334,6 +455,12 @@ enum Line {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asked: Option<String>,
     },
+    /// The owner wants no reminder of a pull request.
+    DontRemind {
+        at_ms: i64,
+        repo: RepoRef,
+        number: u64,
+    },
 }
 
 /// A pull request the owner left out, and the message that couldn't be stopped any more (see
@@ -349,6 +476,8 @@ struct LeftOut {
 struct Log {
     messages: Vec<Asked>,
     left_out: Vec<LeftOut>,
+    /// The pull requests the owner wants no reminder of.
+    unreminded: Vec<(RepoRef, u64)>,
 }
 
 impl Log {
@@ -389,9 +518,14 @@ impl Log {
                     number,
                     asked,
                 }),
+                Line::DontRemind { repo, number, .. } => log.unreminded.push((repo, number)),
             }
         }
         Ok(log)
+    }
+
+    fn unreminded(&self, repo: &RepoRef, number: u64) -> bool {
+        (self.unreminded.iter()).any(|(of, known)| *known == number && same_repo(of, repo))
     }
 
     fn left_out(&self, repo: &RepoRef, number: u64) -> Option<&LeftOut> {
@@ -422,60 +556,137 @@ impl Log {
         }
     }
 
-    /// Whether no message may ask for `waiting`: it is left out, or a message that
-    /// [settles](Asked::settles) it asked for its head and it still needs that approval.
-    fn is_done(&self, waiting: &Waiting) -> bool {
-        let (repo, number) = (&waiting.repo, waiting.pull.number);
-        self.left_out(repo, number).is_some()
-            || self.of(repo, number).any(|(asked, pull)| {
-                asked.settles(&waiting.to) && pull.over.is_none() && pull.head == waiting.head
-            })
-    }
-
-    /// From when a message may ask for `waiting`.
-    fn ready_ms(&self, waiting: &Waiting) -> i64 {
+    /// The messages that asked for the head of `waiting`, which still needs that approval.
+    fn of_head(&self, waiting: &Waiting) -> impl Iterator<Item = &Asked> {
         self.of(&waiting.repo, waiting.pull.number)
-            .map(|(asked, _)| {
-                let not_posted = matches!(
-                    asked.outcome,
-                    Outcome::NotSent { .. } | Outcome::Refused { .. }
-                );
-                asked.at_ms + if not_posted { RETRY_MS } else { APART_MS }
-            })
-            .fold(waiting.since_ms.max(waiting.again_ms), i64::max)
+            .filter(|(_, pull)| pull.over.is_none() && pull.head == waiting.head)
+            .map(|(asked, _)| asked)
     }
 
-    /// When `repo`'s next message is due with what is in `queue`, as of `now`.
-    fn due_ms(&self, queue: &[Waiting], repo: &RepoRef, now: DateTime<Local>) -> Option<i64> {
-        let due = queue
+    /// What may be sent for `waiting`: nothing for one left out, and nothing of a kind that a
+    /// message which [settles](Asked::settles) it was of. Only a message that was surely posted
+    /// is reminded of.
+    fn wants(&self, waiting: &Waiting) -> Option<Kind> {
+        let (repo, number) = (&waiting.repo, waiting.pull.number);
+        if self.left_out(repo, number).is_some() {
+            return None;
+        }
+        let settled = |reminder: bool| {
+            let mut asked = self.of_head(waiting);
+            asked.any(|asked| asked.reminder == reminder && asked.settles(&waiting.to))
+        };
+        if !settled(false) {
+            return Some(Kind::Ask);
+        }
+        let posted = self
+            .of_head(waiting)
+            .any(|asked| !asked.reminder && matches!(asked.outcome, Outcome::Sent { .. }));
+        let remind =
+            waiting.remind.is_some() && posted && !settled(true) && !self.unreminded(repo, number);
+        remind.then_some(Kind::Reminder)
+    }
+
+    /// Whether what `waiting` waits for may not be sent any more.
+    fn is_done(&self, waiting: &Waiting) -> bool {
+        self.wants(waiting) != Some(waiting.kind)
+    }
+
+    /// From when a message may ask for `waiting`, as of `now_ms`.
+    fn ready_ms(&self, waiting: &Waiting, now_ms: i64) -> i64 {
+        let since = waiting.since_ms.max(waiting.again_ms);
+        match waiting.kind {
+            Kind::Ask => self
+                .of(&waiting.repo, waiting.pull.number)
+                .map(|(asked, _)| {
+                    let not_posted = matches!(
+                        asked.outcome,
+                        Outcome::NotSent { .. } | Outcome::Refused { .. }
+                    );
+                    asked.at_ms + if not_posted { RETRY_MS } else { APART_MS }
+                })
+                .fold(since, i64::max),
+            Kind::Reminder => self
+                .reminds_ms(waiting, (since + COLLECT_MS).max(now_ms))
+                .unwrap_or(i64::MAX),
+        }
+    }
+
+    /// When the reminder of `waiting` may go, not before `from_ms` and only within the working
+    /// hours: counted from the last message that asked for it, and an hour after a try that
+    /// wasn't posted.
+    fn reminds_ms(&self, waiting: &Waiting, from_ms: i64) -> Option<i64> {
+        let remind = waiting.remind.as_ref()?;
+        let mut due = None;
+        let mut again = from_ms;
+        for asked in self.of_head(waiting) {
+            if asked.reminder {
+                again = again.max(asked.at_ms + RETRY_MS);
+            } else if asked.may_be_posted() {
+                due = remind.due_ms(asked.at_ms);
+            }
+        }
+        remind.within_ms(due?.max(again))
+    }
+
+    /// When `repo`'s next message of `kind` is due with what is in `queue`, as of `now`.
+    fn due_ms(
+        &self,
+        queue: &[Waiting],
+        repo: &RepoRef,
+        kind: Kind,
+        now: DateTime<Local>,
+    ) -> Option<i64> {
+        let now_ms = now.timestamp_millis();
+        let full = self.full_until(repo, now);
+        queue
             .iter()
-            .filter(|waiting| same_repo(&waiting.repo, repo))
-            .map(|waiting| self.ready_ms(waiting))
-            .min()?
-            + COLLECT_MS;
-        Some(match self.full_until(repo, now) {
-            Some(tomorrow) => due.max(tomorrow),
-            None => due,
-        })
+            .filter(|waiting| {
+                let of = waiting.kind == kind && same_repo(&waiting.repo, repo);
+                of && waiting.to.no_one().is_none()
+            })
+            .map(|waiting| {
+                let ready = self.ready_ms(waiting, now_ms);
+                match (kind, full) {
+                    (Kind::Ask, None) => ready + COLLECT_MS,
+                    (Kind::Ask, Some(tomorrow)) => (ready + COLLECT_MS).max(tomorrow),
+                    (Kind::Reminder, None) => ready,
+                    // Tomorrow may have no working hours.
+                    (Kind::Reminder, Some(tomorrow)) => (waiting.remind.as_ref())
+                        .and_then(|remind| remind.within_ms(ready.max(tomorrow)))
+                        .unwrap_or(i64::MAX),
+                }
+            })
+            .min()
     }
 
-    /// Where in `queue` the pull requests of `repo`'s next message are that `may` be in it, if
-    /// one is due `now`: those that wait longest first, and at most [`MAX_PULLS`].
+    /// Where in `queue` the pull requests of `repo`'s next message of `kind` are that `may` be in
+    /// it, if one is due `now`: those that wait longest first, and at most [`MAX_PULLS`]. A
+    /// reminder takes those with it that would follow within minutes.
     fn next(
         &self,
         queue: &[Waiting],
         repo: &RepoRef,
+        kind: Kind,
         now: DateTime<Local>,
         may: impl Fn(&Waiting) -> bool,
     ) -> Vec<usize> {
         let now_ms = now.timestamp_millis();
-        if self.due_ms(queue, repo, now).is_none_or(|due| due > now_ms) {
+        let due = self.due_ms(queue, repo, kind, now);
+        if due.is_none_or(|due| due > now_ms) {
             return Vec::new();
         }
+        let is_ready = |waiting: &Waiting| {
+            let ready = self.ready_ms(waiting, now_ms);
+            match kind {
+                Kind::Ask => ready <= now_ms,
+                Kind::Reminder => ready < now_ms + COLLECT_MS,
+            }
+        };
         let mut chosen: Vec<usize> = (0..queue.len())
             .filter(|&at| {
                 let waiting = &queue[at];
-                same_repo(&waiting.repo, repo) && self.ready_ms(waiting) <= now_ms && may(waiting)
+                let of = waiting.kind == kind && same_repo(&waiting.repo, repo);
+                of && waiting.to.no_one().is_none() && is_ready(waiting) && may(waiting)
             })
             .collect();
         chosen.sort_by_key(|&at| queue[at].since_ms);
@@ -528,10 +739,12 @@ fn day_of(at_ms: i64) -> Option<NaiveDate> {
 /// A pull request that waits for its message, as its step said it: the message says what the last
 /// look finds instead (see [`Outbox::confirm`]).
 struct Waiting {
+    kind: Kind,
     repo: RepoRef,
     head: String,
     pull: PullRequest,
-    to: ChannelRef,
+    to: To,
+    remind: Option<Reminder>,
     /// When it was first reported (Unix milliseconds).
     since_ms: i64,
     /// From when it may be looked at again, after a look that couldn't tell whether it is still
@@ -550,11 +763,19 @@ impl Waiting {
             head: self.head.clone(),
             pull: self.pull.clone(),
             to: self.to.clone(),
+            remind: self.remind.clone(),
         }
     }
 
     fn is(&self, repo: &RepoRef, number: u64) -> bool {
         self.pull.number == number && same_repo(&self.repo, repo)
+    }
+
+    /// Why nothing can be sent for it now, if that is known.
+    fn stopped(&self) -> Option<String> {
+        (self.to.no_one())
+            .or_else(|| self.lacks.clone())
+            .or_else(|| self.blocked.clone())
     }
 }
 
@@ -577,7 +798,7 @@ pub(super) struct Turn<'a> {
 /// A message on its way: on disk, and nowhere sent yet.
 struct Reserved<'a> {
     asked: Asked,
-    to: ChannelRef,
+    to: To,
     rendered: Rendered,
     _in_flight: InFlight<'a>,
 }
@@ -603,10 +824,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Outbox {
-    /// The outbox of the profile in folder `dir`, with nothing waiting.
+    /// The outbox of the profile in folder `dir` for channels, with nothing waiting.
     pub fn new(dir: &Path, clock: Arc<dyn Clock>) -> Self {
+        Self::at(dir.join(FILE), clock)
+    }
+
+    /// The same for mails.
+    pub fn mails(dir: &Path, clock: Arc<dyn Clock>) -> Self {
+        Self::at(dir.join(MAILS_FILE), clock)
+    }
+
+    fn at(path: PathBuf, clock: Arc<dyn Clock>) -> Self {
         Self {
-            path: dir.join(FILE),
+            path,
             clock,
             queue: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
@@ -615,21 +845,24 @@ impl Outbox {
     }
 
     /// Takes what a pull request's step reports on a poll. It waits for its repository's next
-    /// message unless its checks run or failed, it is left out, or its head was asked for
-    /// already: then what waited of it is dropped.
+    /// message, or for the reminder once its head was asked for. While its checks run or failed,
+    /// when it is left out, or when nothing is left to send, what waited of it is dropped.
     pub fn report(&self, report: Report) -> Result<()> {
         let Report {
             repo,
             head,
             pull,
             to,
+            remind,
         } = report;
         ensure!(pull.number > 0, "a report names no pull request of {repo}");
         let mut waiting = Waiting {
+            kind: Kind::Ask,
             repo,
             head,
             pull,
             to,
+            remind,
             since_ms: self.now_ms(),
             again_ms: 0,
             lacks: None,
@@ -639,17 +872,23 @@ impl Outbox {
         let mut queue = lock(&self.queue);
         let checks = waiting.pull.checks;
         let unready = matches!(checks, Some(Checks::Running(_) | Checks::Failed(_)));
-        let drop_it = unready || Log::read(&self.path)?.is_done(&waiting);
+        let wants = match unready {
+            true => None,
+            false => Log::read(&self.path)?.wants(&waiting),
+        };
+        waiting.kind = wants.unwrap_or(Kind::Ask);
         let at = queue
             .iter()
             .position(|known| known.is(&waiting.repo, waiting.pull.number));
-        match (at, drop_it) {
+        match (at, wants.is_none()) {
             (Some(at), true) => drop(queue.remove(at)),
             (None, true) => {}
             (Some(at), false) => {
                 let known = &queue[at];
-                let same = known.head == waiting.head && known.pull == waiting.pull;
-                if known.lacks.is_none() || same {
+                let same = known.head == waiting.head
+                    && known.pull == waiting.pull
+                    && known.to == waiting.to;
+                if known.kind == waiting.kind && (known.lacks.is_none() || same) {
                     waiting.since_ms = known.since_ms;
                     waiting.again_ms = known.again_ms;
                     waiting.lacks = known.lacks.clone();
@@ -714,7 +953,8 @@ impl Outbox {
         let log = Log::read(&self.path)?;
         if log.left_out(repo, number).is_none() {
             let on_its_way = lock(&self.in_flight).clone();
-            let last = log.of(repo, number).last().filter(|(asked, pull)| {
+            let first = log.of(repo, number).filter(|(asked, _)| !asked.reminder);
+            let last = first.last().filter(|(asked, pull)| {
                 let mut queued = queue.iter().filter(|waiting| waiting.is(repo, number));
                 pull.over.is_none()
                     && asked.may_be_posted()
@@ -731,6 +971,62 @@ impl Outbox {
         }
         queue.retain(|waiting| !waiting.is(repo, number));
         Ok(())
+    }
+
+    /// Keeps reminders of a pull request from being sent from now on, for the owner. The
+    /// messages that ask for its approval aren't changed, and a reminder on its way can't be
+    /// taken back. The log's lock is held throughout, as in [`Outbox::leave_out`].
+    pub fn dont_remind(&self, repo: &RepoRef, number: u64) -> Result<()> {
+        let _lock = FileLock::acquire(&self.path)?;
+        let mut queue = lock(&self.queue);
+        if !Log::read(&self.path)?.unreminded(repo, number) {
+            let line = Line::DontRemind {
+                at_ms: self.now_ms(),
+                repo: repo.clone(),
+                number,
+            };
+            append_line(&self.path, &line)?;
+        }
+        queue.retain(|waiting| waiting.kind != Kind::Reminder || !waiting.is(repo, number));
+        Ok(())
+    }
+
+    /// What a pull request's card says of the reminder of its message. None when there is
+    /// nothing to say: no message waits for the approval, reminders are off, or its step hasn't
+    /// reported since the message or since a restart.
+    pub fn reminder(&self, repo: &RepoRef, number: u64) -> Result<Option<ReminderState>> {
+        let queue = lock(&self.queue);
+        let log = Log::read(&self.path)?;
+        let first = log.of(repo, number).filter(|(asked, _)| !asked.reminder);
+        let Some((_, pull)) = first.last().filter(|(_, pull)| pull.over.is_none()) else {
+            return Ok(None);
+        };
+        let sent = log
+            .of(repo, number)
+            .filter(|(asked, of)| asked.reminder && of.over.is_none() && of.head == pull.head)
+            .last()
+            .map(|(asked, _)| asked);
+        if let Some(sent) = sent
+            && lock(&self.in_flight).as_ref() == Some(&sent.id)
+        {
+            return Ok(Some(ReminderState::Sending));
+        }
+        let mut queued = queue.iter().filter(|waiting| waiting.is(repo, number));
+        if let Some(waiting) = queued.find(|waiting| waiting.kind == Kind::Reminder) {
+            if let Some(why) = waiting.stopped() {
+                return Ok(Some(ReminderState::Stopped { why }));
+            }
+            let now = self.clock.now();
+            let ready = log.ready_ms(waiting, now.timestamp_millis());
+            let due = log.due_ms(&queue, repo, Kind::Reminder, now);
+            let at_ms = ready.max(due.unwrap_or(ready));
+            return Ok((at_ms < i64::MAX).then_some(ReminderState::Waiting { at_ms }));
+        }
+        if let Some(sent) = sent.filter(|sent| sent.left()) {
+            return Ok(Some(ReminderState::Ended(Box::new(sent.clone()))));
+        }
+        let off = log.unreminded(repo, number) && log.left_out(repo, number).is_none();
+        Ok(off.then_some(ReminderState::Off))
     }
 
     /// What a pull request's card says of its message.
@@ -752,18 +1048,20 @@ impl Outbox {
             });
             return Ok(too_late.map_or(State::LeftOut, |(message, _)| asked(message)));
         }
-        let last = log.of(repo, number).last();
-        let last = last.filter(|(_, pull)| pull.over.is_none());
-        let waiting = queue.iter().find(|waiting| waiting.is(repo, number));
+        let first = log.of(repo, number).filter(|(asked, _)| !asked.reminder);
+        let last = first.last().filter(|(_, pull)| pull.over.is_none());
+        let mut queued = queue.iter().filter(|waiting| waiting.is(repo, number));
+        let waiting = queued.find(|waiting| waiting.kind == Kind::Ask);
         if let Some(waiting) = waiting {
-            if let Some(why) = waiting.lacks.as_ref().or(waiting.blocked.as_ref()) {
-                return Ok(State::Stopped { why: why.clone() });
+            if let Some(why) = waiting.stopped() {
+                return Ok(State::Stopped { why });
             }
             let failed =
                 last.is_some_and(|(asked, pull)| !asked.left() && pull.head == waiting.head);
             if !failed {
-                let ready = log.ready_ms(waiting);
-                let due = log.due_ms(&queue, repo, self.clock.now());
+                let now = self.clock.now();
+                let ready = log.ready_ms(waiting, now.timestamp_millis());
+                let due = log.due_ms(&queue, repo, Kind::Ask, now);
                 // One that isn't ready when the next message goes waits for a later one.
                 let at_ms = due.filter(|due| ready <= *due);
                 return Ok(State::Waiting {
@@ -772,6 +1070,34 @@ impl Outbox {
             }
         }
         Ok(last.map_or(State::NotAsked, |(message, _)| asked(message)))
+    }
+
+    /// Where the message goes that a pull request waits for, as its step reported it.
+    pub(super) fn waits_for(&self, repo: &RepoRef, number: u64) -> Option<To> {
+        let queue = lock(&self.queue);
+        let waiting = queue.iter().find(|waiting| waiting.is(repo, number));
+        waiting.map(|waiting| waiting.to.clone())
+    }
+
+    /// How the last messages ended that asked for the pull requests of `repo` in `heads`, by
+    /// their number, at that head.
+    pub(super) fn ended(&self, repo: &RepoRef, heads: &[(u64, String)]) -> Result<Ended> {
+        let log = Log::read(&self.path)?;
+        let mut all = Ended::Went;
+        for (number, head) in heads {
+            let last = log.of(repo, *number).last();
+            match last.filter(|(_, pull)| pull.over.is_none() && pull.head == *head) {
+                Some((asked, _)) if asked.may_be_posted() => {}
+                Some(_) => return Ok(Ended::Failed),
+                None => all = Ended::New,
+            }
+        }
+        Ok(all)
+    }
+
+    /// Whether it ever had a message.
+    pub(super) fn used(&self) -> bool {
+        self.path.exists()
     }
 
     /// Every message, oldest first.
@@ -797,14 +1123,17 @@ impl Outbox {
         }
         let mut sent = Vec::new();
         for repo in &repos {
-            loop {
-                let confirmed = self.confirm(repo, sender).await?;
-                let Some(mut reserved) = self.reserve(repo, sender, &confirmed)? else {
-                    break;
-                };
-                let call = sender.send(repo, &reserved.to, &reserved.rendered);
-                self.ends(&mut reserved.asked, call).await?;
-                sent.push(reserved.asked);
+            // What was never asked for goes first, while the day has messages left.
+            for kind in [Kind::Ask, Kind::Reminder] {
+                loop {
+                    let confirmed = self.confirm(repo, kind, sender).await?;
+                    let Some(mut reserved) = self.reserve(repo, kind, sender, &confirmed)? else {
+                        break;
+                    };
+                    let call = sender.send(repo, &reserved.to, &reserved.rendered);
+                    self.ends(&mut reserved.asked, call).await?;
+                    sent.push(reserved.asked);
+                }
             }
         }
         Ok(sent)
@@ -900,9 +1229,11 @@ impl Outbox {
             at_ms: now.timestamp_millis(),
             repo: repo.clone(),
             to: to.describe(),
-            channel_id: to.channel_id.clone(),
+            channel_id: to.channel_id(),
+            mail: to.mailed(),
             pulls,
             by_hand: true,
+            reminder: false,
             outcome: Outcome::default(),
         };
         append_line(&self.path, &Line::Sending(asked.clone()))?;
@@ -911,15 +1242,20 @@ impl Outbox {
         Ok(Some((asked, in_flight)))
     }
 
-    /// The pull requests of `repo`'s next message, if one is due and can be sent now, which
-    /// `sender` finds still wait only for the approval, as it found them. A step's report that
-    /// comes meanwhile changes what waits, not these: the message is made of them alone. While
-    /// nothing can be sent, none is looked at.
-    async fn confirm(&self, repo: &RepoRef, sender: &dyn Sender) -> Result<Vec<Report>> {
+    /// The pull requests of `repo`'s next message of `kind`, if one is due and can be sent now,
+    /// which `sender` finds still wait only for the approval, as it found them. A step's report
+    /// that comes meanwhile changes what waits, not these: the message is made of them alone.
+    /// While nothing can be sent, none is looked at.
+    async fn confirm(
+        &self,
+        repo: &RepoRef,
+        kind: Kind,
+        sender: &dyn Sender,
+    ) -> Result<Vec<Report>> {
         let due: Vec<Report> = {
             let queue = lock(&self.queue);
             let log = Log::read(&self.path)?;
-            log.next(&queue, repo, self.clock.now(), |waiting| {
+            log.next(&queue, repo, kind, self.clock.now(), |waiting| {
                 !log.is_done(waiting)
             })
             .into_iter()
@@ -953,15 +1289,19 @@ impl Outbox {
             }
             let mut queue = lock(&self.queue);
             // Left out, approved or pushed to meanwhile: that counts, not this look.
-            let Some(at) = queue
-                .iter()
-                .position(|waiting| waiting.is(repo, number) && waiting.head == report.head)
-            else {
+            let Some(at) = queue.iter().position(|waiting| {
+                waiting.kind == kind && waiting.is(repo, number) && waiting.head == report.head
+            }) else {
                 continue;
             };
             match still {
                 None => queue[at].blocked = stopped.clone(),
+                // Reminders were turned off since the last report.
+                Some(Still::Needed(found)) if kind == Kind::Reminder && found.remind.is_none() => {
+                    drop(queue.remove(at));
+                }
                 Some(Still::Needed(found)) if found.head == report.head => {
+                    queue[at].remind = found.remind.clone();
                     queue[at].lacks = None;
                     queue[at].blocked = None;
                     confirmed.push(*found);
@@ -974,16 +1314,42 @@ impl Outbox {
                 Some(_) => drop(queue.remove(at)),
             }
         }
+        if confirmed.is_empty() {
+            return Ok(confirmed);
+        }
+        let checked = sender.checked(&mut confirmed).await;
+        let mut queue = lock(&self.queue);
+        confirmed.retain(|report| {
+            let number = report.pull.number;
+            let waiting = (queue.iter_mut()).find(|waiting| {
+                waiting.kind == kind && waiting.is(repo, number) && waiting.head == report.head
+            });
+            let Some(waiting) = waiting else {
+                return false;
+            };
+            if let Err(why) = &checked {
+                waiting.again_ms = self.now_ms();
+                waiting.blocked = Some(clean_to(why, WHY_CHARS));
+                return false;
+            }
+            let no_one = report.to.no_one();
+            if no_one.is_some() {
+                waiting.again_ms = self.now_ms() + RETRY_MS - COLLECT_MS;
+                waiting.lacks.clone_from(&no_one);
+            }
+            no_one.is_none()
+        });
         Ok(confirmed)
     }
 
-    /// Takes `repo`'s next message from what waits and is `confirmed`, with what the look found
-    /// of each, if one is due and can be sent, and saves that it is about to be sent. Everything
-    /// is checked again under the log's lock, so that another process that sends can't have
-    /// asked for the same.
+    /// Takes `repo`'s next message of `kind` from what waits and is `confirmed`, with what the
+    /// look found of each, if one is due and can be sent, and saves that it is about to be sent.
+    /// Everything is checked again under the log's lock, so that another process that sends can't
+    /// have asked for the same.
     fn reserve(
         &self,
         repo: &RepoRef,
+        kind: Kind,
         sender: &dyn Sender,
         confirmed: &[Report],
     ) -> Result<Option<Reserved<'_>>> {
@@ -1001,7 +1367,14 @@ impl Outbox {
                 found.pull.number == waiting.pull.number && found.head == waiting.head
             })
         };
-        let mut chosen = log.next(&queue, repo, now, |waiting| found(waiting).is_some());
+        let mut chosen = log.next(&queue, repo, kind, now, |waiting| found(waiting).is_some());
+        let whom = |at: usize| found(&queue[at])?.to.whom();
+        let whoms: Vec<&Whom> = chosen.iter().filter_map(|&at| whom(at)).collect();
+        if !whoms.is_empty() {
+            // The others go in the next mail.
+            let together = Whom::together(&whoms).into_iter();
+            chosen = together.map(|place| chosen[place]).collect();
+        }
         let (to, rendered) = loop {
             if chosen.is_empty() {
                 return Ok(None);
@@ -1016,10 +1389,19 @@ impl Outbox {
                         host: repo.host.clone(),
                         repository: repo.slug.clone(),
                         pulls,
+                        reminder: kind == Kind::Reminder,
                         ..message
                     };
                     match render(&message) {
-                        Ok(rendered) => break (to, rendered),
+                        Ok(rendered) => {
+                            let whoms =
+                                chosen.iter().filter_map(|&at| found(&queue[at])?.to.whom());
+                            let to = match to {
+                                To::Channel(_) => to,
+                                To::Mail(_) => To::Mail(Whom::all(whoms)),
+                            };
+                            break (to, rendered);
+                        }
                         Err(refused) => {
                             let lacking = match &refused {
                                 Refused::Missing { pull, .. } => chosen
@@ -1064,9 +1446,11 @@ impl Outbox {
             at_ms: now_ms,
             repo: repo.clone(),
             to: to.describe(),
-            channel_id: to.channel_id.clone(),
+            channel_id: to.channel_id(),
+            mail: to.mailed(),
             pulls: pulls.collect(),
             by_hand: false,
+            reminder: kind == Kind::Reminder,
             outcome: Outcome::default(),
         };
         append_line(&self.path, &Line::Sending(asked.clone()))?;
@@ -1100,6 +1484,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::super::message::{Person, sample};
+    use super::super::reminder::WorkingHours;
     use super::*;
 
     struct TestClock(Mutex<DateTime<Local>>);
@@ -1115,6 +1500,14 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         posts: Mutex<Vec<Rendered>>,
+        /// Whether it mails, not posts.
+        mails: bool,
+        /// Where each went.
+        went: Mutex<Vec<To>>,
+        /// Who isn't a member any more in the next last check of a mail's people.
+        gone: Mutex<Vec<String>>,
+        /// Why that check fails, once.
+        unchecked: Mutex<Option<String>>,
         answers: Mutex<VecDeque<Answer>>,
         /// Why nothing can be sent now.
         off: Mutex<Option<String>>,
@@ -1153,7 +1546,11 @@ mod tests {
                 std::fs::create_dir(log).unwrap();
             }
             Ok(Draft {
-                to: channel("Reviews"),
+                to: if self.mails {
+                    To::Mail(Whom::default())
+                } else {
+                    channel("Reviews")
+                },
                 message: Message {
                     holding_up: None,
                     ..sample()
@@ -1161,7 +1558,19 @@ mod tests {
             })
         }
 
-        async fn send(&self, _repo: &RepoRef, _to: &ChannelRef, message: &Rendered) -> Answer {
+        async fn checked(&self, reports: &mut [Report]) -> Result<(), String> {
+            let mut gone = lock(&self.gone);
+            for report in reports {
+                if let To::Mail(whom) = &mut report.to {
+                    whom.people.retain(|person| !gone.contains(&person.name));
+                }
+            }
+            gone.clear();
+            lock(&self.unchecked).take().map_or(Ok(()), Err)
+        }
+
+        async fn send(&self, _repo: &RepoRef, to: &To, message: &Rendered) -> Answer {
+            lock(&self.went).push(to.clone());
             lock(&self.posts).push(message.clone());
             if self.hangs {
                 std::future::pending::<()>().await;
@@ -1225,8 +1634,28 @@ mod tests {
             self.clock.now().timestamp_millis()
         }
 
+        /// Sets the clock to a time in June 2026, whose 10th is a Wednesday.
+        fn at(&self, day: u32, hour: u32, minute: u32) {
+            *lock(&self.clock.0) = june(day, hour, minute);
+        }
+
         fn report(&self, number: u64, head: &str) {
             self.outbox.report(report(&shop(), number, head)).unwrap();
+        }
+
+        /// Reports `number`, whose people are reminded after `remind` of Monday to Friday, 9 to
+        /// 17.
+        fn reminds(&self, number: u64, head: &str, remind: &str) {
+            let remind = Reminder::of(remind.parse().unwrap(), &WorkingHours::default());
+            let report = Report {
+                remind: remind.unwrap(),
+                ..report(&shop(), number, head)
+            };
+            self.outbox.report(report).unwrap();
+        }
+
+        fn reminder(&self, number: u64) -> Option<ReminderState> {
+            self.outbox.reminder(&shop(), number).unwrap()
         }
 
         fn state(&self, number: u64) -> State {
@@ -1250,6 +1679,18 @@ mod tests {
         }
     }
 
+    fn june(day: u32, hour: u32, minute: u32) -> DateTime<Local> {
+        Local
+            .with_ymd_and_hms(2026, 6, day, hour, minute, 0)
+            .unwrap()
+    }
+
+    /// A reminder that waits for that time in June.
+    fn waits_for(day: u32, hour: u32, minute: u32) -> Option<ReminderState> {
+        let at_ms = june(day, hour, minute).timestamp_millis();
+        Some(ReminderState::Waiting { at_ms })
+    }
+
     fn shop() -> RepoRef {
         repo("github.com")
     }
@@ -1261,12 +1702,12 @@ mod tests {
         }
     }
 
-    fn channel(name: &str) -> ChannelRef {
-        ChannelRef {
+    fn channel(name: &str) -> To {
+        To::Channel(ChannelRef {
             team: "Shop".into(),
             channel: name.into(),
             ..ChannelRef::default()
-        }
+        })
     }
 
     fn report(repo: &RepoRef, number: u64, head: &str) -> Report {
@@ -1280,6 +1721,7 @@ mod tests {
                 ..sample().pulls.remove(0)
             },
             to: channel("Reviews"),
+            remind: None,
         }
     }
 
@@ -1407,7 +1849,7 @@ mod tests {
             self.teams.draft(repo, pulls)
         }
 
-        async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer {
+        async fn send(&self, repo: &RepoRef, to: &To, message: &Rendered) -> Answer {
             self.teams.send(repo, to, message).await
         }
     }
@@ -1718,6 +2160,143 @@ mod tests {
         }
     }
 
+    fn mail_report(number: u64, head: &str, names: &[&str]) -> Report {
+        Report {
+            to: To::Mail(Whom::named(names)),
+            ..report(&shop(), number, head)
+        }
+    }
+
+    /// #4783: a mail has a log of its own. Each case fails one of the two: later reports send
+    /// neither that one again nor the other, which went out.
+    #[tokio::test]
+    async fn one_of_a_message_and_its_mail_failing_never_sends_the_other_again() {
+        let refused = || Answer::Refused {
+            why: "no".into(),
+            who: "you".into(),
+            fix: "allow it".into(),
+            policy: false,
+        };
+        for mail_fails in [true, false] {
+            let boss = Boss::new();
+            let mails = Outbox::mails(boss.dir.path(), boss.clock.clone());
+            let (good, bad) = (Fake::default(), Fake::answering(refused()));
+            let (teams, mut mailer) = if mail_fails { (good, bad) } else { (bad, good) };
+            mailer.mails = true;
+            for _ in 0..3 {
+                boss.report(1, "a");
+                mails.report(mail_report(1, "a", &["ana"])).unwrap();
+                boss.wait(5 * 60);
+                boss.send(&teams).await;
+                mails.send_due(&mailer).await.unwrap();
+            }
+            assert_eq!(teams.asked(), [[1]], "{mail_fails}");
+            assert_eq!(mailer.asked(), [[1]], "{mail_fails}");
+            let State::Asked(mailed) = mails.state(&shop(), 1).unwrap() else {
+                panic!("nothing was mailed");
+            };
+            let sent = |outcome: &Outcome| matches!(outcome, Outcome::Sent { .. });
+            assert_eq!(sent(&mailed.outcome), !mail_fails);
+            assert_eq!(sent(&boss.outcome(1)), mail_fails);
+            assert_eq!(mailed.mail.unwrap().people, ["ana"]);
+        }
+    }
+
+    /// #4783: a mail whose send never gets an answer may have been sent, and isn't sent again,
+    /// also by another process.
+    #[tokio::test(start_paused = true)]
+    async fn a_mail_that_times_out_may_have_been_sent_and_is_never_sent_again() {
+        let boss = Boss::new();
+        let hanging = Fake {
+            mails: true,
+            ..Fake::hanging()
+        };
+        for _ in 0..3 {
+            let mails = Outbox::mails(boss.dir.path(), boss.clock.clone());
+            mails.report(mail_report(1, "a", &["ana"])).unwrap();
+            boss.wait(5);
+            mails.send_due(&hanging).await.unwrap();
+            let State::Asked(asked) = mails.state(&shop(), 1).unwrap() else {
+                panic!("nothing was mailed");
+            };
+            let Outcome::MayHaveBeenSent { why: Some(why) } = asked.outcome else {
+                panic!("{:?}", asked.outcome);
+            };
+            assert!(why.contains("no answer came"), "{why}");
+        }
+        assert_eq!(hanging.asked(), [[1]]);
+        assert_eq!(boss.log(), "", "the channel's log has nothing of it");
+    }
+
+    /// #4783: what Work IQ says of a mail it refused or didn't answer can name whom it was for.
+    /// The log and the state keep the reason without the address.
+    #[tokio::test]
+    async fn a_failed_mails_reason_is_kept_without_the_address_it_names() {
+        let named = "the recipient Ana.Silva@contoso.example (ana.silva%40contoso.example) failed";
+        let (why, fix) = (named.to_owned(), "fix it".to_owned());
+        let refused = Answer::Refused {
+            why: why.clone(),
+            who: "you".into(),
+            fix: fix.clone(),
+            policy: false,
+        };
+        let not_sent = Answer::NotSent {
+            why: why.clone(),
+            fix,
+        };
+        for answer in [refused, not_sent, Answer::NoAnswer { why }] {
+            let boss = Boss::new();
+            let mails = Outbox::mails(boss.dir.path(), boss.clock.clone());
+            mails.report(mail_report(1, "a", &["ana"])).unwrap();
+            boss.wait(5);
+            let mailer = Fake {
+                mails: true,
+                ..Fake::answering(answer)
+            };
+            assert_eq!(mails.send_due(&mailer).await.unwrap().len(), 1);
+            let log = std::fs::read_to_string(boss.dir.path().join(MAILS_FILE)).unwrap();
+            let kept = "the recipient (an address) ((an address)) failed";
+            assert!(log.contains(kept), "{log}");
+            assert!(!log.contains("contoso"), "{log}");
+        }
+    }
+
+    /// #4783: a mail goes to those the last check leaves. While that check fails, or leaves no
+    /// one, nothing is sent and the state says why.
+    #[tokio::test]
+    async fn a_mail_goes_only_to_those_the_last_check_just_before_it_leaves() {
+        let boss = Boss::new();
+        let mails = Outbox::mails(boss.dir.path(), boss.clock.clone());
+        let mailer = Fake {
+            mails: true,
+            ..Fake::default()
+        };
+        let stopped = |number: u64| match mails.state(&shop(), number).unwrap() {
+            State::Stopped { why } => why,
+            other => panic!("{other:?}"),
+        };
+        mails.report(mail_report(1, "a", &["ana", "ben"])).unwrap();
+        boss.wait(5);
+        *lock(&mailer.unchecked) = Some("the directory didn't answer".into());
+        assert!(mails.send_due(&mailer).await.unwrap().is_empty());
+        assert!(stopped(1).contains("the directory didn't answer"));
+
+        *lock(&mailer.gone) = vec!["ana".into()];
+        boss.wait(5);
+        assert_eq!(mails.send_due(&mailer).await.unwrap().len(), 1);
+        let To::Mail(whom) = lock(&mailer.went)[0].clone() else {
+            panic!("it went to a channel");
+        };
+        assert_eq!(whom.names(), ["ben"]);
+
+        mails.report(mail_report(2, "a", &["ana"])).unwrap();
+        *lock(&mailer.gone) = vec!["ana".into()];
+        boss.wait(5);
+        assert!(mails.send_due(&mailer).await.unwrap().is_empty());
+        assert!(stopped(2).contains("no one who can approve it"));
+        assert_eq!(mailer.asked(), [[1]]);
+    }
+
     #[tokio::test]
     async fn a_new_commit_is_asked_for_once_its_checks_pass_and_4_hours_after_the_last() {
         let boss = Boss::new();
@@ -1792,6 +2371,225 @@ mod tests {
         boss.wait(5);
         assert_eq!(boss.send(&teams).await, 1);
         assert_eq!(teams.asked(), [[4]]);
+    }
+
+    #[tokio::test]
+    async fn one_reminder_follows_after_its_working_hours_and_none_at_the_weekend() {
+        let boss = Boss::new();
+        let teams = Fake::default();
+        boss.at(12, 16, 0);
+        boss.reminds(1, "a", "8h");
+        boss.at(12, 16, 5);
+        assert_eq!(boss.send(&teams).await, 1);
+
+        // 55 minutes pass on Friday, the others on Monday.
+        for (day, hour, minute) in [(12, 16, 59), (13, 12, 0), (14, 12, 0), (15, 16, 4)] {
+            boss.at(day, hour, minute);
+            boss.reminds(1, "a", "8h");
+            assert_eq!(boss.reminder(1), waits_for(15, 16, 5));
+            assert_eq!(boss.send(&teams).await, 0, "{day} {hour}:{minute}");
+        }
+        boss.at(15, 16, 5);
+        assert_eq!(boss.send(&teams).await, 1);
+        {
+            let posts = lock(&teams.posts);
+            assert_eq!((posts[0].reminder, posts[1].reminder), (false, true));
+            let title = "Reminder: approval still needed for 1 pull request in acme/shop";
+            assert!(posts[1].text.contains(title), "{}", posts[1].text);
+        }
+        assert!(matches!(boss.state(1), State::Asked(asked) if !asked.reminder));
+        let Some(ReminderState::Ended(sent)) = boss.reminder(1) else {
+            panic!("{:?}", boss.reminder(1));
+        };
+        assert!(matches!(sent.outcome, Outcome::Sent { .. }));
+        for _ in 0..3 {
+            boss.reminds(1, "a", "8h");
+            boss.wait(24 * 60);
+            assert_eq!(boss.send(&teams).await, 0);
+        }
+
+        // A new head needs an approval again: it is asked for, and reminded of once too.
+        boss.reminds(1, "b", "8h");
+        boss.wait(5);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.reminds(1, "b", "8h");
+        assert!(matches!(
+            boss.reminder(1),
+            Some(ReminderState::Waiting { .. })
+        ));
+        assert_eq!(teams.asked(), [[1], [1], [1]]);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_outlives_a_restart_and_one_that_may_have_been_sent_isnt_repeated() {
+        let mut boss = Boss::new();
+        let teams = Fake::default();
+        boss.reminds(1, "a", "1h");
+        boss.wait(5);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.restart();
+        boss.reminds(1, "a", "1h");
+        assert_eq!(boss.reminder(1), waits_for(10, 10, 0));
+        boss.at(10, 10, 0);
+        // Proofkin stops while it is sent.
+        let lost = Fake::hanging();
+        {
+            let sending = boss.outbox.send_due(&lost);
+            tokio::pin!(sending);
+            assert!(futures_util::poll!(sending.as_mut()).is_pending());
+            assert_eq!(boss.reminder(1), Some(ReminderState::Sending));
+        }
+        assert_eq!(lost.asked(), [[1]]);
+        boss.restart();
+        for _ in 0..3 {
+            boss.reminds(1, "a", "1h");
+            boss.wait(24 * 60);
+            assert_eq!(boss.send(&teams).await, 0);
+        }
+        let Some(ReminderState::Ended(asked)) = boss.reminder(1) else {
+            panic!("{:?}", boss.reminder(1));
+        };
+        assert_eq!(asked.outcome, Outcome::MayHaveBeenSent { why: None });
+        assert!(matches!(boss.outcome(1), Outcome::Sent { .. }));
+
+        // Nor is a message that may not be there reminded of.
+        let unclear = Fake::answering(Answer::NoAnswer {
+            why: "Work IQ answered 504".into(),
+        });
+        boss.reminds(2, "a", "1h");
+        boss.wait(5);
+        assert_eq!(boss.send(&unclear).await, 1);
+        boss.reminds(2, "a", "1h");
+        assert_eq!(boss.reminder(2), None);
+    }
+
+    /// Each cancels a reminder that is due: what the step reports, what the last look finds,
+    /// the owner, and the setting.
+    #[tokio::test]
+    async fn an_approval_a_merge_a_close_the_owner_or_the_setting_cancels_the_reminder() {
+        type Cancel = fn(&Boss, &Fake);
+        fn finds(teams: &Fake, still: Still) {
+            *lock(&teams.still) = vec![(1, still)];
+        }
+        let cancels: [(&str, Cancel); 9] = [
+            ("approved", |boss, _| {
+                boss.outbox.over(&shop(), 1, Over::Approved).unwrap();
+            }),
+            ("merged", |boss, _| {
+                boss.outbox.over(&shop(), 1, Over::Merged).unwrap();
+            }),
+            ("closed", |boss, _| {
+                boss.outbox.over(&shop(), 1, Over::Closed).unwrap();
+            }),
+            ("found approved", |_, teams| {
+                finds(teams, Still::Over(Over::Approved));
+            }),
+            ("found merged", |_, teams| {
+                finds(teams, Still::Over(Over::Merged));
+            }),
+            ("found closed", |_, teams| {
+                finds(teams, Still::Over(Over::Closed));
+            }),
+            ("left out", |boss, _| {
+                boss.outbox.leave_out(&shop(), 1).unwrap();
+            }),
+            ("don't remind", |boss, _| {
+                boss.outbox.dont_remind(&shop(), 1).unwrap();
+            }),
+            ("turned off", |_, teams| {
+                finds(teams, Still::Needed(Box::new(report(&shop(), 1, "a"))));
+            }),
+        ];
+        for (what, cancel) in cancels {
+            let boss = Boss::new();
+            let teams = Fake::default();
+            boss.reminds(1, "a", "1h");
+            boss.wait(5);
+            assert_eq!(boss.send(&teams).await, 1, "{what}");
+            boss.reminds(1, "a", "1h");
+            boss.at(10, 10, 0);
+            assert_eq!(boss.reminder(1), waits_for(10, 10, 0), "{what}");
+            cancel(&boss, &teams);
+            assert_eq!(boss.send(&teams).await, 0, "{what}");
+            lock(&teams.still).clear();
+            boss.wait(60);
+            assert_eq!(boss.send(&teams).await, 0, "{what}");
+            let off = (what == "don't remind").then_some(ReminderState::Off);
+            assert_eq!(boss.reminder(1), off, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dont_remind_holds_for_one_pull_request_and_its_later_heads_are_still_asked_for() {
+        let mut boss = Boss::new();
+        let teams = Fake::default();
+        for number in [1, 2] {
+            boss.reminds(number, "a", "1h");
+        }
+        boss.wait(5);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.outbox.dont_remind(&shop(), 1).unwrap();
+        boss.restart();
+        for number in [1, 2] {
+            boss.reminds(number, "a", "1h");
+        }
+        boss.at(10, 10, 0);
+        assert_eq!(boss.send(&teams).await, 1);
+
+        boss.reminds(1, "b", "1h");
+        boss.at(10, 12, 10);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.reminds(1, "b", "1h");
+        boss.at(11, 12, 0);
+        assert_eq!(boss.send(&teams).await, 0);
+        assert_eq!(teams.asked(), [vec![1, 2], vec![2], vec![1]]);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_waits_for_a_working_hour_of_a_day_with_messages_left() {
+        let boss = Boss::new();
+        let teams = Fake::default();
+        boss.reminds(1, "a", "1h");
+        for number in 2..=MAX_A_DAY as u64 + 1 {
+            boss.wait(5);
+            assert_eq!(boss.send(&teams).await, 1);
+            boss.reminds(1, "a", "1h");
+            if number <= MAX_A_DAY as u64 {
+                boss.report(number, "a");
+            }
+        }
+        assert_eq!(teams.asked().len(), MAX_A_DAY);
+        assert_eq!(boss.reminder(1), waits_for(11, 9, 0));
+        boss.at(10, 10, 0);
+        assert_eq!(boss.send(&teams).await, 0);
+        boss.at(11, 9, 0);
+        assert_eq!(boss.send(&teams).await, 1);
+        assert!(lock(&teams.posts).last().unwrap().reminder);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_that_wasnt_posted_is_tried_again_an_hour_later() {
+        let boss = Boss::new();
+        let teams = Fake::default();
+        boss.reminds(1, "a", "1h");
+        boss.wait(5);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.reminds(1, "a", "1h");
+        boss.at(10, 10, 0);
+        lock(&teams.answers).push_back(Answer::NotSent {
+            why: "the daily budget is used up".into(),
+            fix: "raise it".into(),
+        });
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.reminds(1, "a", "1h");
+        assert_eq!(boss.reminder(1), waits_for(10, 11, 0));
+        boss.at(10, 10, 59);
+        assert_eq!(boss.send(&teams).await, 0);
+        boss.at(10, 11, 0);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.reminds(1, "a", "1h");
+        boss.wait(60);
+        assert_eq!(boss.send(&teams).await, 0);
     }
 
     #[tokio::test]
@@ -1891,7 +2689,7 @@ mod tests {
             Fake::default().draft(repo, pulls)
         }
 
-        async fn send(&self, repo: &RepoRef, _to: &ChannelRef, message: &Rendered) -> Answer {
+        async fn send(&self, repo: &RepoRef, _to: &To, message: &Rendered) -> Answer {
             for pull in &message.pulls {
                 self.boss.outbox.leave_out(repo, pull.number).unwrap();
             }

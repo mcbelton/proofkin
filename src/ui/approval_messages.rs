@@ -1,8 +1,9 @@
 //! The web UI's API for the messages that ask code owners for their approval (#4783): each
 //! repository's settings with what limits them, their changes, a preview, a test message to the
 //! owner alone, and the account's teams and channels to choose from; and what a pull request's
-//! card says of its message, with the owner's Not this one; and the owner's Ask for approval of
-//! pull requests they name. The rules and their words are [`crate::approval_messages`]'s.
+//! card says of its message, with the owner's Not this one and Don't remind; the owner's Ask for
+//! approval of pull requests they name; and who the owner confirmed code owners are. The rules
+//! and their words are [`crate::approval_messages`]'s.
 //!
 //! What changes or sends something, or reads the owner's Teams, is only for the owner in a page
 //! open at this machine: a page opened through another address and a digital worker are
@@ -22,7 +23,7 @@ use crate::approval_messages::desk::{Desk, Last};
 use crate::approval_messages::settings::{
     ApprovalMessages, Change, Connections, Listed, WorkIq, owners_only,
 };
-use crate::approval_messages::{NotAgreed, ask};
+use crate::approval_messages::{NotAgreed, ask, people};
 use crate::inbox::repos::{ChannelRef, Invalid};
 use crate::profile::Profile;
 use crate::repo_account::{AzureRepo, RepoHost, RepoRef};
@@ -33,9 +34,9 @@ use crate::tracker::parse_named_repository;
 use crate::workiq::client::Client;
 use crate::workiq::context::client_for_profile;
 
-const NOT_HERE: &str = "Only the owner at this machine may change messages to code owners, ask for \
-                        an approval, leave a pull request out of them or send a test: open \
-                        Proofkin on the machine it runs on.";
+const NOT_HERE: &str = "Only the owner at this machine may change messages to code owners or who \
+                        those are, ask for an approval, leave a pull request out of them, stop its \
+                        reminder or send a test: open Proofkin on the machine it runs on.";
 
 /// A repository and the values the page has for it: one left out stays as it is saved, and
 /// null is its default.
@@ -50,6 +51,14 @@ pub(super) struct Body {
     channel: Option<Option<ChannelRef>>,
     #[serde(default, deserialize_with = "nullable")]
     mention_channel: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "nullable")]
+    mail: Option<Option<bool>>,
+    /// `off`, or `1h` to `40h`.
+    #[serde(default, deserialize_with = "nullable")]
+    remind: Option<Option<String>>,
+    /// Such as `mon-fri 09:00-17:00 Europe/Berlin`, without a zone for the boss's.
+    #[serde(default, deserialize_with = "nullable")]
+    working_hours: Option<Option<String>>,
     /// For [`put`]: what the owner agreed to, as its `agree` said it.
     #[serde(default)]
     agreed: Vec<String>,
@@ -138,6 +147,9 @@ impl Body {
             on: self.on,
             channel: self.channel,
             mention_channel: self.mention_channel,
+            mail: self.mail,
+            remind: self.remind,
+            working_hours: self.working_hours,
         };
         Ok((repo, change))
     }
@@ -172,8 +184,9 @@ pub(super) async fn list(State(s): State<AppState>, req: Request) -> Result<Json
     })))
 }
 
-/// `PUT /api/approval-messages {repo, on?, channel?, mention_channel?, agreed?}`: sets the values
-/// given and resets those that are null. Turning messages on checks the channel first, and
+/// `PUT /api/approval-messages {repo, on?, channel?, mention_channel?, mail?, remind?,
+/// working_hours?, agreed?}`: sets the values given and resets those that are null. Turning
+/// messages on checks the channel first, and
 /// messages reach more only once the owner agreed to what that does (see [`messages::change`]
 /// and [`asks_first`]). Answers the repository as the list does, with what to warn of.
 pub(super) async fn put(State(s): State<AppState>, req: Request) -> Result<Json<Value>, ApiError> {
@@ -273,6 +286,19 @@ pub(super) async fn leave_out(
     desk.card(&repo, pull.number).map(Json).map_err(failed)
 }
 
+/// `POST /api/approval-messages/dont-remind {repo, number}`: the owner's Don't remind, with which
+/// no reminder about that pull request is sent any more. Answers as [`card`] does.
+pub(super) async fn dont_remind(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (_, pull) = from_the_owner_here::<Pull>(&s, req).await?;
+    let repo = pull.repo()?;
+    let desk = Desk::of(&s.info.profile);
+    desk.dont_remind(&repo, pull.number).map_err(refused)?;
+    desk.card(&repo, pull.number).map(Json).map_err(failed)
+}
+
 /// The pull requests the owner asks for, by their links.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -298,7 +324,7 @@ pub(super) struct Shown {
     id: String,
 }
 
-/// `POST /api/approval-messages/ask/confirm {id}`: posts exactly the message that [`ask`] showed
+/// `POST /api/approval-messages/ask/confirm {id}`: posts and mails exactly what [`ask`] showed
 /// with that `id`, once. Answers how it ended, as a card says it, or `{state: "changed", text,
 /// preview}` when nothing was sent because the message would be another one now.
 pub(super) async fn confirm(
@@ -320,6 +346,99 @@ pub(super) async fn confirm(
     });
     let confirmed = sending.await.map_err(internal)?.map_err(refused)?;
     Ok(Json(confirmed.to_json()))
+}
+
+/// The repository whose owners [`people_list`] counts, as `HOST/SLUG`.
+#[derive(Deserialize)]
+pub(super) struct OfRepo {
+    repo: Option<String>,
+}
+
+/// `GET /api/approval-messages/people?repo=HOST/SLUG`: who the owner confirmed code owners are,
+/// with `repo` how far the ones its CODEOWNERS names are confirmed, and whether they can be
+/// changed from this page.
+pub(super) async fn people_list(
+    State(s): State<AppState>,
+    Query(OfRepo { repo }): Query<OfRepo>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let why_not = owner_here(&s, is_local_request(&s, &req)).err();
+    let profile = s.profile_now();
+    let repo = match repo {
+        Some(text) => {
+            let saved = ApprovalMessages::load(&profile).map_err(failed)?;
+            let connections = connections(&s, &profile)?;
+            Some(saved.named(&connections, &text).map_err(refused)?)
+        }
+        None => None,
+    };
+    let listing = people::list(&profile, repo.as_ref())
+        .await
+        .map_err(failed)?;
+    let mut shown = json!(listing);
+    shown["can_change"] = why_not.is_none().into();
+    shown["why_not"] = why_not.map_or(Value::Null, |(_, Json(answer))| answer["error"].clone());
+    Ok(Json(shown))
+}
+
+/// Who the owner says a login is.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PersonBody {
+    host: String,
+    login: String,
+    name: String,
+    #[serde(default)]
+    address: Option<String>,
+    /// What the owner confirmed, as the answer's `agree` said it.
+    #[serde(default)]
+    agreed: Vec<String>,
+}
+
+/// `PUT /api/approval-messages/people {host, login, name, address?, agreed?}`: saves who that
+/// login is, in place of who it was. The first answer is 409 with what the owner confirms as
+/// `agree`, and only that, sent back as `agreed`, saves it.
+pub(super) async fn people_put(
+    State(s): State<AppState>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (profile, body) = from_the_owner_here::<PersonBody>(&s, req).await?;
+    let given = people::Given {
+        host: body.host,
+        login: body.login,
+        name: body.name,
+        address: body.address,
+    };
+    let checked = people::check(&profile, &given).await.map_err(refused)?;
+    if body.agreed != [checked.says.as_str()] {
+        let error = format!(
+            "nothing was changed, as you haven't confirmed it: {}",
+            checked.says
+        );
+        let answer = json!({ "error": one_line(&error), "agree": [checked.says] });
+        return Err((StatusCode::CONFLICT, Json(answer)));
+    }
+    let saved = people::save(&profile, checked, &Origin::web_ui()).map_err(refused)?;
+    Ok(Json(json!(saved)))
+}
+
+/// Whose person [`people_remove`] removes.
+#[derive(Deserialize)]
+pub(super) struct Login {
+    host: String,
+    login: String,
+}
+
+/// `DELETE /api/approval-messages/people?host=H&login=L`: removes that person and deletes their
+/// address, also from the settings history.
+pub(super) async fn people_remove(
+    State(s): State<AppState>,
+    Query(Login { host, login }): Query<Login>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let profile = owner_here(&s, is_local_request(&s, &req))?;
+    let removed = people::remove(&profile, &host, &login, &Origin::web_ui()).map_err(refused)?;
+    Ok(Json(people::removed_json(&removed)))
 }
 
 /// A client for the owner's own Work IQ account, only for the owner at this machine.

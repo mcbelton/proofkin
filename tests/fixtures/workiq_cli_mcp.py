@@ -53,8 +53,8 @@ Modes:
                 `--account` address; a posted Teams message gets the id msg-<n>. It is also a
                 member of the teams of OWNER_PAGES, gives who it is (/me, refused while
                 <state dir>/no-me exists) and what OWNER_ENTITIES
-                says of their channels, and a message created in one of their
-                channels is answered with its id and link; while <state dir>/refuse exists,
+                says of their channels. /users answers those of DIRECTORY with the address the
+                filter names, guests too. A message created in one of their channels is answered with its id and link; while <state dir>/refuse exists,
                 that and sendMail are refused as the tenant's policy refuses them (403), while
                 <state dir>/throttle exists, as Microsoft Graph refuses too many requests (429),
                 and while <state dir>/no-answer exists, the CLI exits once it recorded one. While
@@ -377,6 +377,18 @@ OWNER_CHAT = "19:proofkin-checks@thread.v2"
 OWNER_STATE = os.path.join(STATE_DIR, "owner.json")
 
 
+def directory_entry(number, name, mail, kind):
+    return {"id": "a11a0000-0000-4000-8000-%012d" % number, "displayName": name, "mail": mail,
+            "userPrincipalName": mail, "userType": kind}
+
+
+DIRECTORY = [
+    directory_entry(1, "Ana Silva", "ana@contoso.example", "Member"),
+    directory_entry(2, "Ben Okafor", "ben@contoso.example", "Member"),
+    directory_entry(3, "Gil Park", "gil@fabrikam.example", "Guest"),
+]
+
+
 def owner_state():
     if os.path.exists(OWNER_STATE):
         with open(OWNER_STATE, encoding="utf-8") as f:
@@ -442,6 +454,11 @@ def owner_fetch(state, path):
                 return entity(200, message)
     if route == "/me/presence":
         return entity(200, {"availability": "Available", "statusMessage": state["status"]})
+    if route == "/users":
+        from urllib.parse import unquote
+
+        asked = unquote(path.split("$filter=", 1)[1]).lower()
+        return entity(200, {"value": [one for one in DIRECTORY if "'%s'" % one["mail"] in asked]})
     if route in OWNER_PAGES:
         return entity(200, {"value": OWNER_PAGES[route]})
     if route == "/me" and os.path.exists(os.path.join(STATE_DIR, "no-me")):

@@ -5,7 +5,10 @@
 // fields scroll; the confirmations before messages turn on or mention the whole channel, with the
 // agent's warning about a channel people outside the organization can read; a refused save, which
 // keeps what was typed; the whole way with the keyboard alone; and the check of a channel, which
-// posts only once Post in the channel is pressed. And, on a pull request step's card, the line that
+// posts only once Post in the channel is pressed. Where messages also go by mail, the row and the
+// preview of Ask for approval… say so. The dialog's reminder, with its working hours, and who the
+// code owners are: how many are confirmed, and the dialog that confirms and removes them, with the
+// keyboard alone. And what the step's card says of a reminder, by state, with Don't remind. And, on a pull request step's card, the line that
 // says what became of its message, by state, with Not this one. And Ask for approval…, from
 // Settings and from that card's More… menu, with the keyboard alone: empty, loading, refused,
 // nothing ready, the message, changed since, sending, sent, can't send, may have been sent, Send
@@ -17,10 +20,10 @@ import { describeFailures } from "../ux/run.mjs";
 import { holdToTheCheck, tabTo } from "../ux/standin-setup.mjs";
 import { inboxRepoLayout } from "../ux/inbox-settings.mjs";
 import {
-  APPROVAL_SIZES, ASK_DIALOG, ASK_LINK, CARD, CHANNEL_DIALOG, DIALOG, LIMITS, MARKUP, NOT_HERE, OUTSIDERS, PARTNERS, PULL,
-  RELEASES, SHOP, STEP_CARD, TEAMS_LINK, WEB, approvalRow, askNothingReady, askPreview, openApprovalMessages,
-  openApprovalStep, openWorkiqCard, pullCards, readAgain, readStepAgain, repository, routeApprovalAsk,
-  routeApprovalMessages, routeChannelCheck,
+  ANA, APPROVAL_SIZES, ASK_DIALOG, ASK_LINK, BEN, CARD, CHANNEL_DIALOG, DIALOG, LIMITS, MARKUP, NOT_HERE, OUTSIDERS, PARTNERS,
+  PEOPLE_DIALOG, PULL, RELEASES, SHOP, STEP_CARD, TEAMS_LINK, WEB, approvalRow, askMail, askNothingReady, askPreview,
+  mailedCard, openApprovalMessages, openApprovalStep, openWorkiqCard, pullCards, readAgain, readStepAgain, reminders,
+  repository, routeApprovalAsk, routeApprovalMessages, routeChannelCheck,
 } from "../ux/approval-messages.mjs";
 
 /** Runs `walk` with a list for what the UX check finds on the way, then fails on any: the list
@@ -89,6 +92,18 @@ const ROWS = [
     buttons: ["Reset Messages of", "Reset Channel of", "Reset Mention the whole channel of", "Edit… messages of", "Turn off messages of"],
   },
   {
+    name: "on, only by mail", row: repository(WEB, { on: true, mail: true }),
+    says: ["On, by mail: 90 of the 100 Work IQ calls a day are left today", "Mail: on"],
+    buttons: ["Reset Messages of", "Reset Mail of", "Edit… messages of", "Turn off messages of"],
+  },
+  {
+    name: "on with a reminder", row: repository(WEB, { ...ON, remind: "1h", working_hours: "sun,mon 08:30-24:00 Asia/Jerusalem" }),
+    says: ["Reminder: after 1 working hour", "Working hours: sun,mon 08:30-24:00 Asia/Jerusalem"],
+    buttons: [
+      "Reset Messages of", "Reset Channel of", "Reset Reminder of", "Reset Working hours of", "Edit… messages of", "Turn off messages of",
+    ],
+  },
+  {
     name: "on with no channel", row: repository(WEB, { on: true }), warns: true,
     says: ["On, but nothing is sent: no Teams channel is set"],
     buttons: ["Reset Messages of", "Set up… messages of", "Turn off messages of"],
@@ -125,6 +140,31 @@ const STEP_LINES = [
   { name: "may have been sent", card: "unsure", says: /^May have been sent: Work IQ gave no answer\. Look in Payments\/Releases before asking again: / },
   { name: "a worker that doesn't report", card: "unreported", says: /^Its worker runs an older release of Proofkin .* upgrade it\.$/ },
 ];
+
+/** What the card says of the reminder a sent message has, by state. */
+const REMINDER_LINES = [
+  { name: "waiting", state: "waiting", says: /^Reminds them (today|tomorrow) at .+, unless the approval comes first\./, button: true },
+  { name: "stopped", state: "off", says: /^No reminder follows: you stopped it\.$/ },
+  { name: "being sent", state: "sending", says: /^The reminder is being sent\.$/ },
+  { name: "sent", state: "sent", says: /^Sent: reminded Ana Silva of the approval in Payments\/<img .+\. \(.+\)/, link: true },
+  { name: "can't send", state: "cantSend", says: /^Can't send the reminder: the daily Work IQ budget/ },
+  { name: "may have been sent", state: "unsure", says: /^The reminder may have been sent: Work IQ gave no answer\./ },
+];
+
+/** Opens the dialog of `WEB`'s messages with the keyboard alone. */
+async function editWithKeys(page) {
+  await openApprovalMessages(page);
+  await tabTo(page, approvalRow(page, WEB).getByRole("button", { name: `Edit… messages of ${WEB}`, exact: true }), { max: 12 });
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#approval-messages-on")).toBeFocused();
+}
+
+/** Types `text` in place of what the field `id` has, reached with the keyboard. */
+async function retype(page, id, text, { back = false, max = 16 } = {}) {
+  await tabTo(page, page.locator(id), { back, max });
+  await page.keyboard.press("ControlOrMeta+A");
+  await page.keyboard.type(text);
+}
 
 for (const size of APPROVAL_SIZES) {
   test.describe(`${size.width} × ${size.height} px`, () => {
@@ -194,6 +234,75 @@ for (const size of APPROVAL_SIZES) {
         await expect(page.locator(`${STEP_CARD} .approval-card`).getByRole("alert")).toHaveCount(0);
         expect(fake.left).toEqual([{ repo: WEB, number: PULL }, { repo: WEB, number: PULL }]);
         await holdToTheCheck(page, testInfo, found, "A step's message, left out", { root: STEP_CARD });
+      });
+    });
+
+    for (const { name, state, says, button = false, link = false } of REMINDER_LINES) {
+      test(`a pull request step's card, its reminder: ${name}`, async ({ signedIn: page }, testInfo) => {
+        await heldToTheCheck(testInfo, async (found) => {
+          await openApprovalStep(page, { ...pullCards().sent, reminder: reminders()[state] });
+          const line = page.locator(`${STEP_CARD} [data-reminder]`);
+          await expect(line).toHaveCount(1);
+          await expect(line).toHaveText(says);
+          await expect(line.locator("img, b")).toHaveCount(0);
+          await expect(line.getByRole("button")).toHaveCount(button ? 1 : 0);
+          await expect(line.getByRole("link")).toHaveCount(link ? 1 : 0);
+          if (link) await tabTo(page, line.getByRole("link", { name: /^Open in Teams: the reminder/ }), { max: 200 });
+          await holdToTheCheck(page, testInfo, found, `A step's reminder, ${name}`, { root: STEP_CARD });
+        });
+      });
+    }
+
+    test("a pull request step's card names who got no mail for having no address", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        await openApprovalStep(page, mailedCard("sent"));
+        const mail = page.locator(`${STEP_CARD} p[data-focus^="approval-mail:"]`);
+        await expect(mail).toContainText(`Not mailed: ${MARKUP} (${BEN.why_not}).`);
+        await expect(page.locator(`${STEP_CARD} p[data-focus^="approval-mail-reminder:"]`)).toContainText("Sent: reminded Ana Silva of the approval by mail.");
+        await expect(page.locator(`${STEP_CARD} .approval-card`).locator("img, b")).toHaveCount(0);
+        await holdToTheCheck(page, testInfo, found, "A step's mail, with one person left out", { root: STEP_CARD });
+      });
+    });
+
+    test("Don't remind asks first, shows a refusal and stops both reminders, with the keyboard alone", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await openApprovalStep(page, mailedCard("waiting"));
+        const card = page.locator(`${STEP_CARD} .approval-card`);
+        const lines = card.locator("[data-reminder]");
+        await expect(lines).toHaveText([/^Reminds them (today|tomorrow) at /, /^Reminds them by mail (today|tomorrow) at /]);
+        const button = card.getByRole("button", { name: `Don't remind for pull request #${PULL}`, exact: true });
+        await expect(button).toHaveCount(1);
+        await tabTo(page, button, { max: 200 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-h")).toHaveText(`Send no reminder for pull request #${PULL}?`);
+        await expect(page.locator("#confirm-cancel")).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "Send no reminder?", { root: "#confirm-dialog" });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-dialog")).toBeHidden();
+        await expect(button).toBeFocused();
+        expect(fake.stopped).toEqual([]);
+
+        const stop = async () => {
+          await page.keyboard.press("Enter");
+          await expect(page.locator("#confirm-cancel")).toBeFocused();
+          await tabTo(page, page.locator("#confirm-ok"), { max: 3 });
+          await page.keyboard.press("Enter");
+          await expect(page.locator("#confirm-dialog")).toBeHidden();
+        };
+        fake.refusal = NOT_HERE;
+        await stop();
+        await expect(card.getByRole("alert")).toHaveText(NOT_HERE);
+        await expect(button).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "A step's reminder, not stopped", { root: STEP_CARD });
+
+        fake.refusal = null;
+        await stop();
+        await expect(lines).toHaveText(["No reminder follows: you stopped it.", "No reminder follows: you stopped it."]);
+        await expect(lines.first()).toBeFocused();
+        await expect(button).toHaveCount(0);
+        await expect(card.getByRole("alert")).toHaveCount(0);
+        expect(fake.stopped).toEqual([{ repo: WEB, number: PULL }, { repo: WEB, number: PULL }]);
+        expect(fake.left).toEqual([]);
       });
     });
 
@@ -413,12 +522,13 @@ for (const size of APPROVAL_SIZES) {
         await page.keyboard.press("Space");
         await expect(page.locator("#approval-messages-preview")).toContainText("@Releases");
 
-        await tabTo(page, page.getByRole("button", { name: "Send a test to me", exact: true }), { max: 5 });
+        // Between them are the mail, the people and the reminder, whose fields are hidden while off.
+        await tabTo(page, page.getByRole("button", { name: "Send a test to me", exact: true }), { max: 8 });
         await page.keyboard.press("Enter");
         const said = page.locator("#approval-messages-test-said");
         await expect(said).toContainText("Sent to ada@contoso.com only");
         await expect(said).toBeInViewport();
-        expect(fake.tests).toEqual([{ repo: SHOP, channel: RELEASES, mention_channel: true }]);
+        expect(fake.tests).toEqual([{ repo: SHOP, channel: RELEASES, mention_channel: true, mail: false }]);
         expect(fake.saved).toEqual([]);
         await holdToTheCheck(page, testInfo, found, "Messages to the code owners, a test sent", { root: DIALOG, measure: inboxRepoLayout });
 
@@ -441,6 +551,169 @@ for (const size of APPROVAL_SIZES) {
         expect(fake.saved).toEqual([
           { repo: SHOP, on: true, channel: RELEASES, mention_channel: true }, { repo: SHOP, on: false }, { repo: SHOP, channel: null },
         ]);
+      });
+    });
+
+    test("a reminder is turned on with its hours, and a wrong or refused value is said at its field, with the keyboard alone", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const layout = { root: DIALOG, measure: inboxRepoLayout };
+        const fake = await routeApprovalMessages(page, [repository(WEB, ON)]);
+        await editWithKeys(page);
+        const fields = page.locator("#approval-messages-remind-fields");
+        const save = page.locator("#approval-messages-save");
+        await expect(fields).toBeHidden();
+        await tabTo(page, page.locator("#approval-messages-remind"), { max: 12 });
+        await page.keyboard.press("Space");
+        await expect(fields).toBeVisible();
+        await expect(page.locator("#approval-messages-remind-after")).toHaveValue("8");
+        await holdToTheCheck(page, testInfo, found, "Messages to the code owners, a reminder", layout);
+
+        await retype(page, "#approval-messages-remind-after", "41");
+        await tabTo(page, save, { max: 20 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#approval-messages-remind-after")).toBeFocused();
+        await expect(page.locator('[data-problem-for="approval-messages-remind-after"]')).toContainText("give a whole number from 1 to 40");
+        await holdToTheCheck(page, testInfo, found, "Messages to the code owners, a wrong reminder", layout);
+        expect(fake.saved).toEqual([]);
+
+        fake.saveRefusal = { error: "this machine knows no time zone “Mars/Base”: give its IANA name, such as Europe/Berlin", field: "working_hours" };
+        await retype(page, "#approval-messages-remind-after", "4");
+        await retype(page, "#approval-messages-zone", "Mars/Base");
+        await tabTo(page, save, { max: 5 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#approval-messages-error")).toHaveText(fake.saveRefusal.error);
+        const zone = page.locator("#approval-messages-zone");
+        await expect(zone).toBeFocused();
+        await expect(zone).toHaveValue("Mars/Base");
+        await expect(zone).toHaveAttribute("aria-invalid", "true");
+        await holdToTheCheck(page, testInfo, found, "Messages to the code owners, a time zone refused", layout);
+
+        fake.saveRefusal = null;
+        await retype(page, "#approval-messages-zone", "Europe/Berlin");
+        await page.keyboard.press("Enter");
+        await expect(page.locator(DIALOG)).toBeHidden();
+        const row = approvalRow(page, WEB);
+        await expect(row).toContainText("Reminder: after 4 working hours");
+        await expect(row).toContainText("Working hours: mon,tue,wed,thu,fri 09:00-17:00 Europe/Berlin");
+        await tabTo(page, row.getByRole("button", { name: `Reset Working hours of ${WEB}`, exact: true }), { back: true, max: 6 });
+        await page.keyboard.press("Enter");
+        await expect(row.locator('[data-origin-key="working_hours"]')).toBeFocused();
+        await expect(row).toContainText("09:00-17:00, in the boss's time zone");
+        const hours = "mon,tue,wed,thu,fri 09:00-17:00";
+        expect(fake.saved).toEqual([
+          { repo: WEB, remind: "4h", working_hours: `${hours} Mars/Base` }, { repo: WEB, remind: "4h", working_hours: `${hours} Europe/Berlin` },
+          { repo: WEB, working_hours: null },
+        ]);
+      });
+    });
+
+    test("the dialog says how many code owners are confirmed, that it looks, and why it can't", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const layout = { root: DIALOG, measure: inboxRepoLayout };
+        const { people } = await routeApprovalMessages(page, [repository(WEB, ON)]);
+        let looked;
+        people.wait = new Promise((resolve) => { looked = resolve; });
+        people.refusal = "the people file isn't valid JSON";
+        await editWithKeys(page);
+        const said = page.locator("#approval-messages-people-said");
+        await expect(said).toHaveText("Looking up its code owners…");
+        await holdToTheCheck(page, testInfo, found, "Its code owners, loading", layout);
+        looked();
+        await expect(said).toContainText("Couldn't look up its code owners: the people file isn't valid JSON");
+        await holdToTheCheck(page, testInfo, found, "Its code owners, not read", layout);
+
+        people.refusal = null;
+        await tabTo(page, said.getByRole("button", { name: "Try again", exact: true }), { max: 12 });
+        await page.keyboard.press("Enter");
+        await expect(said).toHaveText("CODEOWNERS: 2 confirmed, 1 of them without an address, 1 not confirmed.");
+        await expect(page.locator("#approval-messages-people")).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "Its code owners, counted", layout);
+
+        // No CODEOWNERS and no one confirmed: a person can still be, by their login.
+        Object.assign(people, { unread: "its default branch has none", known: [] });
+        await page.keyboard.press("Escape");
+        await expect(page.locator(DIALOG)).toBeHidden();
+        await page.keyboard.press("Enter");
+        await expect(said).toHaveText(`The CODEOWNERS of ${WEB} couldn't be read: its default branch has none. You can still confirm people by their login.`);
+        await holdToTheCheck(page, testInfo, found, "Its code owners, no CODEOWNERS", layout);
+        await tabTo(page, page.locator("#approval-messages-people"), { max: 12 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#approval-person-login")).toBeFocused();
+        await expect(page.locator("#approval-people-list")).toContainText("No one is confirmed on github.com yet.");
+        await holdToTheCheck(page, testInfo, found, "Who the code owners are, no one yet", { root: PEOPLE_DIALOG, measure: inboxRepoLayout });
+      });
+    });
+
+    test("a code owner is confirmed and removed only after the owner is asked, with the keyboard alone", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const layout = { root: PEOPLE_DIALOG, measure: inboxRepoLayout };
+        const fake = await routeApprovalMessages(page, [repository(WEB, ON)]);
+        const { people } = fake;
+        await editWithKeys(page);
+        await expect(page.locator("#approval-messages-people-said")).toContainText("2 confirmed");
+        await tabTo(page, page.locator("#approval-messages-people"), { max: 12 });
+        await page.keyboard.press("Enter");
+        const list = page.locator("#approval-people-list");
+        const act = (key) => list.locator(`[data-person="${key}"]`);
+        await expect(act("confirm:cy")).toBeFocused();
+        for (const text of [`ana: ${ANA.name}, ${ANA.address}`, `ben: ${MARKUP}, no address`, "looked up: @acme/core."]) {
+          await expect(list).toContainText(text);
+        }
+        await expect(list.locator("img, b")).toHaveCount(0);
+        await holdToTheCheck(page, testInfo, found, "Who the code owners are", layout);
+
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#approval-person-name")).toBeFocused();
+        await expect(page.locator("#approval-person-login")).toHaveValue("cy");
+        await page.keyboard.type("Cy Young");
+        people.saveRefusal = { error: "cy@other.example isn't the address of a member of your Work IQ account's organization (a guest isn't one), so nothing was changed", field: "address" };
+        await retype(page, "#approval-person-address", "cy@other.example", { max: 2 });
+        await tabTo(page, page.locator("#approval-people-save"), { max: 3 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#approval-people-error")).toHaveText(people.saveRefusal.error);
+        await expect(page.locator("#approval-person-address")).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "Who the code owners are, an address refused", layout);
+
+        // Another person asks before what is typed is lost.
+        await tabTo(page, act("edit:ana"), { back: true, max: 10 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-h")).toHaveText("Discard what you typed about this person?");
+        await expect(page.locator("#confirm-cancel")).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-dialog")).toBeHidden();
+        await expect(page.locator("#approval-person-name")).toHaveValue("Cy Young");
+
+        people.saveRefusal = null;
+        await retype(page, "#approval-person-address", "cy@contoso.com", { max: 10 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-h")).toHaveText("Is cy Cy Young?");
+        await expect(page.locator("#confirm-body")).toContainText("cy on github.com is Cy Young, with the address cy@contoso.com");
+        await expect(page.locator("#confirm-cancel")).toBeFocused();
+        expect(people.saved).toEqual([]);
+        await holdToTheCheck(page, testInfo, found, "Is this who they are?", { root: "#confirm-dialog" });
+        await tabTo(page, page.locator("#confirm-ok"), { max: 3 });
+        await page.keyboard.press("Enter");
+        await expect(act("edit:cy")).toBeFocused();
+        await expect(act("confirm:cy")).toHaveCount(0);
+        expect(people.saved).toEqual([{ host: "github.com", login: "cy", name: "Cy Young", address: "cy@contoso.com" }]);
+
+        await tabTo(page, act("remove:cy"), { max: 2 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-h")).toHaveText("Remove cy?");
+        await expect(page.locator("#confirm-cancel")).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "Remove a person?", { root: "#confirm-dialog" });
+        expect(people.removed).toEqual([]);
+        await tabTo(page, page.locator("#confirm-ok"), { max: 3 });
+        await page.keyboard.press("Enter");
+        await expect(act("edit:cy")).toHaveCount(0);
+        await expect(act("confirm:cy")).toHaveCount(1);
+        await expect(page.locator("#approval-person-login")).toBeFocused();
+        expect(people.removed).toEqual(["cy"]);
+
+        await page.keyboard.press("Escape");
+        await expect(page.locator(PEOPLE_DIALOG)).toBeHidden();
+        await expect(page.locator("#approval-messages-people")).toBeFocused();
+        expect(fake.saved).toEqual([]);
       });
     });
 
@@ -512,6 +785,23 @@ for (const size of APPROVAL_SIZES) {
         await askSend(page);
         await expect(page.locator("#approval-ask-said")).toContainText("Sent: asked Ana Silva");
         expect(fake.confirmed).toEqual([{ id: "preview-1" }, { id: "preview-2" }]);
+      });
+    });
+
+    test("Ask for approval… shows who gets the mail, who doesn't and its text, beside the message", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        await routeApprovalAsk(page, askPreview({ mail: askMail() }));
+        await askFromSettings(page);
+        const parts = page.locator("#approval-ask-parts");
+        await expect(page.locator("#approval-ask-shown-h")).toBeFocused();
+        await expect(parts).toContainText("By mail to 1 person, as Ada Example (ada@contoso.com), once.");
+        await expect(parts.getByRole("list", { name: "Who gets the mail", exact: true })).toHaveText("Ana Silva, ana@contoso.com");
+        await expect(parts.getByRole("list", { name: "Not mailed", exact: true }).getByRole("listitem")).toHaveText([
+          `${MARKUP}: you haven't confirmed who they are`, "Dana Reyes: opened the pull request",
+        ]);
+        await expect(parts.getByRole("group", { name: "The mail", exact: true })).toHaveText(askMail().text);
+        await expect(parts.locator("img, b")).toHaveCount(0);
+        await holdToTheCheck(page, testInfo, found, "Ask for approval, with a mail", { root: ASK_DIALOG, measure: inboxRepoLayout });
       });
     });
 

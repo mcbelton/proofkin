@@ -3582,8 +3582,8 @@ fn approval_need(evaluations: &Value, pr: &Value) -> Option<ApprovalNeed> {
     if need.folders.is_empty() {
         need.people = anyone;
     }
-    need.not
-        .extend(pr["createdBy"]["uniqueName"].as_str().map(str::to_owned));
+    need.author = pr["createdBy"]["uniqueName"].as_str().map(str::to_owned);
+    need.not.extend(need.author.clone());
     Some(need)
 }
 

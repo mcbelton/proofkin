@@ -507,8 +507,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `POST /api/workiq/channel-check/post`.)
 - **Ask code owners for approval**, at `#settings/merging/approval-messages`: for each
   repository, whether a Teams channel gets [messages to code owners](work-iq.md#messages-to-code-owners),
-  which channel, where each value comes from, and the last messages, with when one was last sent
-  or why it can't be. **Ask for approval…** over the rows
+  which channel, whether they also go by mail to who can approve, where each value comes from, and
+  the last messages, with when one was last sent or why it can't be. **Ask for approval…** over the rows
   [asks for open pull requests you name](work-iq.md#ask-for-approval-of-any-open-pull-request),
   once you saw the message. A pull request step's card in Tasks says
   [what became of its message](pull-request-steps.md#the-steps-card), and has **Ask for
@@ -1917,7 +1917,9 @@ instructions (including each place's brief), what an allowlisted peer may do
 ([#2622](https://github.com/mcbelton/proofkin/issues/2622)), the chat memory model and size
 limit (`chat.memory_model` and `chat.memory_chars`, [#3683](https://github.com/mcbelton/proofkin/issues/3683)),
 and a repository's [messages to code owners](work-iq.md#messages-to-code-owners)
-(`approval_messages.HOST/SLUG.NAME`, [#4783](https://github.com/mcbelton/proofkin/issues/4783)).
+(`approval_messages.HOST/SLUG.NAME`, [#4783](https://github.com/mcbelton/proofkin/issues/4783))
+with [who a code owner is](work-iq.md#who-a-code-owner-is) (`approval_people.HOST/LOGIN`, which
+isn't restored: removing a person deletes their address here too).
 Each change says who made it (you, a peer by its name, or Proofkin itself), when, from where (the
 web UI, the CLI, a peer or automatic), and the value before and after. Each setting keeps its
 last 20 changes, with no

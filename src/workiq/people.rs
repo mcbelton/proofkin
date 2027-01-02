@@ -1,5 +1,7 @@
 //! Owner-local directory suggestions for Chat. Work IQ's People retrieval facet gives
 //! `web.title`, not an address, so read just the directory fields needed for a suggestion.
+//! And whether an address is a member's of the organization ([`member`]), for the people that
+//! messages to code owners mention (#4783).
 
 use std::time::Duration;
 
@@ -17,6 +19,8 @@ const LIMIT: usize = 8;
 /// The fewest characters searched for, as in the page (plan-suggest.js).
 const MIN_CHARS: usize = 2;
 const WAIT: Duration = Duration::from_secs(8);
+/// How long [`member`] waits, which also starts the Work IQ CLI.
+const MEMBER_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Serialize)]
 pub(crate) struct Person {
@@ -82,6 +86,89 @@ fn person(row: &Value) -> Option<Person> {
     })
 }
 
+/// The directory's entries at `path`.
+async fn entries(client: &Client, path: &str) -> Result<Vec<Value>> {
+    let result = client.fetch(&[path]).await?;
+    ensure!(
+        !result.is_error && !super::gateway::withheld_anywhere(&result),
+        "Work IQ gave no directory entries"
+    );
+    let response = result
+        .structured_content
+        .context("Missing directory reply")?;
+    let entity = &response["results"][0];
+    ensure!(
+        number(entity.get("statusCode")) == Some(200),
+        "Work IQ didn't let the directory be read"
+    );
+    let data = &entity["data"];
+    let rows = data.get("value").unwrap_or(data).as_array();
+    Ok(rows.context("Missing directory entries")?.clone())
+}
+
+/// A member of the account's organization, as its directory has them.
+pub(crate) struct Member {
+    /// Their Microsoft Entra object ID.
+    pub id: String,
+    pub name: String,
+    /// The address they were looked up by, as the directory writes it.
+    pub address: String,
+}
+
+fn member_path(address: &str) -> String {
+    let address = encode(&address.replace('\'', "''"));
+    format!(
+        "/users?$select=id,displayName,mail,userPrincipalName,userType&$top={LIMIT}&\
+         $filter=userType%20eq%20'Member'%20and%20(mail%20eq%20'{address}'\
+         %20or%20userPrincipalName%20eq%20'{address}')"
+    )
+}
+
+/// `row` when it is a member whose mail or sign-in address is exactly `address`. An account of
+/// another organization can be a member too: its sign-in name then has `#EXT#`, and it isn't one
+/// here, as its mail leaves the organization.
+fn member_of(row: &Value, address: &str) -> Option<Member> {
+    let found = ["mail", "userPrincipalName"]
+        .iter()
+        .filter_map(|key| row[key].as_str())
+        .find(|known| known.eq_ignore_ascii_case(address))?;
+    let id = row["id"].as_str()?;
+    let id_ok = id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    let signs_in = row["userPrincipalName"].as_str()?.to_ascii_lowercase();
+    let own = row["userType"] == "Member" && !signs_in.contains("#ext#");
+    (own && id_ok).then(|| Member {
+        id: id.to_owned(),
+        name: super::notice::clean(row["displayName"].as_str().unwrap_or_default()),
+        address: found.to_owned(),
+    })
+}
+
+/// The one member of the organization of `profile`'s account with `address`; `None` when it has
+/// none, as for a guest. It counts as a search for people, and the audit doesn't say for whom.
+pub(crate) async fn member(profile: &Profile, address: &str) -> Result<Option<Member>> {
+    let audit = Audit::for_profile(profile);
+    let call = CallContext::local(Purpose::PeopleSearch);
+    let pending = audit.begin(&call, "fetch", &json!({ "query": "" }))?;
+    let found = tokio::time::timeout(MEMBER_WAIT, async {
+        let client = super::connect(profile)?;
+        client.offered_tool("fetch").await?;
+        entries(&client, &member_path(address)).await
+    })
+    .await
+    .context("Work IQ took too long to answer")
+    .and_then(|rows| rows);
+    pending.finish_private(found.is_ok());
+    let mut members: Vec<Member> = found?
+        .iter()
+        .filter_map(|row| member_of(row, address))
+        .collect();
+    ensure!(
+        members.len() < 2,
+        "the directory has several people with that address"
+    );
+    Ok(members.pop())
+}
+
 /// The people whose name or mail starts with `query`, through the connection in `kept`; `None`
 /// once the day's searches are used up.
 pub(crate) async fn search(
@@ -107,19 +194,7 @@ pub(crate) async fn search(
         let client = Directory::client(kept, profile)?;
         client.offered_tool("fetch").await?;
         cli_reads = client.is_cli();
-        let result = client.fetch(&[&directory_path(query)]).await?;
-        ensure!(!result.is_error && !super::gateway::withheld_anywhere(&result));
-        let response = result
-            .structured_content
-            .context("Missing directory reply")?;
-        let entity = &response["results"][0];
-        ensure!(number(entity.get("statusCode")) == Some(200));
-        let data = &entity["data"];
-        let rows = data
-            .get("value")
-            .unwrap_or(data)
-            .as_array()
-            .context("Missing directory entries")?;
+        let rows = entries(client, &directory_path(query)).await?;
         Ok(Some(rows.iter().filter_map(person).take(LIMIT).collect()))
     })
     .await;
@@ -167,6 +242,27 @@ mod tests {
         let transport = StdioTransport::with_command(python, args, None);
         let client = Client::with_transport(Arc::new(transport), Arc::new(NoToken));
         (profile, Some(Directory { account, client }))
+    }
+
+    /// #4783: only an account of the organization itself counts: not a guest, nor one of another
+    /// organization that the directory lists as a member.
+    #[test]
+    fn only_an_account_of_the_organization_itself_is_a_member() {
+        let row = |mail: &str, signs_in: &str, kind: &str| {
+            json!({ "id": "a11a0000-0000-4000-8000-000000000001", "displayName": "Gil Park",
+                "mail": mail, "userPrincipalName": signs_in, "userType": kind })
+        };
+        let (gil, own) = ("gil@fabrikam.example", "gil@contoso.example");
+        let external = "gil_fabrikam.example#EXT#@contoso.example";
+        assert!(member_of(&row(own, own, "Member"), "Gil@contoso.example").is_some());
+        for (mail, signs_in, kind) in [
+            (gil, external, "Member"),
+            (gil, external, "Guest"),
+            (own, own, "Guest"),
+        ] {
+            let found = member_of(&row(mail, signs_in, kind), mail);
+            assert!(found.is_none(), "{mail} {signs_in} {kind}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1078,7 +1078,8 @@ and so is the Lead pane's **About**. So is **New from an idea**
 buttons stay at the bottom while only its section cards scroll. A repository's **Inbox
 settings** ([docs/inbox.md](inbox.md#a-repositorys-inbox-settings)) pins its title and its
 footer the same way, so **Save changes** stays in view at 1366 × 768 and on a phone while only
-its fields scroll. **Ask code owners for approval**'s dialog and its **Ask for approval…**
+its fields scroll. **Ask code owners for approval**'s dialog, its **Confirm people…** and its
+**Ask for approval…**
 ([docs/work-iq.md](work-iq.md#messages-to-code-owners)) do the same. The Inbox's handler
 dialog ([docs/inbox.md](inbox.md#handlers)) keeps its
 title, one-line intro and buttons in view the same way, and says what is wrong under each field.
@@ -1327,6 +1328,7 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Approve or release a lessons pull request | Merge-leading | It merges |
 | Merge anyway | Merge-leading | Merges while main is failing |
 | Not this one (send no message for a pull request) | Unrecoverable | Opens on **Cancel**; no later message asks for its approval, and nothing takes that back |
+| Don't remind (send no reminder for a pull request) | Unrecoverable | Opens on **Cancel**; no reminder follows in the channel or by mail, and nothing takes that back |
 | Resume a release without its fix | Merge-leading | Opens on **Cancel**; the release goes on to its merge and tag once the failed check passes again |
 
 **Settings**
@@ -1342,6 +1344,10 @@ row here. "None" means no restore path exists, and a window wasn't judged simple
 | Approve automatically for other people's agents | Merge-leading | Approvals can meet a two-person review rule |
 | Turn on messages to a repository's code owners; change their channel while they are on | Unrecoverable | Opens on **Cancel** and names the channel and who sees it, also people outside the organization; a posted message can't be taken back |
 | Mention the whole channel in them | Unrecoverable | Opens on **Cancel**; Teams can notify everyone in the channel, which can't be taken back |
+| Send them by mail too | Unrecoverable | Opens on **Cancel** and says who gets a mail; a mail can't be taken back |
+| Save who a code owner is | Unrecoverable | Opens on **Cancel** and says whom the directory found; messages then mention them and mail can reach them, which can't be taken back |
+| Remove who a code owner is | Unrecoverable | Opens on **Cancel**; their address is deleted, also from the change history |
+| Discard what is typed about a code owner, for another one | Unrecoverable | What was typed is lost |
 | Restore a change with which they reach more | Unrecoverable | As the change itself |
 | Remove monitor | Unrecoverable | Its open incidents are closed |
 | Delete lesson, decision or topic | Unrecoverable | Deleted |

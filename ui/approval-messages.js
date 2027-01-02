@@ -1,11 +1,14 @@
 // ---------- Settings › Merging › Ask code owners for approval (#4783) ----------
 // One row for each repository: whether a Teams channel gets messages that ask a pull request's
-// code owners for their approval, where each value comes from with its own Reset, its last
-// change with History…, and the last messages. Edit… and Set up… open a dialog with one Save:
-// the channel (chosen or typed), mention the whole channel, a preview, and a test to the owner
-// alone. The API is src/ui/approval_messages.rs. Names from Teams, the preview and the agent's
-// words are shown as text, never as markup. A pull request step's card says what became of its
-// own message in one line (approvalCardNode), with Not this one while it waits. Ask for
+// code owners for their approval and whether those who can give it get them by mail, where each
+// value comes from with its own Reset, its last change with History…, and the last messages.
+// Edit… and Set up… open a dialog with one Save: the channel (chosen or typed), mention the
+// whole channel, mail, the reminder with its working hours, a preview, and a test to the owner
+// alone. Confirm people… in it opens another, where the owner says whose login each code owner
+// is (openApprovalPeople). The API is src/ui/approval_messages.rs. Names from Teams and GitHub,
+// the preview and the agent's words are shown as text, never as markup. A pull request step's
+// card says what became of its own message in one line (approvalCardNode), with Not this one
+// while it waits, and under a sent one what becomes of its reminder, with Don't remind. Ask for
 // approval…, here and in the More… menu of that card, sends one message for any open pull
 // requests, shown first (openApprovalAsk).
 "use strict";
@@ -20,6 +23,11 @@ const approvalMessages = {
 
 /// How long typing pauses before the preview is made again.
 const APPROVAL_PREVIEW_MS = 400;
+
+const APPROVAL_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+/// The working hours a reminder waits when it is turned on, until the owner gives others.
+const APPROVAL_REMIND_HOURS = 8;
 
 /// Reads the repositories' messages. A read that fails says so in the card, which keeps the
 /// rows it had; a reply that a later read or change overtook is dropped.
@@ -57,7 +65,7 @@ function renderApprovalMessages() {
   const ask = $("#approval-ask-open")?.closest(".approval-ask-open");
   if (ask) ask.hidden = info?.can_change === false;
   if (info && typeof settingsHistoryWatch === "function") {
-    settingsHistoryWatch("approval_messages.", info.repos.map((r) => [r.repo, r.on, r.channel, r.mention_channel,
+    settingsHistoryWatch("approval_messages.", info.repos.map((r) => [r.repo, r.on, r.channel, r.mention_channel, r.mail, r.remind, r.working_hours,
       Object.values(r.origins).map((origin) => origin?.source)]));
   }
   const active = box.contains(document.activeElement) ? document.activeElement : null;
@@ -122,12 +130,18 @@ function approvalLast(row) {
           `teams-${message.at_ms}`) : null))));
 }
 
+/// After how many working hours the messages of `row` are followed by a reminder; 0 for none.
+function approvalRemindHours(row) {
+  return row.remind === "off" ? 0 : parseInt(row.remind, 10);
+}
+
 function approvalRow(row, canChange) {
   const { repo, origins } = row;
   const busy = approvalMessages.busy.get(repo);
   const said = approvalMessages.said.get(repo);
   const problem = approvalMessages.problems.get(repo);
   const limits = row.limits.filter((limit) => !row.shown.includes(limit));
+  const reminds = approvalRemindHours(row);
   // A value with where it comes from, and its own Reset once it is set for the repository.
   const value = (setting, name, shown) => {
     const action = `reset-${setting}`;
@@ -157,7 +171,12 @@ function approvalRow(row, canChange) {
       value("on", "Messages", row.on ? "on" : "off"),
       row.channel || origins.channel?.source === "set" ? value("channel", "Channel", row.channel_shown ?? "none") : null,
       row.mention_channel || origins.mention_channel?.source === "set"
-        ? value("mention_channel", "Mention the whole channel", row.mention_channel ? "on" : "off") : null),
+        ? value("mention_channel", "Mention the whole channel", row.mention_channel ? "on" : "off") : null,
+      row.mail || origins.mail?.source === "set" ? value("mail", "Mail", row.mail ? "on" : "off") : null,
+      reminds || origins.remind?.source === "set"
+        ? value("remind", "Reminder", reminds ? `after ${reminds} working ${reminds === 1 ? "hour" : "hours"}` : "off") : null,
+      reminds || origins.working_hours?.source === "set"
+        ? value("working_hours", "Working hours", row.working_hours_shown) : null),
     typeof settingsHistoryHolder === "function"
       ? settingsHistoryHolder(`approval_messages.${repo.toLowerCase()}.`, `the messages to the code owners of ${repo}`) : null,
     limits.length ? el("p", { class: "muted small", text: `${row.on ? "Also limited by" : "Limited by"}: ${limits.join("; ")}` }) : null,
@@ -167,7 +186,7 @@ function approvalRow(row, canChange) {
     problem ? el("p", { class: "form-error", role: "alert", text: problem.text }) : null,
     approvalLast(row),
     canChange ? el("div", { class: "approval-actions" },
-      button("edit", row.channel ? "Edit…" : "Set up…", "", () => approvalStart(row), {
+      button("edit", row.channel || row.mail ? "Edit…" : "Set up…", "", () => approvalStart(row), {
         "data-icon": "edit",
       }),
       row.on ? button("off", "Turn off", "Turning off…",
@@ -215,7 +234,7 @@ async function approvalLower(row, action, change, done) {
 }
 
 /// Sends a change of these settings with `send(agreed)`. When messages would reach more with it
-/// (they turn on, go to another channel or start to mention the whole one), the agent first
+/// (they turn on, go to another channel or by mail, or start to mention the whole one), the agent first
 /// checks the channel, changes nothing and answers 409 with what the owner agrees to (`agree`),
 /// such as that people outside the organization can read it. The page asks in those words, with
 /// `ask`'s title, action and `irreversible`, and sends them back as `agreed`: should the agent's differ by then,
@@ -241,8 +260,8 @@ async function approvalAgreed(ask, send, shows) {
 
 /// The running pull request steps whose cards were drawn, by task. Each has its pull request
 /// (`repo` as HOST/SLUG, `number`), what the agent said last of its message (`card`), why it
-/// couldn't be read (`error`), why Not this one failed (`problem`, { text, unsure }) and whether
-/// it runs (`going`), whether its step reports that it waits for an approval or can't tell
+/// couldn't be read (`error`), why one of its buttons failed (`problem`, { text, unsure, kind })
+/// and which one runs (`going`, its kind: see approvalStop), whether its step reports that it waits for an approval or can't tell
 /// (`waits`), and `node`, the element of its card that says so: it changes in place, as Tasks
 /// keeps the card of a step that didn't change.
 function approvalCards() {
@@ -287,7 +306,7 @@ function approvalCardNode(t) {
   if (!pull) return null;
   if (!entry) {
     entry = {
-      ...pull, id: t.id, card: null, error: null, problem: null, going: false, node: null,
+      ...pull, id: t.id, card: null, error: null, problem: null, going: null, node: null,
       waits: false, reports: null, expects: false, tries: 0, asks: 0, reading: false, again: false, timer: null,
     };
     cards.set(t.id, entry);
@@ -303,6 +322,60 @@ function approvalCardNode(t) {
     approvalCardRead(entry);
   }
   return entry.node;
+}
+
+/// What `card` says: of the channel's message, and of its mail where that says something else.
+function approvalCardParts(card) {
+  return [card, card?.mail].filter((part) => part && part.state !== "none");
+}
+
+function approvalCardWaits(card) {
+  return approvalCardParts(card).some((part) => part.state === "waiting");
+}
+
+/// What `card` says of the reminders: one for each message that was sent, the way it went.
+function approvalCardReminders(card) {
+  return approvalCardParts(card).map((part) => part.reminder).filter(Boolean);
+}
+
+/// What the button of `kind` on a card stops for its pull request: `not-this` its message while
+/// it waits, `dont-remind` its reminder. `waits(card)` is whether there is still something to
+/// stop, and `said(card)` what became of it.
+function approvalStop(kind, { repo, number }) {
+  if (kind === "dont-remind") {
+    return {
+      path: "dont-remind", label: "Don't remind", busy: "Stopping it…",
+      hint: "Asks first: no reminder follows for this pull request's approval",
+      waits: (card) => approvalCardReminders(card).some((reminder) => reminder.state === "waiting"),
+      said: approvalCardReminders,
+      title: `Send no reminder for pull request #${number}?`,
+      body: `The code owners of ${repo} get no reminder for it, in the channel or by mail, and this can't be undone. `
+        + "What was already sent stays. Until you confirm, the reminder can still go out.",
+      confirm: `Don't remind for #${number}`,
+      missed: `The reminder for pull request #${number} wasn't stopped.`, gone: "No reminder waits for it any more.",
+    };
+  }
+  return {
+    path: "leave-out", label: "Not this one", busy: "Leaving it out…",
+    hint: "Asks first: no message asks for this pull request's approval",
+    waits: approvalCardWaits, said: approvalCardParts,
+    title: `Send no message for pull request #${number}?`,
+    body: `Proofkin leaves it out of every later message to the code owners of ${repo}, and this can't be undone. `
+      + "The pull request and its review requests stay as they are. Until you confirm, the message can still go out.",
+    confirm: `Leave out #${number}`,
+    missed: `Pull request #${number} wasn't left out.`, gone: "No message waits for it any more.",
+  };
+}
+
+/// When something is to come, within a sentence: "today at 14:00", "tomorrow at 09:00" or
+/// "on Mar 3 at 09:00".
+function approvalWhen(ms) {
+  const day = new Date(ms).toDateString();
+  const next = new Date(Date.now());
+  next.setDate(next.getDate() + 1);
+  if (day === stampDay()) return `today at ${clock(ms)}`;
+  if (day === next.toDateString()) return `tomorrow at ${clock(ms)}`;
+  return `on ${stamp(ms).replace(/, (?=[^,]*$)/, " at ")}`;
 }
 
 function approvalCardForget(entry) {
@@ -327,7 +400,7 @@ function approvalCardAgain(entry) {
 }
 
 /// Reads `entry`'s message, one read at a time: one asked for meanwhile follows it. An answer
-/// from before Not this one's is dropped.
+/// from before one of its buttons' is dropped.
 async function approvalCardRead(entry) {
   if (entry.reading || entry.going) {
     entry.again = true;
@@ -358,13 +431,15 @@ function approvalCardTake(entry, card, error = null) {
   entry.error = error;
   if (card) {
     entry.card = card;
-    if (entry.problem?.unsure || card.state !== "waiting") entry.problem = null;
+    if (entry.problem && (entry.problem.unsure || !approvalStop(entry.problem.kind, entry).waits(card))) entry.problem = null;
   }
   const focused = entry.node.contains(document.activeElement);
   drawApprovalCard(entry);
-  if (before && card && card.state !== before.state && card.text && entry.node.isConnected && !focused) {
-    announcePolitely(`Pull request #${entry.number}: ${card.text}`);
-  }
+  // That a reminder will follow comes with its message: only what becomes of it is news.
+  const pairs = before && card ? [[before, card], [before.mail, card.mail],
+    ...[[before, card], [before.mail, card.mail]].map((two) => two.map((part) => part?.reminder)).filter(([was]) => was)] : [];
+  const news = pairs.filter(([was, now]) => now?.text && now.state !== was?.state).map(([, now]) => now.text).join(" ");
+  if (news && entry.node.isConnected && !focused) announcePolitely(`Pull request #${entry.number}: ${news}`);
 }
 
 /// Reads `entry` again later, where no event says that its state changed.
@@ -373,47 +448,76 @@ function approvalCardNext(entry) {
   entry.timer = null;
   if (approvalCards().get(entry.id) !== entry || entry.going) return;
   const { card, tries } = entry;
-  let wait = null;
-  if (entry.error) wait = 60_000;
-  else if (card.state === "waiting") {
-    const due = card.at_ms - Date.now();
-    wait = tries === 0 ? 3000 : due > 0 ? Math.min(due + 3000, 3_600_000) : 60_000;
-  } else if (card.state === "sending") wait = 15_000;
-  else if (card.state === "cant-send") wait = 600_000;
-  // The boss looks every 30 seconds at what waits.
-  else if (card.state === "none" && entry.expects) wait = [3000, 35_000][tries] ?? null;
-  if (wait === null) return;
+  const waitFor = ({ state, at_ms: at }) => {
+    if (state === "waiting") {
+      const due = at - Date.now();
+      return tries === 0 ? 3000 : due > 0 ? Math.min(due + 3000, 3_600_000) : 60_000;
+    }
+    if (state === "sending") return 15_000;
+    if (state === "cant-send") return 600_000;
+    // The boss looks every 30 seconds at what waits.
+    return state === "none" && entry.expects ? [3000, 35_000][tries] ?? null : null;
+  };
+  const waits = entry.error ? [60_000] : [card, card.mail, ...approvalCardReminders(card)].filter(Boolean)
+    .map(waitFor).filter((wait) => wait !== null);
+  if (!waits.length) return;
   entry.timer = setTimeout(() => {
     entry.tries += 1;
     approvalCardAgain(entry);
-  }, wait);
+  }, Math.min(...waits));
 }
 
 /// Draws `entry`'s line into its node, unless it says the same already. A control that had the
 /// focus keeps it; once it is gone, the line has it, else the step's card.
 function drawApprovalCard(entry) {
   const { id, node, card, error, problem, going, number } = entry;
-  const waits = card?.state === "waiting" && card.at_ms > Date.now();
-  const says = JSON.stringify([card, error, problem, going, waits]);
+  const parts = approvalCardParts(card);
+  const ahead = (part) => part?.state === "waiting" && part.at_ms > Date.now();
+  const waits = parts.map(ahead);
+  const says = JSON.stringify([card, error, problem, going, waits, parts.map((part) => ahead(part.reminder)), stampDay()]);
   if (node.approvalSays === says) return;
   node.approvalSays = says;
   const active = node.contains(document.activeElement) ? document.activeElement : null;
   const nodes = [];
-  if (card && card.state !== "none") {
-    const tone = { sent: " sent", "cant-send": " warns", "may-have-been-sent": " warns", unreported: " warns", "left-out": " quiet" }[card.state] ?? "";
-    let text = card.text;
-    if (waits) text += ` It goes out at ${stamp(card.at_ms)} or later.`;
-    else if (card.at_ms && card.state !== "waiting") text += ` (${stamp(card.at_ms)})`;
-    nodes.push(el("p", { class: `task-progress approval-line${tone}`, tabindex: "-1", "data-focus": `approval:${id}` },
+  const button = (kind) => {
+    const { label, busy, hint } = approvalStop(kind, entry);
+    const words = going === kind ? busy : label;
+    return el("button", {
+      type: "button", class: "btn small", "data-focus": `approval-${kind}:${id}`, title: hint,
+      "aria-label": `${words} ${kind === "dont-remind" ? "for " : ""}pull request #${number}`,
+      "aria-disabled": going && "true", ...drawnBusy(going === kind), onclick: () => approvalStopAsk(entry, kind),
+    }, words);
+  };
+  const tones = {
+    sent: " sent", "cant-send": " warns", "may-have-been-sent": " warns", unreported: " warns", "left-out": " quiet", off: " quiet",
+  };
+  // One Not this one leaves it out of both, and one Don't remind stops both reminders.
+  const first = parts.find((part) => part.state === "waiting");
+  const firstReminder = approvalCardReminders(card).find((reminder) => reminder.state === "waiting");
+  for (const [i, part] of parts.entries()) {
+    const tone = tones[part.state] ?? "";
+    let text = part.text;
+    if (waits[i]) text += ` It goes out at ${stamp(part.at_ms)} or later.`;
+    else if (part.at_ms && part.state !== "waiting") text += ` (${stamp(part.at_ms)})`;
+    nodes.push(el("p", { class: `task-progress approval-line${tone}`, tabindex: "-1", "data-focus": `approval${i ? "-mail" : ""}:${id}` },
       el("span", { text }),
-      /^https:\/\//.test(card.link ?? "") ? externalLink(card.link, "Open in Teams",
+      /^https:\/\//.test(part.link ?? "") ? externalLink(part.link, "Open in Teams",
         `Open in Teams: the message for pull request #${number}`, { "data-focus": `approval-link:${id}` }) : null,
-      card.state === "waiting" ? el("button", {
-        type: "button", class: "btn small", "data-focus": `approval-not-this:${id}`,
-        title: "Asks first: no message asks for this pull request's approval",
-        "aria-label": `${going ? "Leaving it out…" : "Not this one"} pull request #${number}`,
-        ...drawnBusy(going), onclick: () => approvalNotThis(entry),
-      }, going ? "Leaving it out…" : "Not this one") : null));
+      part === first ? button("not-this") : null));
+    const { reminder } = part;
+    if (!reminder) continue;
+    let then = reminder.text;
+    // Only a mail says whom it left out.
+    if (ahead(reminder)) then = `Reminds them${part.left_out ? " by mail" : ""} ${approvalWhen(reminder.at_ms)}, unless the approval comes first.`;
+    else if (reminder.at_ms && reminder.state !== "waiting") then += ` (${stamp(reminder.at_ms)})`;
+    nodes.push(el("p", {
+      class: `task-progress approval-line${tones[reminder.state] ?? ""}`, tabindex: "-1", "data-reminder": "",
+      "data-focus": `approval${i ? "-mail" : ""}-reminder:${id}`,
+    },
+      el("span", { text: then }),
+      /^https:\/\//.test(reminder.link ?? "") ? externalLink(reminder.link, "Open in Teams",
+        `Open in Teams: the reminder for pull request #${number}`, { "data-focus": `approval-reminder-link:${id}` }) : null,
+      reminder === firstReminder ? button("dont-remind") : null));
   }
   if (problem) nodes.push(el("p", { class: "form-error", role: "alert", text: problem.text }));
   // Until something was read, only a step that waits for an approval says that it couldn't be.
@@ -432,36 +536,39 @@ function drawApprovalCard(entry) {
   if (!active) return;
   const key = active.getAttribute("data-focus");
   const same = [...node.querySelectorAll("[data-focus]")].find((n) => n.getAttribute("data-focus") === key);
-  (same ?? node.querySelector("p[tabindex]") ?? step)?.focus({ preventScroll: true });
+  const line = key?.startsWith("approval-dont-remind:") ? node.querySelector("[data-reminder]") : null;
+  (same ?? line ?? node.querySelector("p[tabindex]") ?? step)?.focus({ preventScroll: true });
 }
 
-/// Not this one: once confirmed, as nothing takes it back, no message asks for the approval of
-/// `entry`'s pull request any more. What was sent while it asked is said, and nothing changes.
-async function approvalNotThis(entry) {
+/// Not this one and Don't remind, by `kind`: once confirmed, as nothing takes it back, no
+/// message asks for the approval of `entry`'s pull request any more, or no reminder follows.
+/// What was sent while it asked is said, and nothing changes.
+async function approvalStopAsk(entry, kind) {
   if (entry.going) return;
-  const { repo, number } = entry;
-  const current = () => approvalCards().get(entry.id) === entry;
+  const { id, repo, number } = entry;
+  const stop = approvalStop(kind, entry);
+  const current = () => approvalCards().get(id) === entry;
+  const find = (key) => [...entry.node.querySelectorAll("[data-focus]")].find((n) => n.getAttribute("data-focus") === key);
   const yes = await confirmDialog({
-    title: `Send no message for pull request #${number}?`,
-    body: `Proofkin leaves it out of every later message to the code owners of ${repo}, and this can't be undone. `
-      + "The pull request and its review requests stay as they are. Until you confirm, the message can still go out.",
-    confirm: `Leave out #${number}`, irreversible: true,
-    focusFallback: () => entry.node.querySelector("button") ?? entry.node.querySelector("p[tabindex]"),
+    title: stop.title, body: stop.body, confirm: stop.confirm, irreversible: true,
+    focusFallback: () => find(`approval-${kind}:${id}`) ?? (kind === "dont-remind" ? entry.node.querySelector("[data-reminder]") : null)
+      ?? entry.node.querySelector("button") ?? entry.node.querySelector("p[tabindex]"),
   });
   if (!yes || !current() || entry.going) return;
-  if (entry.card.state !== "waiting") {
-    toast(`Pull request #${number} wasn't left out. ${entry.card.text ?? "No message waits for it any more."}`, "error");
+  if (!stop.waits(entry.card)) {
+    const said = stop.said(entry.card).map((part) => part.text).join(" ");
+    toast(`${stop.missed} ${said || stop.gone}`, "error");
     return;
   }
-  Object.assign(entry, { going: true, problem: null });
+  Object.assign(entry, { going: kind, problem: null });
   drawApprovalCard(entry);
   try {
-    const card = await api("/api/approval-messages/leave-out", { method: "POST", body: JSON.stringify({ repo, number }) });
-    Object.assign(entry, { going: false, asks: entry.asks + 1 });
+    const card = await api(`/api/approval-messages/${stop.path}`, { method: "POST", body: JSON.stringify({ repo, number }) });
+    Object.assign(entry, { going: null, asks: entry.asks + 1 });
     approvalCardTake(entry, card);
   } catch (err) {
     const unsure = Boolean(err.unanswered || err.late);
-    Object.assign(entry, { going: false, problem: { text: err.message, unsure } });
+    Object.assign(entry, { going: null, problem: { text: err.message, unsure, kind } });
     if (unsure) entry.again = true;
     drawApprovalCard(entry);
   }
@@ -478,6 +585,7 @@ function approvalStart(row) {
   const form = $("#approval-messages-form");
   const open = {
     row, teams: null, channels: null, asks: 0, previewAsks: 0, previewed: null, timer: null, start: "",
+    hours: "", people: null, peopleAsks: 0, person: "", removing: null,
   };
   approvalMessages.dialog = open;
   form.reset();
@@ -485,8 +593,18 @@ function approvalStart(row) {
     fieldProblem(document.getElementById(field.getAttribute("data-problem-for")), "");
   }
   $("#approval-messages-h").textContent = `Messages to the code owners of ${row.repo}`;
-  $("#approval-messages-on").checked = row.on || !row.channel;
+  $("#approval-messages-on").checked = row.on || !(row.channel || row.mail);
   $("#approval-messages-mention").checked = row.mention_channel;
+  $("#approval-messages-mail").checked = Boolean(row.mail);
+  $("#approval-messages-remind").checked = row.remind !== "off";
+  $("#approval-messages-remind-after").value = String(approvalRemindHours(row) || APPROVAL_REMIND_HOURS);
+  const { days, from, to, zone } = row.working_hours_parts;
+  for (const day of APPROVAL_DAYS) $(`#approval-messages-day-${day}`).checked = days.includes(day);
+  $("#approval-messages-from").value = from;
+  $("#approval-messages-to").value = to;
+  $("#approval-messages-zone").value = zone ?? "";
+  $("#approval-messages-remind-fields").hidden = row.remind === "off";
+  open.hours = approvalHours();
   $("#approval-messages-way-type").checked = Boolean(row.channel);
   $("#approval-messages-way-pick").checked = !row.channel;
   $("#approval-messages-type-team").value = row.channel?.team ?? "";
@@ -502,6 +620,7 @@ function approvalStart(row) {
   dialog.showModal();
   approvalWay(open);
   approvalPreview(open);
+  approvalPeopleRead(open);
   $("#approval-messages-on").focus();
 }
 
@@ -513,11 +632,54 @@ function approvalOpen(open) {
 /// What the form holds, to tell whether it changed.
 function approvalTyped() {
   return JSON.stringify([
-    $("#approval-messages-on").checked, $("#approval-messages-mention").checked,
+    $("#approval-messages-on").checked, $("#approval-messages-mention").checked, $("#approval-messages-mail").checked,
     $("#approval-messages-way-pick").checked
       ? [$("#approval-messages-team").value ?? "", $("#approval-messages-channel").value ?? ""]
       : [$("#approval-messages-type-team").value.trim(), $("#approval-messages-type-channel").value.trim()],
+    approvalRemind(), approvalRemind() === "off" ? "" : approvalHours(),
   ].flat());
+}
+
+/// The reminder as the form has it: "off", or "8h". Its working hours count only while it is on.
+function approvalRemind() {
+  return $("#approval-messages-remind").checked ? `${$("#approval-messages-remind-after").value.trim()}h` : "off";
+}
+
+/// The minutes from midnight of a time such as "09:00", up to 24:00; null for anything else.
+function approvalMinutes(text) {
+  const [, hours, minutes] = /^(\d{1,2}):([0-5]\d)$/.exec(text.trim()) ?? [];
+  const at = Number(hours) * 60 + Number(minutes);
+  return at <= 24 * 60 ? at : null;
+}
+
+/// The working hours as the form has them, as the agent reads them: "mon,tue 09:00-17:00", with
+/// the time zone if one is given.
+function approvalHours() {
+  const days = APPROVAL_DAYS.filter((day) => $(`#approval-messages-day-${day}`).checked);
+  const time = (id) => $(id).value.trim().padStart(5, "0");
+  const zone = $("#approval-messages-zone").value.trim();
+  return `${days.join(",")} ${time("#approval-messages-from")}-${time("#approval-messages-to")}${zone ? ` ${zone}` : ""}`;
+}
+
+/// What is wrong with the reminder's fields, while it is on. The agent knows the time zones.
+function approvalReminderProblems() {
+  if (!$("#approval-messages-remind").checked) return [];
+  const problems = [];
+  const after = Number($("#approval-messages-remind-after").value.trim());
+  if (!Number.isInteger(after) || after < 1 || after > 40) {
+    problems.push({ field: "approval-messages-remind-after", text: "give a whole number from 1 to 40" });
+  }
+  if (!APPROVAL_DAYS.some((day) => $(`#approval-messages-day-${day}`).checked)) {
+    problems.push({ field: "approval-messages-day-mon", text: "choose this or another working day" });
+  }
+  const from = approvalMinutes($("#approval-messages-from").value);
+  const to = approvalMinutes($("#approval-messages-to").value);
+  if (from === null) problems.push({ field: "approval-messages-from", text: "give a time such as 09:00" });
+  if (to === null) problems.push({ field: "approval-messages-to", text: "give a time such as 17:00" });
+  else if (from !== null && to - from < 60) {
+    problems.push({ field: "approval-messages-to", text: "give a time at least an hour after From, on the same day" });
+  }
+  return problems;
 }
 
 /// Takes away what the agent said about the values as they were.
@@ -670,6 +832,7 @@ function approvalEdited(e) {
   if (e.type === "change") {
     if (e.target.name === "approval-messages-way") approvalWay(open);
     if (e.target.id === "approval-messages-team") approvalChannels(open);
+    if (e.target.id === "approval-messages-remind") $("#approval-messages-remind-fields").hidden = !e.target.checked;
   }
   clearTimeout(open.timer);
   open.timer = setTimeout(() => approvalPreview(open), APPROVAL_PREVIEW_MS);
@@ -682,7 +845,7 @@ async function approvalPreview(open) {
   if (!approvalOpen(open)) return;
   const body = JSON.stringify({
     repo: open.row.repo, on: false, channel: approvalChannel(open).channel ?? null,
-    mention_channel: $("#approval-messages-mention").checked,
+    mention_channel: $("#approval-messages-mention").checked, mail: $("#approval-messages-mail").checked,
   });
   if (body === open.previewed) return;
   open.previewed = body;
@@ -695,7 +858,8 @@ async function approvalPreview(open) {
     const reply = await api("/api/approval-messages/preview", { method: "POST", body });
     if (!approvalOpen(open) || ask !== open.previewAsks) return;
     box.textContent = reply.text;
-    note.textContent = `${reply.to ? `In ${reply.to}. ` : "No channel is chosen yet. "}${reply.note}`;
+    const place = reply.to ? `In ${reply.to}. ` : reply.subject ? "No channel: only by mail. " : "No channel is chosen yet. ";
+    note.textContent = `${place}${reply.subject ? `The mail's subject: ${reply.subject}. ` : ""}${reply.note}`;
   } catch (err) {
     if (!approvalOpen(open) || ask !== open.previewAsks) return;
     open.previewed = null;
@@ -705,11 +869,16 @@ async function approvalPreview(open) {
   }
 }
 
-/// Shows the agent's refusal `err` in the dialog, at the channel when it is about it.
+/// Shows the agent's refusal `err` in the dialog, at the field it is about. Of the working hours
+/// only the time zone isn't checked before.
 function approvalRefused(err) {
   showRequestError($("#approval-messages-error"), err);
-  if (err.body?.field !== "channel" && err.body?.field !== "channels") return;
-  const field = document.getElementById(approvalChannelField());
+  const about = {
+    channel: approvalChannelField(), channels: approvalChannelField(),
+    remind: "approval-messages-remind-after", working_hours: "approval-messages-zone",
+  }[err.body?.field];
+  const field = about && document.getElementById(about);
+  if (!field || field.closest("[hidden]")) return;
   field.setAttribute("aria-invalid", "true");
   field.setAttribute("data-refused", "");
   field.focus();
@@ -722,7 +891,8 @@ async function approvalTest(e) {
   if (buttonBusy(button)) return;
   approvalClear();
   const said = $("#approval-messages-test-said");
-  if (!formReady($("#approval-messages-form"), () => approvalChannelProblems(true, "choose one first: the test says where the messages would go"))) return;
+  if (!formReady($("#approval-messages-form"), () => approvalChannelProblems(!$("#approval-messages-mail").checked,
+    "choose one first, or turn mail on: the test says where the messages would go"))) return;
   const typed = approvalTyped();
   const show = (text, kind) => {
     if (!approvalOpen(open)) {
@@ -739,6 +909,7 @@ async function approvalTest(e) {
       method: "POST",
       body: JSON.stringify({
         repo: open.row.repo, channel: approvalChannel(open).channel, mention_channel: $("#approval-messages-mention").checked,
+        mail: $("#approval-messages-mail").checked,
       }),
     }));
     show(reply.line, reply.result === "sent" ? "" : "warn-text");
@@ -759,10 +930,15 @@ function approvalChange(open) {
   const change = {};
   const on = $("#approval-messages-on").checked;
   const mention = $("#approval-messages-mention").checked;
+  const mail = $("#approval-messages-mail").checked;
   const { channel } = approvalChannel(open);
   if (on !== row.on) change.on = on;
   if (!approvalSameChannel(channel, row.channel)) change.channel = channel;
   if (mention !== row.mention_channel) change.mention_channel = mention;
+  if (mail !== Boolean(row.mail)) change.mail = mail;
+  const remind = approvalRemind();
+  if (remind !== row.remind) change.remind = remind;
+  if (remind !== "off" && approvalHours() !== open.hours) change.working_hours = approvalHours();
   return change;
 }
 
@@ -772,6 +948,7 @@ function approvalAsk(repo, change) {
   if (change.on) return { title: `Turn on messages to the code owners of ${repo}?`, confirm: "Turn on messages", irreversible: true };
   if (change.channel) return { title: `Change the channel for messages of ${repo}?`, confirm: "Change the channel", irreversible: true };
   if (change.mention_channel) return { title: `Mention the whole channel for ${repo}?`, confirm: "Mention the whole channel", irreversible: true };
+  if (change.mail) return { title: `Mail the code owners of ${repo} too?`, confirm: "Turn on mail", irreversible: true };
   return { title: `Change the messages to the code owners of ${repo}?`, confirm: "Change the messages", irreversible: true };
 }
 
@@ -783,7 +960,11 @@ async function submitApprovalMessages(e) {
   if (!open || buttonBusy(button)) return;
   const { repo } = open.row;
   approvalClear();
-  const problems = () => approvalChannelProblems($("#approval-messages-on").checked, "choose one, or turn the messages off here");
+  const problems = () => [
+    ...approvalChannelProblems($("#approval-messages-on").checked && !$("#approval-messages-mail").checked,
+      "choose one, turn mail on, or turn the messages off here"),
+    ...approvalReminderProblems(),
+  ];
   if (!formReady($("#approval-messages-form"), problems)) return;
   const change = approvalChange(open);
   if (!Object.keys(change).length) {
@@ -813,6 +994,7 @@ onDialogReady("#approval-messages-dialog", () => {
   form.addEventListener("input", approvalEdited);
   form.addEventListener("change", approvalEdited);
   $("#approval-messages-test").addEventListener("click", approvalTest);
+  $("#approval-messages-people").addEventListener("click", openApprovalPeople);
   $("#approval-messages-cancel").addEventListener("click", () => $("#approval-messages-dialog").close());
   $("#approval-messages-dialog").addEventListener("close", () => {
     const open = approvalMessages.dialog;
@@ -820,6 +1002,268 @@ onDialogReady("#approval-messages-dialog", () => {
     clearTimeout(open.timer);
     approvalMessages.dialog = null;
     approvalFocus(open.row.repo, "edit");
+  });
+});
+
+// ---------- who the code owners are ----------
+// GitHub gives a code owner's login alone. The owner says here whose it is: a name, and an
+// address the organization's directory knows, which lets messages mention them and mail reach
+// them. Nothing is saved before the owner confirmed it in the agent's words.
+
+/// The host of the repository the dialog is about, which people are kept by.
+function approvalPeopleHost(open) {
+  return open.row.repo.split("/")[0];
+}
+
+/// Reads who is confirmed and how far that covers the repository's CODEOWNERS, which may take a
+/// while. Until then, and when it fails, what was read before still shows.
+async function approvalPeopleRead(open) {
+  const ask = ++open.peopleAsks;
+  const before = open.people?.info ?? null;
+  open.people = { info: before, error: null, loading: true };
+  approvalPeopleShow(open);
+  let next;
+  try {
+    const info = await api(`/api/approval-messages/people?repo=${encodeURIComponent(open.row.repo)}`);
+    next = { info, error: null, loading: false };
+  } catch (err) {
+    next = { info: before, error: err.message, loading: false };
+  }
+  if (!approvalOpen(open) || ask !== open.peopleAsks) return;
+  open.people = next;
+  approvalPeopleShow(open);
+}
+
+/// How many of the people CODEOWNERS names are confirmed, in a sentence.
+function approvalPeopleWords({ owners }) {
+  if (!owners) return "";
+  if (owners.unread) return `${owners.text.replace(/\.$/, "")}. You can still confirm people by their login.`;
+  if (!owners.people) return owners.teams.length ? "CODEOWNERS names only teams, not a person." : "CODEOWNERS names no one.";
+  const without = owners.without_address.length;
+  return `CODEOWNERS: ${owners.confirmed} confirmed${without ? `, ${without} of them without an address` : ""}, ${owners.unconfirmed.length} not confirmed.`;
+}
+
+/// Shows what was read of the people in both dialogs.
+function approvalPeopleShow(open) {
+  const { info, error, loading } = open.people;
+  const said = $("#approval-messages-people-said");
+  const refocus = said.contains(document.activeElement);
+  said.replaceChildren(...(loading ? [el("p", { class: "muted small", text: "Looking up its code owners…" })]
+    : error ? [el("p", { class: "warn-text small", text: `Couldn't look up its code owners: ${error}` }),
+      el("button", { type: "button", class: "btn small", "data-icon": "refresh", onclick: () => approvalPeopleRead(open) }, "Try again")]
+      : [el("p", { class: "small", text: approvalPeopleWords(info) })]));
+  if (refocus) $("#approval-messages-people").focus({ preventScroll: true });
+  approvalPeopleList(open);
+}
+
+/// Draws the list of the people's dialog: who CODEOWNERS names that no one confirmed, who is
+/// confirmed on its host, and the teams. A button that had the focus keeps it; once it is gone,
+/// another of the same person has it, else the login's field.
+function approvalPeopleList(open) {
+  const box = $("#approval-people-list");
+  if (!box) return;
+  const { info, error, loading } = open.people;
+  const host = approvalPeopleHost(open);
+  const active = box.contains(document.activeElement) ? document.activeElement.getAttribute("data-person") : null;
+  const button = (action, label, login, onclick, attrs = {}) => el("button", {
+    type: "button", class: "btn small", "data-person": `${action}:${login}`, "aria-label": `${label} ${login}`, onclick, ...attrs,
+  }, label);
+  const rows = (id, heading, items) => [el("h3", { id, text: heading }), el("ul", { role: "list", "aria-labelledby": id }, items)];
+  const nodes = [];
+  if (error) {
+    nodes.push(el("p", { class: "warn-text small", role: "alert", text: `Couldn't look up the code owners: ${error}` }),
+      button("again", "Try again", "", () => approvalPeopleRead(open), { "data-icon": "refresh", "aria-label": null }));
+  }
+  if (loading && !info) nodes.push(el("p", { class: "muted small", text: "Looking up the code owners…" }));
+  if (info) {
+    const { owners } = info;
+    const people = info.people.filter((person) => person.host === host);
+    nodes.push(el("p", { class: "small", text: approvalPeopleWords(info) }));
+    if (owners?.unconfirmed.length) {
+      nodes.push(...rows("approval-people-unconfirmed-h", "Not confirmed", owners.unconfirmed.map((login) => el("li", {},
+        el("span", { class: "mono", text: login }),
+        button("confirm", "Confirm…", login, () => approvalPersonPick(open, { login }), { "data-icon": "invite" })))));
+    }
+    if (people.length) {
+      nodes.push(...rows("approval-people-confirmed-h", `Confirmed on ${host}`, people.map((person) => {
+        const going = open.removing === person.login;
+        return el("li", {},
+          el("span", {}, el("span", { class: "mono", text: person.login }), `: ${person.name}, ${person.address ?? "no address"}`,
+            person.address && person.why_not ? el("span", { class: "warn-text", text: ` (not mentioned: ${person.why_not})` }) : null),
+          button("edit", "Edit…", person.login, () => approvalPersonPick(open, person), { "data-icon": "edit" }),
+          button("remove", going ? "Removing…" : "Remove…", person.login, () => approvalPersonRemove(open, person),
+            { "data-icon": "trash", ...drawnBusy(going) }));
+      })));
+    } else nodes.push(el("p", { class: "muted small", text: `No one is confirmed on ${host} yet.` }));
+    if (owners?.teams.length) {
+      nodes.push(el("p", { class: "muted small", text: `Teams are only named, as their members aren't looked up: ${owners.teams.join(", ")}.` }));
+    }
+  }
+  box.replaceChildren(...nodes);
+  if (active) approvalPeopleFocus(active);
+}
+
+/// Focuses the list's button `key` ("edit:octocat"), else another of that person, else the
+/// login's field.
+function approvalPeopleFocus(key) {
+  const buttons = [...$("#approval-people-list").querySelectorAll("[data-person]")];
+  const of = (button) => button.getAttribute("data-person");
+  const login = (text) => text.slice(text.indexOf(":") + 1).toLowerCase();
+  (buttons.find((button) => of(button) === key) ?? buttons.find((button) => login(key) && login(of(button)) === login(key))
+    ?? $("#approval-person-login")).focus({ preventScroll: true });
+}
+
+function openApprovalPeople() {
+  const open = approvalMessages.dialog;
+  const dialog = prepareDialog("#approval-people-dialog");
+  if (!open || dialog.open) return;
+  const host = approvalPeopleHost(open);
+  $("#approval-people-h").textContent = `Who the code owners of ${open.row.repo} are`;
+  $("#approval-person-login-hint").textContent = host === "dev.azure.com"
+    ? "The address they sign in to Azure DevOps with." : `On ${host}, a person's: a team can't be confirmed.`;
+  approvalPersonFill(open);
+  approvalPeopleList(open);
+  $("#approval-people-form").hasUnsavedChanges = () => approvalMessages.dialog !== null
+    && approvalPersonTyped() !== approvalMessages.dialog.person;
+  dialog.showModal();
+  ($("#approval-people-list").querySelector("button") ?? $("#approval-person-login")).focus();
+}
+
+function approvalPersonTyped() {
+  return JSON.stringify(["login", "name", "address"].map((field) => $(`#approval-person-${field}`).value.trim()));
+}
+
+function approvalPersonClear() {
+  $("#approval-people-error").textContent = "";
+  for (const field of $("#approval-people-form").querySelectorAll("[data-refused]")) {
+    field.removeAttribute("data-refused");
+    field.removeAttribute("aria-invalid");
+  }
+}
+
+/// Puts a person's values in the form, or none.
+function approvalPersonFill(open, { login = "", name = "", address = "" } = {}) {
+  for (const field of ["login", "name", "address"]) fieldProblem($(`#approval-person-${field}`), "");
+  approvalPersonClear();
+  $("#approval-person-login").value = login;
+  $("#approval-person-name").value = name;
+  $("#approval-person-address").value = address ?? "";
+  $("#approval-person-h").textContent = !login ? "Confirm a person" : name ? `Change who ${login} is` : `Confirm who ${login} is`;
+  open.person = approvalPersonTyped();
+}
+
+/// Confirm… and Edit… of a row: fills the form in with that person, and asks before what is
+/// typed there is lost.
+async function approvalPersonPick(open, person) {
+  if (buttonBusy($("#approval-people-save"))) return;
+  if (approvalPersonTyped() !== open.person && !(await confirmDialog({
+    title: "Discard what you typed about this person?", body: "It isn't saved, and is lost.",
+    confirm: "Discard", cancel: "Keep editing", danger: true, irreversible: true,
+  }))) return;
+  if (!approvalPeopleOpen(open)) return;
+  approvalPersonFill(open, person);
+  $("#approval-person-name").focus();
+}
+
+function approvalPeopleOpen(open) {
+  return approvalOpen(open) && $("#approval-people-dialog").open;
+}
+
+async function submitApprovalPerson(e) {
+  e.preventDefault();
+  const open = approvalMessages.dialog;
+  const button = $("#approval-people-save");
+  if (!open || buttonBusy(button)) return;
+  approvalPersonClear();
+  const value = (field) => $(`#approval-person-${field}`).value.trim();
+  if (!formReady($("#approval-people-form"), () => [
+    value("login") ? null : { field: "approval-person-login", text: "give whose name you confirm" },
+    value("name") ? null : { field: "approval-person-name", text: "give the person's name" },
+  ].filter(Boolean))) return;
+  const host = approvalPeopleHost(open);
+  const person = { host, login: value("login").replace(/^@/, ""), name: value("name"), address: value("address") || null };
+  const typed = approvalPersonTyped();
+  try {
+    const saved = await busyButton(button, "Checking…", () => approvalAgreed(
+      { title: `Is ${person.login} ${person.name}?`, confirm: `Confirm ${person.login}`, irreversible: true },
+      (agreed) => api("/api/approval-messages/people", {
+        method: "PUT", body: JSON.stringify({ ...person, ...(agreed ? { agreed } : {}) }),
+      }), () => approvalPeopleOpen(open)));
+    if (!saved) return;
+    toast(`Confirmed ${saved.login} as ${saved.name}`);
+    if (!approvalOpen(open)) return;
+    approvalPeopleChanged(open, saved.login, saved);
+    if (!approvalPeopleOpen(open) || approvalPersonTyped() !== typed) return;
+    approvalPersonFill(open);
+    approvalPeopleFocus(`edit:${saved.login}`);
+  } catch (err) {
+    if (!approvalPeopleOpen(open)) {
+      toast(err.message, "error");
+      return;
+    }
+    showRequestError($("#approval-people-error"), err);
+    const field = ["login", "name", "address"].includes(err.body?.field) && $(`#approval-person-${err.body.field}`);
+    if (field) {
+      field.setAttribute("aria-invalid", "true");
+      field.setAttribute("data-refused", "");
+      field.focus();
+    }
+    if (err.unanswered || err.late) approvalPeopleRead(open);
+  }
+}
+
+/// Shows `person` in place of who `login` was, or no one once removed, and counts again how far
+/// CODEOWNERS is covered, which has to be read for that.
+function approvalPeopleChanged(open, login, person) {
+  const { info } = open.people;
+  if (info) {
+    const host = approvalPeopleHost(open);
+    const same = (other) => other.toLowerCase() === login.toLowerCase();
+    info.people = [...info.people.filter((other) => other.host !== host || !same(other.login)), ...(person ? [person] : [])]
+      .sort((a, b) => a.login.localeCompare(b.login));
+    if (person && info.owners) info.owners.unconfirmed = info.owners.unconfirmed.filter((other) => !same(other));
+  }
+  approvalPeopleRead(open);
+}
+
+async function approvalPersonRemove(open, person) {
+  if (open.removing) return;
+  const { host, login, name } = person;
+  const yes = await confirmDialog({
+    title: `Remove ${login}?`,
+    body: `Messages to code owners no longer mention ${name}, and no mail reaches them, in any repository on ${host}. `
+      + "Their address is deleted, also from the settings history.",
+    confirm: `Remove ${login}`, danger: true, irreversible: true,
+    focusFallback: () => $("#approval-people-list").querySelector("button") ?? $("#approval-person-login"),
+  });
+  if (!yes || open.removing || !approvalPeopleOpen(open)) return;
+  approvalPersonClear();
+  open.removing = login;
+  approvalPeopleList(open);
+  try {
+    await api(`/api/approval-messages/people?host=${encodeURIComponent(host)}&login=${encodeURIComponent(login)}`, { method: "DELETE" });
+    open.removing = null;
+    toast(`Removed ${login}`);
+    if (approvalOpen(open)) approvalPeopleChanged(open, login, null);
+  } catch (err) {
+    open.removing = null;
+    if (!approvalPeopleOpen(open)) {
+      toast(err.message, "error");
+      return;
+    }
+    showRequestError($("#approval-people-error"), err);
+    if (err.unanswered || err.late) approvalPeopleRead(open);
+    else approvalPeopleList(open);
+  }
+}
+
+onDialogReady("#approval-people-dialog", () => {
+  const form = $("#approval-people-form");
+  form.addEventListener("submit", submitApprovalPerson);
+  form.addEventListener("input", approvalPersonClear);
+  $("#approval-people-cancel").addEventListener("click", () => $("#approval-people-dialog").close());
+  $("#approval-people-dialog").addEventListener("close", () => {
+    if (approvalMessages.dialog) $("#approval-messages-people").focus({ preventScroll: true });
   });
 });
 
@@ -837,7 +1281,7 @@ function approvalAskMenu(t) {
   return menuButton({
     id, label: "More…", ariaLabel: `More… for pull request #${pull.number}`,
     items: [{
-      text: "Ask for approval…", hint: "In the repository's Teams channel. You see the message first.",
+      text: "Ask for approval…", hint: "In the repository's Teams channel, and by mail where that is on. You see the message first.",
       onclick: () => openApprovalAsk({
         link: pull.url, back: () => document.getElementById(id) ?? document.getElementById(`task-${t.id}`),
       }),
@@ -911,13 +1355,17 @@ function approvalAskParts(preview) {
     el("ul", { class: "setting-origins small", role: "list", "aria-label": title }, rows.map((row) => el("li", {}, row))),
   ] : []);
   const ready = Boolean(preview.id);
+  const { mail } = preview;
+  const posts = ready && typeof preview.text === "string";
+  const mails = ready && typeof mail?.text === "string";
   const mentions = preview.mentions_channel ? "It mentions the whole channel." : "It doesn't mention the whole channel.";
+  const people = mail?.to.length === 1 ? "1 person" : `${mail?.to.length} people`;
   return [
-    el("p", {
-      class: "small",
-      text: ready ? `In ${preview.to}, as ${preview.posts_as}, once. ${mentions}`
-        : `None of these pull requests of ${preview.repo} can be asked for now.`,
-    }),
+    ready ? null : el("p", { class: "small", text: `None of these pull requests of ${preview.repo} can be asked for now.` }),
+    posts ? el("p", { class: "small", text: `In ${preview.to}, as ${preview.posts_as}, once. ${mentions}` }) : null,
+    mails ? el("p", { class: "small", text: `By mail to ${people}, as ${preview.posts_as}, once.` }) : null,
+    preview.no_post ? el("p", { class: "warn-text small", text: `Not in the channel: ${preview.no_post}` }) : null,
+    mail?.why_not ? el("p", { class: "warn-text small", text: `Not by mail: ${mail.why_not}` }) : null,
     ...preview.warnings.map((text) => el("p", { class: "warn-text small", text: `Warning: ${text}` })),
     ...list(ready ? "Not ready, so left out" : "Not ready", preview.not_ready.map((pull) => [pullLink(pull), el("span", { text: pull.why })])),
     ...list("Asked before", preview.earlier.map((message) => [
@@ -927,20 +1375,31 @@ function approvalAskParts(preview) {
     ...list("Who it asks", preview.pulls.map((pull) => [
       pullLink(pull), el("span", { text: pull.people.length ? pull.people.join(", ") : "nobody by name" }),
     ])),
-    ...(ready ? [
+    ...list("Who gets the mail", mails ? mail.to.map((one) => [el("span", { text: `${one.name}, ${one.address}` })]) : []),
+    ...list("Not mailed", (mail?.left_out ?? []).map((one) => [el("span", { text: `${one.name}: ${one.why}` })])),
+    ...(posts ? [
       el("h4", { text: "The message" }),
       el("div", { class: "message-preview", role: "group", "aria-label": "The message", text: preview.text }),
     ] : []),
-  ];
+    ...(mails ? [
+      el("h4", { text: "The mail" }),
+      el("p", { class: "small", text: `Subject: ${mail.subject}` }),
+      el("div", { class: "message-preview", role: "group", "aria-label": "The mail", text: mail.text }),
+    ] : []),
+  ].filter(Boolean);
 }
 
 /// Whether `preview` has all that approvalAskParts shows: an answer cut short reads as {}.
 function approvalAskWhole(preview) {
-  const lists = [preview?.warnings, preview?.not_ready, preview?.earlier, preview?.pulls];
+  const mail = preview?.mail;
+  const lists = [preview?.warnings, preview?.not_ready, preview?.earlier, preview?.pulls, ...(mail ? [mail.to, mail.left_out] : [])];
+  // A message in the channel, a mail or both.
+  const mails = typeof mail?.text === "string" && typeof mail.subject === "string" && mail.to?.length > 0;
+  const posts = typeof preview?.text === "string" && (!mail || mails || typeof mail.why_not === "string");
   return lists.every((rows) => Array.isArray(rows) && rows.every(Boolean))
     && preview.pulls.every((pull) => Array.isArray(pull.people))
     && (!preview.id || (typeof preview.mentions_channel === "boolean"
-      && [preview.to, preview.posts_as, preview.text].every((said) => typeof said === "string")));
+      && [preview.to, preview.posts_as].every((said) => typeof said === "string") && (posts || mails)));
 }
 
 /// Whether `reply` says how sending ended, in words, with all of the new preview when it changed.
@@ -999,7 +1458,8 @@ async function approvalAskSend() {
   const open = approvalAsking();
   const button = $("#approval-ask-send");
   if (!open?.shown || buttonBusy(button)) return;
-  const { id, to } = open.shown;
+  const { id, to, text, mail } = open.shown;
+  const places = [typeof text === "string" && to, typeof mail?.text === "string" && "your Sent Items"].filter(Boolean).join(" and in ");
   const field = $("#approval-ask-links");
   const isOpen = () => approvalAsking() === open;
   $("#approval-ask-error").textContent = "";
@@ -1021,7 +1481,7 @@ async function approvalAskSend() {
   if (unsure) {
     reply = {
       state: "may-have-been-sent",
-      text: `${unsure} It isn't known whether the message was sent: look in ${to} before you ask again.`,
+      text: `${unsure} It isn't known whether the message was sent: look in ${places} before you ask again.`,
     };
   }
   if (isOpen()) {

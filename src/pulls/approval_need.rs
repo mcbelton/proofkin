@@ -79,9 +79,15 @@ pub struct ApprovalNeeded {
     /// GitHub links the commit's e-mail to no account. It only leaves someone out of `people`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pusher: Option<String>,
+    /// Who opened it, when known: their approval never counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     /// Whose approval still counts; empty when the repository names no one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<ApprovalPerson>,
+    /// Who would be among `people`, were they not its author or its last pusher.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own: Vec<ApprovalPerson>,
     /// The base branch requires checks, and they passed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_required: bool,
@@ -145,6 +151,8 @@ pub struct ApprovalNeed {
     pub not: Vec<String>,
     /// Who pushed the head, when known.
     pub pusher: Option<String>,
+    /// Who opened the pull request, when known.
+    pub author: Option<String>,
 }
 
 /// What only a message about the approval needs to know of a pull request (see
@@ -169,6 +177,16 @@ impl ApprovalPerson {
         }
     }
 
+    /// What they are called where others read it: never the address that Azure Repos may name
+    /// them by.
+    pub(crate) fn label(&self) -> &str {
+        let name = self.shown.as_deref().unwrap_or(&self.name);
+        match name.split_once('@') {
+            Some((local, _)) if crate::chat_actions::is_address(name) => local,
+            _ => name,
+        }
+    }
+
     fn bot(&self) -> bool {
         let name = self.name.to_ascii_lowercase();
         !self.team && (name.ends_with("[bot]") || BOTS.contains(&name.as_str()))
@@ -181,20 +199,25 @@ impl ApprovalNeeded {
     pub(crate) fn bounded(self) -> Self {
         let name = |text: String| said(&text, MAX_NAME_CHARS);
         let folders = self.folders.into_iter().take(MAX_LISTED);
-        let people = self.people.into_iter().take(MAX_LISTED);
+        let people = |people: Vec<ApprovalPerson>| {
+            let people = people.into_iter().take(MAX_LISTED);
+            people
+                .map(|person| ApprovalPerson {
+                    name: name(person.name),
+                    shown: person.shown.map(name),
+                    team: person.team,
+                })
+                .collect()
+        };
         let fixes = self.fixes.into_iter().take(MAX_LISTED);
         Self {
             title: said(&self.title, MAX_TITLE_CHARS),
             description: said(&self.description, MAX_DESCRIPTION_CHARS),
             folders: folders.map(name).collect(),
             pusher: self.pusher.map(name),
-            people: people
-                .map(|person| ApprovalPerson {
-                    name: name(person.name),
-                    shown: person.shown.map(name),
-                    team: person.team,
-                })
-                .collect(),
+            author: self.author.map(name),
+            people: people(self.people),
+            own: people(self.own),
             fixes: fixes
                 .map(|issue| FixedIssue {
                     repository: issue.repository.map(name),
@@ -236,7 +259,7 @@ impl ApprovalNeeded {
                 .people
                 .iter()
                 .map(|person| message::Person {
-                    name: person.shown.clone().unwrap_or_else(|| person.name.clone()),
+                    name: person.label().to_owned(),
                     user_id: None,
                 })
                 .collect(),
@@ -303,13 +326,23 @@ impl ApprovalNeed {
                     .into_iter()
                     .any(|n| n.eq_ignore_ascii_case(&person.name))
         };
-        let mut people: Vec<ApprovalPerson> = Vec::new();
-        for person in named.iter().filter(counts) {
-            let known = |p: &ApprovalPerson| p.name.eq_ignore_ascii_case(&person.name);
-            if people.len() < MAX_LISTED && !people.iter().any(known) {
-                people.push(person.clone());
+        let once = |named: &mut dyn Iterator<Item = &ApprovalPerson>| {
+            let mut people: Vec<ApprovalPerson> = Vec::new();
+            for person in named {
+                let known = |p: &ApprovalPerson| p.name.eq_ignore_ascii_case(&person.name);
+                if people.len() < MAX_LISTED && !people.iter().any(known) {
+                    people.push(person.clone());
+                }
             }
-        }
+            people
+        };
+        let people = once(&mut named.iter().filter(counts));
+        let pushers = [&self.pusher, &facts.pusher, &about.pusher];
+        let own = |person: &&ApprovalPerson| {
+            let mut whose = pushers.into_iter().chain([&self.author]).flatten();
+            !person.bot() && whose.any(|name| name.eq_ignore_ascii_case(&person.name))
+        };
+        let own = once(&mut named.iter().filter(own));
         let title = facts.title.as_ref().unwrap_or(&about.title).clone();
         let fixes = if facts.fixes.is_empty() {
             &about.fixes
@@ -325,7 +358,9 @@ impl ApprovalNeed {
                 .or(facts.pusher.as_ref())
                 .or(about.pusher.as_ref())
                 .cloned(),
+            author: self.author.clone(),
             people,
+            own,
             fixes: fixes.clone(),
             size: facts.size.clone(),
             ..about
@@ -381,6 +416,7 @@ pub(crate) fn need(
             .chain(pusher.map(str::to_owned))
             .collect(),
         pusher: pusher.map(str::to_owned),
+        author: reviews.author.clone(),
     })
 }
 

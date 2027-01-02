@@ -1,15 +1,15 @@
-//! `proofkin repo notify`: a repository's messages in Teams that ask its code owners for their
-//! approval (#4783). The rules and their words are [`proofkin::approval_messages`]'s, as in
-//! the web UI's API: here are only the command's arguments, whom it takes them from, and the
-//! question before messages are on or one is sent.
+//! `proofkin repo notify`: a repository's messages in Teams and by mail that ask its code owners
+//! for their approval (#4783). The rules and their words are [`proofkin::approval_messages`]'s,
+//! as in the web UI's API: here are only the command's arguments, whom it takes them from, and
+//! the question before messages are on, one is sent or a code owner is confirmed.
 
 use anyhow::ensure;
-use proofkin::approval_messages::command;
 use proofkin::approval_messages::desk::Last;
+use proofkin::approval_messages::people;
 use proofkin::approval_messages::settings::{
     ApprovalMessages, Change, Connections, Listed, Place, Setting, WorkIq, owners_only,
 };
-use proofkin::approval_messages::{self as messages, Changed};
+use proofkin::approval_messages::{self as messages, Changed, command};
 use proofkin::github::RepoStore;
 use proofkin::project::ProjectStore;
 use proofkin::repo_account::RepoRef;
@@ -41,6 +41,18 @@ pub(super) struct NotifyArgs {
     /// With on, set or test: whether each message mentions the whole channel.
     #[arg(long, value_enum)]
     mention_channel: Option<Switch>,
+    /// With on, set or test: whether messages also go by mail to the people who can approve and
+    /// whose address you confirmed (proofkin repo notify people).
+    #[arg(long, value_enum)]
+    mail: Option<Switch>,
+    /// With on, set or test: off, or after how many working hours without the approval one
+    /// reminder follows a message: 1h to 40h.
+    #[arg(long, value_name = "HOURS")]
+    remind: Option<String>,
+    /// With on, set or test: the working hours --remind counts: days, hours and, for another
+    /// than this machine's, a time zone, such as "mon-fri 09:00-17:00 Europe/Berlin".
+    #[arg(long, value_name = "DAYS FROM-TO [ZONE]")]
+    working_hours: Option<String>,
     /// The repository: its folder name on this profile, or owner/name (with its host, or as a
     /// URL, when several hosts have it). One that only a digital worker or a peer has works
     /// too.
@@ -64,12 +76,14 @@ enum NotifyCommand {
     /// didn't open, and with --send, send it once you said yes.
     #[command(after_help = "\
 It shows which of the pull requests aren't ready and why, whom the message asks, the channel
-and the exact text. One that isn't ready is left out. The channel is the one in the
-repository's settings; its automatic messages can stay off. The pull requests are only read.
+and the exact text, and where mail is on for the repository, the mail and who gets it. One that
+isn't ready is left out. The channel is the one in the repository's settings; its automatic
+messages can stay off. The pull requests are only read.
 
-With --send it shows the same, asks you in the terminal and, once you type yes, posts exactly
-that, once. When anything in it changed meanwhile, it posts nothing and shows the message as it
-is now. Only you can send: never a model's step, a peer, an MCP tool or a digital worker.
+With --send it shows the same, asks you in the terminal and, once you type yes, sends exactly
+that, once. When anything in it changed meanwhile, it sends nothing and shows the message as it
+is now. When only one of the post and the mail failed, asking again sends only that one. Only you
+can send: never a model's step, a peer, an MCP tool or a digital worker.
 
 While the profile runs with --ui, that agent does it: it knows its peers' repositories too.
 --json prints what the web UI's API answers; with --send, the question stays on stderr. Exits
@@ -79,6 +93,84 @@ examples:
   proofkin repo notify ask https://github.com/acme/shop/pull/7 --profile alice
   proofkin repo notify ask https://github.com/acme/shop/pull/7 --send --profile alice")]
     Ask(AskArgs),
+    /// Say who a code owner is, so that messages in Teams mention them and can go to them by mail.
+    #[command(
+        disable_help_subcommand = true,
+        after_help = "\
+People are kept once for the profile, for all its repositories, by their login on a host. Anyone
+else is a plain name in the messages. An address must be a member's in the organization of your
+Work IQ account; set looks it up there, shows whom it found and saves it once you type yes.
+Without --mail, messages name them but don't mention them, and none go to them by mail. remove
+deletes their address, also from the settings history. Only you can see, set and remove people:
+never a model's step, a peer, an MCP tool or a digital worker.
+
+examples:
+  proofkin repo notify people list --repo acme/shop --profile alice
+  proofkin repo notify people set ana-silva --name \"Ana Silva\" --mail ana@example.com --profile alice
+  proofkin repo notify people remove ana-silva --profile alice"
+    )]
+    People {
+        #[command(subcommand)]
+        command: PeopleCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PeopleCommand {
+    /// Show the people you confirmed, and with --repo, how far its code owners are.
+    List {
+        /// Also how many people in this repository's CODEOWNERS are confirmed, and which have
+        /// no address. Named as for proofkin repo notify.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Print it as JSON, in the web UI's words.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Save who a login is, once you said yes, in place of who it was.
+    Set {
+        /// Their login (on Azure Repos, their sign-in address).
+        login: String,
+        /// The host their login is on.
+        #[arg(long, default_value = "github.com")]
+        host: String,
+        /// Their name, as messages show it.
+        #[arg(long)]
+        name: String,
+        /// Their address in your organization.
+        #[arg(long, value_name = "ADDRESS")]
+        mail: Option<String>,
+        /// Print it as JSON, in the web UI's words.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+    /// Remove a person and delete their address, also from the settings history.
+    Remove {
+        /// Their login.
+        login: String,
+        /// The host their login is on.
+        #[arg(long, default_value = "github.com")]
+        host: String,
+        /// Print it as JSON, in the web UI's words.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        profile: ProfileArg,
+    },
+}
+
+impl PeopleCommand {
+    fn profile(&self) -> &str {
+        match self {
+            Self::List { profile, .. }
+            | Self::Set { profile, .. }
+            | Self::Remove { profile, .. } => &profile.name,
+        }
+    }
 }
 
 /// The arguments of `proofkin repo notify ask`.
@@ -118,7 +210,13 @@ enum NotifyValue {
     On,
     Channel,
     MentionChannel,
+    Mail,
+    Remind,
+    WorkingHours,
 }
+
+/// The values of [`NotifyValue`], for a refusal.
+const VALUES: &str = "on, channel, mention-channel, mail, remind or working-hours";
 
 impl From<NotifyValue> for Setting {
     fn from(value: NotifyValue) -> Self {
@@ -126,6 +224,9 @@ impl From<NotifyValue> for Setting {
             NotifyValue::On => Self::On,
             NotifyValue::Channel => Self::Channel,
             NotifyValue::MentionChannel => Self::MentionChannel,
+            NotifyValue::Mail => Self::Mail,
+            NotifyValue::Remind => Self::Remind,
+            NotifyValue::WorkingHours => Self::WorkingHours,
         }
     }
 }
@@ -150,13 +251,17 @@ impl NotifyArgs {
     }
 
     fn action(&self) -> Result<Action> {
+        let switched = |to: Option<Switch>| to.map(|to| Some(to == Switch::On));
         let given = Change {
             on: None,
             channel: self
                 .channel
                 .as_deref()
                 .map(|text| Some(messages::channel_of(text))),
-            mention_channel: self.mention_channel.map(|to| Some(to == Switch::On)),
+            mention_channel: switched(self.mention_channel),
+            mail: switched(self.mail),
+            remind: self.remind.clone().map(Some),
+            working_hours: self.working_hours.clone().map(Some),
         };
         let nothing_given = given == Change::default();
         let action = match (self.setting, self.value) {
@@ -164,9 +269,9 @@ impl NotifyArgs {
                 Action::Change(Change::reset(value.into()))
             }
             (Some(NotifySetting::Reset), None) => {
-                bail!("reset needs the value to reset: on, channel or mention-channel")
+                bail!("reset needs the value to reset: {VALUES}")
             }
-            (_, Some(_)) => bail!("only reset takes on, channel or mention-channel"),
+            (_, Some(_)) => bail!("only reset takes {VALUES}"),
             (Some(NotifySetting::On), None) => {
                 return Ok(Action::On(Change {
                     on: Some(Some(true)),
@@ -176,7 +281,8 @@ impl NotifyArgs {
             (Some(NotifySetting::Set), None) => {
                 ensure!(
                     !nothing_given,
-                    "say what to set: --channel, --mention-channel or both"
+                    "say what to set: --channel, --mention-channel, --mail, --remind, \
+                     --working-hours or several of them"
                 );
                 return Ok(Action::Change(given));
             }
@@ -195,7 +301,8 @@ impl NotifyArgs {
         };
         ensure!(
             nothing_given,
-            "--channel and --mention-channel go with on, set or test"
+            "--channel, --mention-channel, --mail, --remind and --working-hours go with on, set \
+             or test"
         );
         Ok(action)
     }
@@ -224,8 +331,10 @@ impl Answer {
 }
 
 pub(super) async fn run_notify(mut args: NotifyArgs) -> Result<()> {
-    if let Some(NotifyCommand::Ask(args)) = args.command.take() {
-        return run_ask(args).await;
+    match args.command.take() {
+        Some(NotifyCommand::Ask(args)) => return run_ask(args).await,
+        Some(NotifyCommand::People { command }) => return run_people(command).await,
+        None => {}
     }
     let action = args.action()?;
     let profile = args.profile.as_deref().context("name your --profile")?;
@@ -281,13 +390,100 @@ async fn run_ask(args: AskArgs) -> Result<()> {
     Ok(())
 }
 
-/// Refuses what changes the settings or sends a message or a test to anyone but the owner: to
+/// `proofkin repo notify people`: the owner's alone, as it shows addresses. `list` needs no
+/// terminal.
+async fn run_people(command: PeopleCommand) -> Result<()> {
+    let profile = Profile::open(command.profile())?;
+    only_the_owner(&profile)?;
+    let mut connections = Connections::default();
+    match &command {
+        PeopleCommand::List { repo: None, .. } => {}
+        PeopleCommand::List { .. } => {
+            let running = proofkin::ui::approval_connections_in_running_ui(&profile).await?;
+            connections = match running {
+                Some(connections) => connections,
+                None => Connections::of(&profile, &[])?,
+            };
+        }
+        PeopleCommand::Set { .. } | PeopleCommand::Remove { .. } => {
+            at_a_terminal(CANT_CHANGE_PEOPLE)?;
+        }
+    }
+    let mut agree = |says: &str| ask(&format!("{says}\nIs that right?"), CANT_CHANGE_PEOPLE);
+    let answer = people(&profile, &connections, command, &mut agree).await?;
+    answer.give();
+    Ok(())
+}
+
+/// Does `command`, asking with `ask` whether a person is who it found before it saves them.
+async fn people(
+    profile: &Profile,
+    connections: &Connections,
+    command: PeopleCommand,
+    ask: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<Answer> {
+    let (json, shown, text) = match command {
+        PeopleCommand::List { repo, json, .. } => {
+            let repo = match repo {
+                Some(text) => {
+                    let saved = ApprovalMessages::load(profile)?;
+                    Some(repo_named(&text, &saved, profile, connections)?)
+                }
+                None => None,
+            };
+            let listing = people::list(profile, repo.as_ref()).await?;
+            (json, json!(listing), listing.describe())
+        }
+        PeopleCommand::Set {
+            login,
+            host,
+            name,
+            mail,
+            json,
+            ..
+        } => {
+            let given = people::Given {
+                host,
+                login,
+                name,
+                address: mail,
+            };
+            let checked = people::check(profile, &given).await?;
+            if !ask(&checked.says)? {
+                bail!("nothing was changed");
+            }
+            let saved = people::save(profile, checked, &Origin::cli())?;
+            (json, json!(saved), saved.describe())
+        }
+        PeopleCommand::Remove {
+            login, host, json, ..
+        } => {
+            let removed = people::remove(profile, &host, &login, &Origin::cli())?;
+            let text = format!(
+                "removed {} on {}, and deleted their address",
+                removed.login, removed.host
+            );
+            (json, people::removed_json(&removed), text)
+        }
+    };
+    Ok(Answer {
+        text: match json {
+            true => serde_json::to_string_pretty(&shown)?,
+            false => text,
+        },
+        notes: Vec::new(),
+        ok: true,
+    })
+}
+
+/// Refuses what changes the settings, shows addresses or sends a message or a test to anyone but the
+/// owner: to
 /// what a model runs, a peer's task and an MCP server of its among them, and to a digital worker.
 fn only_the_owner(profile: &Profile) -> Result<()> {
     ensure!(
         !proofkin::profile::run_by_a_model(),
-        "nothing was changed or sent: a model's step can't change messages to code owners, test \
-         them or send one; only you may: run it yourself, in a terminal"
+        "nothing was changed or sent: a model's step can't change messages to code owners, see or \
+         change who those are, test them or send one; only you may: run it yourself, in a terminal"
     );
     owners_only(profile)
 }
@@ -295,6 +491,9 @@ fn only_the_owner(profile: &Profile) -> Result<()> {
 const CANT_CHANGE: &str = "nothing was changed: there is no terminal to ask you on, and only you \
                            may turn on or change messages to code owners: run it yourself, in a \
                            terminal, or use Settings in the web UI (off works without a terminal)";
+const CANT_CHANGE_PEOPLE: &str = "nothing was changed: there is no terminal to ask you on, and \
+                                  only you may say who a code owner is or remove them: run it \
+                                  yourself, in a terminal";
 const CANT_SEND: &str = "nothing was sent: there is no terminal to ask you on, and only you may \
                          send a message to code owners: run it yourself, in a terminal (without \
                          --send, it shows the message)";
@@ -432,6 +631,23 @@ impl NotifyArgs {
     }
 }
 
+/// The repository `text` names: a folder of `profile` linked to it, or one that `connections` or
+/// the settings `saved` know.
+fn repo_named(
+    text: &str,
+    saved: &ApprovalMessages,
+    profile: &Profile,
+    connections: &Connections,
+) -> Result<RepoRef> {
+    match RepoStore::load(&profile.repos_path())?.get(text) {
+        Ok(linked) => Ok(RepoRef {
+            host: linked.host.to_ascii_lowercase(),
+            slug: linked.slug.clone(),
+        }),
+        Err(_) => saved.find(connections, text),
+    }
+}
+
 /// The repositories the command is for.
 struct Chosen {
     repos: Vec<RepoRef>,
@@ -449,15 +665,8 @@ impl Chosen {
                 .repo
                 .as_deref()
                 .context("name a repository with --repo")?;
-            let repo = match RepoStore::load(&profile.repos_path())?.get(text) {
-                Ok(linked) => RepoRef {
-                    host: linked.host.to_ascii_lowercase(),
-                    slug: linked.slug.clone(),
-                },
-                Err(_) => saved.find(connections, text)?,
-            };
             return Ok(Self {
-                repos: vec![repo],
+                repos: vec![repo_named(text, &saved, profile, connections)?],
                 missing: Vec::new(),
             });
         };
@@ -600,6 +809,142 @@ mod tests {
         format!("{:#}", answer.err().expect("it was refused"))
     }
 
+    /// Runs `people` with `given`, answering `yes` to its question, and gives what it asked.
+    async fn run_people(
+        profile: &Profile,
+        given: &[&str],
+        yes: bool,
+    ) -> (Result<Answer>, Option<String>) {
+        let args = args(&[&["people"], given].concat()).unwrap();
+        let Some(NotifyCommand::People { command }) = args.command else {
+            panic!("it isn't people");
+        };
+        let mut asked = None;
+        let mut ask = |question: &str| {
+            asked = Some(question.to_owned());
+            Ok(yes)
+        };
+        let answer = people(profile, &Connections::default(), command, &mut ask).await;
+        (answer, asked)
+    }
+
+    async fn people_listed(profile: &Profile) -> Value {
+        let (listed, _) = run_people(profile, &["list", "--json"], false).await;
+        serde_json::from_str::<Value>(&listed.unwrap().text).unwrap()["people"].clone()
+    }
+
+    fn people_saved(profile: &Profile) -> Option<String> {
+        std::fs::read_to_string(people::People::path(profile)).ok()
+    }
+
+    /// #4783: one login is another person on each host, each saved only once the owner said yes
+    /// to whom the directory found.
+    #[tokio::test]
+    async fn the_same_login_on_two_hosts_is_two_people_each_confirmed_by_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = signed_in(dir.path());
+        let ana = [
+            "set",
+            "sam",
+            "--name",
+            "Ana Silva",
+            "--mail",
+            "ana@contoso.example",
+        ];
+        let (declined, asked) = run_people(&profile, &ana, false).await;
+        assert_eq!(error(declined), "nothing was changed");
+        let asked = asked.unwrap();
+        let says = "sam on github.com is Ana Silva, with the address ana@contoso.example: Ana \
+                    Silva in your organization's directory.";
+        assert!(asked.contains(says), "{asked}");
+        assert_eq!(people_saved(&profile), None);
+
+        let ben = [
+            "set",
+            "@Sam",
+            "--host",
+            "corp.ghe.com",
+            "--name",
+            "Ben Okafor",
+        ];
+        for given in [&ana[..], &ben] {
+            run_people(&profile, given, true).await.0.unwrap();
+        }
+        let person = |host: &str, login: &str, name: &str, address: Option<&str>| {
+            let why_not =
+                address.map_or(json!("no address is confirmed for them"), |_| json!(null));
+            json!({ "host": host, "login": login, "name": name, "address": address,
+                "mentioned": address.is_some(), "why_not": why_not })
+        };
+        let address = Some("ana@contoso.example");
+        assert_eq!(
+            people_listed(&profile).await,
+            json!([
+                person("corp.ghe.com", "Sam", "Ben Okafor", None),
+                person("github.com", "sam", "Ana Silva", address),
+            ])
+        );
+    }
+
+    /// #4783: an address the organization's directory has no member with is refused, a guest's
+    /// too, and so is every address while the directory can't be asked. Nothing is asked of the
+    /// owner then, and nothing saved.
+    #[tokio::test]
+    async fn an_address_outside_the_organization_is_refused_and_nothing_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = signed_in(dir.path());
+        let set = |mail| ["set", "gil", "--name", "Gil Park", "--mail", mail];
+        for (mail, why) in [
+            ("gil@fabrikam.example", "isn't the address of a member"),
+            ("nobody@contoso.example", "isn't the address of a member"),
+            ("gil", "isn't an email address"),
+        ] {
+            let (refused, asked) = run_people(&profile, &set(mail), true).await;
+            let refused = error(refused);
+            assert!(refused.contains(why), "{mail}: {refused}");
+            assert_eq!(asked, None, "{mail}");
+        }
+        profile.config.workiq = None;
+        profile.save().unwrap();
+        let signed_out = run_people(&profile, &set("ana@contoso.example"), true).await;
+        assert!(signed_out.0.is_err() && signed_out.1.is_none());
+        assert_eq!(people_saved(&profile), None);
+    }
+
+    /// #4783: removing a person deletes every address they had, also from the settings history,
+    /// which still says that they were removed.
+    #[tokio::test]
+    async fn a_removed_persons_address_is_gone_also_from_the_settings_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = signed_in(dir.path());
+        for mail in ["ben@contoso.example", "ana@contoso.example"] {
+            let set = ["set", "sam", "--name", "Sam", "--mail", mail];
+            run_people(&profile, &set, true).await.0.unwrap();
+        }
+        let history = || {
+            let path = proofkin::settings_history::History::path(&profile.dir);
+            std::fs::read_to_string(path).unwrap()
+        };
+        let both = ["ben@contoso.example", "ana@contoso.example"];
+        assert!(both.iter().all(|mail| history().contains(mail)));
+
+        let (removed, _) = run_people(&profile, &["remove", "SAM"], true).await;
+        assert!(
+            removed
+                .unwrap()
+                .text
+                .starts_with("removed sam on github.com")
+        );
+        let (kept, history) = (people_saved(&profile).unwrap(), history());
+        for text in [&kept, &history] {
+            assert!(!text.contains("contoso.example"), "{text}");
+        }
+        assert!(history.contains("approval_people.github.com/sam"));
+        assert_eq!(people_listed(&profile).await, json!([]));
+        let again = error(run_people(&profile, &["remove", "sam"], true).await.0);
+        assert!(again.contains("no one is confirmed for sam"), "{again}");
+    }
+
     #[test]
     fn repo_notify_takes_each_value_only_where_it_belongs() {
         let action = |given: &[&str]| args(given).unwrap().action();
@@ -612,13 +957,34 @@ mod tests {
             ..Change::default()
         };
         assert_eq!(set, Action::Change(expected));
-        let reset = action(&with(&["reset", "mention-channel"])).unwrap();
-        let expected = Change::reset(Setting::MentionChannel);
-        assert_eq!(reset, Action::Change(expected));
+        let set = action(&with(&["set", "--mail", "on"])).unwrap();
+        let expected = Change {
+            mail: Some(Some(true)),
+            ..Change::default()
+        };
+        assert_eq!(set, Action::Change(expected));
+        let hours = "mon-thu 08:00-16:30 Europe/Berlin";
+        let given = with(&["set", "--remind", "8h", "--working-hours", hours]);
+        let expected = Change {
+            remind: Some(Some("8h".into())),
+            working_hours: Some(Some(hours.into())),
+            ..Change::default()
+        };
+        assert_eq!(action(&given).unwrap(), Action::Change(expected));
+        for (value, setting) in [
+            ("mention-channel", Setting::MentionChannel),
+            ("mail", Setting::Mail),
+            ("remind", Setting::Remind),
+            ("working-hours", Setting::WorkingHours),
+        ] {
+            let reset = action(&with(&["reset", value])).unwrap();
+            assert_eq!(reset, Action::Change(Change::reset(setting)));
+        }
         for (given, why) in [
             (vec!["set"], "say what to set"),
             (vec!["off", "on"], "only reset takes"),
             (vec!["off", "--channel", "A/B"], "go with on, set or test"),
+            (vec!["off", "--remind", "8h"], "go with on, set or test"),
             (vec!["--channel", "A/B"], "go with on, set or test"),
         ] {
             let error = action(&with(&given)).unwrap_err().to_string();
@@ -715,6 +1081,11 @@ mod tests {
                 set(&["--mention-channel", "on"]),
                 "without asking you about each. Each message mentions the whole channel",
             ),
+            (
+                set(&["--mail", "on"]),
+                "will send mail as Ada Example (ada@contoso.example), without asking you about \
+                 each.",
+            ),
         ] {
             let (declined, asked) = run(&profile, &web, &given, false).await;
             assert_eq!(error(declined), "nothing was changed", "{given:?}");
@@ -725,6 +1096,7 @@ mod tests {
         for given in [
             set(&["--channel", "Payments/General"]),
             set(&["--mention-channel", "off"]),
+            set(&["--mail", "off"]),
             vec!["off", "--repo", "acme/web"],
         ] {
             let (answer, asked) = run(&profile, &web, &given, false).await;
@@ -814,6 +1186,20 @@ mod tests {
         let mention = ["set", "--mention-channel", "on"];
         assert_eq!(changed(&mention).await, ["default", "set", "set"]);
         assert_eq!(listed()["channel_shown"], "Payments/General");
+        changed(&["set", "--remind", "8h"]).await;
+        changed(&["set", "--working-hours", "mon-thu 8:00-16:30"]).await;
+        let set = listed();
+        let reminder = (&set["remind"], &set["working_hours"]);
+        assert_eq!(
+            reminder,
+            (&json!("8h"), &json!("mon-thu 08:00-16:30")),
+            "{set}"
+        );
+        let before = saved(&profile);
+        let wrong = ["set", "--remind", "41h", "--repo", "acme/web"];
+        let refused = error(run(&profile, &web, &wrong, false).await.0);
+        assert!(refused.contains("1h to 40h"), "{refused}");
+        assert_eq!(saved(&profile), before);
 
         let on = ["on", "--repo", "acme/web"];
         assert!(run(&profile, &web, &on, true).await.0.unwrap().ok);
@@ -823,7 +1209,7 @@ mod tests {
         let reset = ["reset", "channel", "--repo", "acme/web"];
         let refused = error(run(&profile, &web, &reset, false).await.0);
         assert!(
-            refused.contains("need a Teams channel while they are on"),
+            refused.contains("need a Teams channel or mail while they are on"),
             "{refused}"
         );
         assert_eq!(saved(&profile), before);
