@@ -2014,6 +2014,26 @@ pub trait PullRequests: Send + Sync {
         check.log(&repo, &creds, Some(wait)).await
     }
 
+    /// The failed checks of `earlier`, the head the pull request had just before `head`, as
+    /// [`Self::failed_checks`] counts them, that `head` has no result of its own of: a review
+    /// round fixes the tests they name (#4940).
+    async fn earlier_failed_checks(
+        &self,
+        _share: &str,
+        _number: u64,
+        _earlier: &str,
+        _head: &str,
+        _labels: &[String],
+    ) -> Result<Vec<FailedCheck>> {
+        Ok(Vec::new())
+    }
+
+    /// The log of failed check `check` as [`Self::ci_log`] reads it, without waiting for its
+    /// run: none if CI gives none now.
+    async fn ci_log_now(&self, _share: &str, _check: &FailedCheck) -> Result<Option<CiLog>> {
+        Ok(None)
+    }
+
     /// Cancels the queued and running `pull_request` workflow runs on the pull request's
     /// `head`, answering how many it cancelled.
     async fn cancel_ci(&self, _share: &str, _number: u64, _head: &str) -> Result<usize> {
@@ -2992,6 +3012,30 @@ impl PullRequests for ProfilePulls {
         }
         let (repo, creds) = self.linked(share).await?;
         check.log(&repo, &creds, Some(wait)).await
+    }
+
+    /// On Azure Repos, none: its failed build is the one its pull request has now.
+    async fn earlier_failed_checks(
+        &self,
+        share: &str,
+        number: u64,
+        earlier: &str,
+        head: &str,
+        labels: &[String],
+    ) -> Result<Vec<FailedCheck>> {
+        if self.on_azure(share) {
+            return Ok(Vec::new());
+        }
+        let (repo, creds) = self.linked(share).await?;
+        ci::earlier_failed_checks(&repo, creds, number, earlier, head, labels).await
+    }
+
+    async fn ci_log_now(&self, share: &str, check: &FailedCheck) -> Result<Option<CiLog>> {
+        if let Some(azure) = self.azure(share).await? {
+            return azure.build_log(check).await.map(Some);
+        }
+        let (repo, creds) = self.linked(share).await?;
+        check.log_now(&repo, &creds).await
     }
 
     async fn cancel_ci(&self, share: &str, _number: u64, head: &str) -> Result<usize> {
