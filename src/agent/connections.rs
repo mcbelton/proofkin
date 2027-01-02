@@ -2323,6 +2323,7 @@ async fn run_connection(
                             patch: None,
                             patch_too_large: false,
                             patch_undone: false,
+                            patch_may_lack: false,
                             refused: true,
                             stopped: Some(peer_upgrade::UPGRADING.into()),
                             model: None,
@@ -2436,6 +2437,7 @@ async fn run_connection(
                             patch: None,
                             patch_too_large: false,
                             patch_undone: false,
+                            patch_may_lack: false,
                             refused: true,
                             stopped: None,
                             model: None,
@@ -2572,6 +2574,7 @@ async fn run_connection(
                     patch,
                     patch_too_large,
                     patch_undone,
+                    patch_may_lack,
                     refused,
                     stopped,
                     model,
@@ -2681,7 +2684,8 @@ async fn run_connection(
                         }),
                         |patch| match patch_undone {
                             true => LeftWork::Undone,
-                            false => LeftWork::answered(patch, patch_too_large),
+                            false => LeftWork::answered(patch, patch_too_large)
+                                .lacking(patch_may_lack),
                         },
                     );
                     inner.upgrade_steps_changed(peer_id);
@@ -3098,6 +3102,7 @@ pub(super) fn refused_task(task_id: u64, output: String) -> Message {
         patch: None,
         patch_too_large: false,
         patch_undone: false,
+        patch_may_lack: false,
         refused: true,
         stopped: None,
         model: None,
@@ -3137,6 +3142,7 @@ impl Inner {
                 patch: served.patch,
                 patch_too_large: false,
                 patch_undone: false,
+                patch_may_lack: false,
                 refused: false,
                 stopped: served.stopped,
                 model: served.model,
@@ -3166,13 +3172,14 @@ impl Inner {
                     Some(HandedOn::Work(left)) => (None, left),
                     None => (None, LeftWork::None),
                 };
+                let (left, patch_may_lack) = left.whole();
                 let patch_too_large = left == LeftWork::TooLarge;
                 let patch_undone = left == LeftWork::Undone;
                 let patch = match left {
                     LeftWork::Patch(patch) => Some(patch),
                     // An empty patch says so; earlier releases take it for none.
                     LeftWork::Nothing | LeftWork::Undone => Some(String::new()),
-                    LeftWork::None | LeftWork::TooLarge => None,
+                    LeftWork::None | LeftWork::TooLarge | LeftWork::MayLack(_) => None,
                 };
                 Message::TaskResult {
                     task_id,
@@ -3182,6 +3189,7 @@ impl Inner {
                     patch,
                     patch_too_large,
                     patch_undone,
+                    patch_may_lack,
                     refused: refused || model_refused.is_some(),
                     stopped: machine_stop.or_else(|| {
                         e.downcast_ref::<crate::github::PushRefused>()
@@ -4691,6 +4699,7 @@ pub(super) mod tests {
                     patch: None,
                     patch_too_large: false,
                     patch_undone: false,
+                    patch_may_lack: false,
                     refused: false,
                     stopped: None,
                     model: None,
@@ -4834,6 +4843,7 @@ pub(super) mod tests {
                 patch: None,
                 patch_too_large: false,
                 patch_undone: false,
+                patch_may_lack: false,
                 refused: false,
                 stopped: None,
                 model: None,

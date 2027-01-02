@@ -3488,7 +3488,7 @@ fn left_work(left: &Handover) -> LeftWork {
         return LeftWork::Nothing;
     }
     let too_large = left.size().is_some_and(|size| size > MAX_PATCH_BYTES);
-    LeftWork::answered(left.take(), too_large)
+    LeftWork::answered(left.take(), too_large).lacking(left.may_lack_handed())
 }
 
 /// What a step's progress says once attempt `used` of `attempts` started over for `why`: it is

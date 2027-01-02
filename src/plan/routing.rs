@@ -297,7 +297,8 @@ fn start_blocker(
 /// its budget (#2266); the member that did the work it checks (`maker`): its check stays
 /// independent (#1671); one whose tools fail the step's checks while its holder's pass them, as
 /// squad placement skips one; and one `cant_go_on` says can't take the unfinished work the step
-/// goes on from (see [`cant_take_up`], #4923).
+/// goes on from (see [`cant_take_up`], #4923), unless `holder` is that maker, as its check being
+/// independent comes first.
 pub(super) fn shift_left_out<'a>(
     step: &Step,
     members: &[&'a PeerInfo],
@@ -331,7 +332,11 @@ pub(super) fn shift_left_out<'a>(
                         )
                     })
                 })
-                .or_else(|| cant_go_on(member))?;
+                .or_else(|| {
+                    (maker != Some(holder))
+                        .then(|| cant_go_on(member))
+                        .flatten()
+                })?;
             Some((member, why))
         })
         .collect()
@@ -339,19 +344,31 @@ pub(super) fn shift_left_out<'a>(
 
 /// Why a member can't take the unfinished work squad `step` goes on from, if `holder`, where it
 /// is queued, can: waiting there keeps that work, which moving to such a member would leave
-/// behind (#4923).
+/// behind (#4923). No other member can take what no patch has all of, such as work with an
+/// earlier attempt's beside it: only the member that kept it goes on from it.
 pub(super) fn cant_take_up(
     ctx: &RunContext,
     step: &Step,
     holder: &PeerInfo,
 ) -> impl Fn(&PeerInfo) -> Option<String> {
     let refusal = |work: &super::CutWork, peer: &PeerInfo| {
-        (peer.name != work.peer)
-            .then(|| super::left_work::refusal(peer, step))
-            .flatten()
+        if peer.name == work.peer {
+            return None;
+        }
+        match work.patch_elsewhere(ctx.recipients.runs_dir.as_deref()) {
+            Ok(_) => super::left_work::refusal(peer, step),
+            Err(why) => Some(format!(
+                "{} can't be given {}: {why}",
+                peer.name,
+                work.kept()
+            )),
+        }
     };
-    let work =
-        super::left_work::handed_on(ctx, step).filter(|work| refusal(work, holder).is_none());
+    let work = matches!(step.target, Target::Squad(_))
+        .then(|| ctx.retries.of(&step.id))
+        .flatten()
+        .map(|retried| retried.work)
+        .filter(|work| work.progressed() && !work.none_kept && refusal(work, holder).is_none());
     move |peer| refusal(work.as_ref()?, peer)
 }
 

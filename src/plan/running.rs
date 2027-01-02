@@ -5328,6 +5328,9 @@ pub(crate) async fn run_plan_reporting(
                             input: built_on.get(&id).filter(|on| !on.is_empty()).cloned(),
                             ..did
                         };
+                        if left.may_lack {
+                            ctx.retries.given(&id, false);
+                        }
                         ctx.retries.cut(&id, work);
                     }
                 }

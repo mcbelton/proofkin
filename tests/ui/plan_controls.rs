@@ -1130,6 +1130,7 @@ async fn a_late_result_of_the_attempt_a_restart_stopped_changes_nothing() {
         patch: None,
         patch_too_large: false,
         patch_undone: false,
+        patch_may_lack: false,
         refused: false,
         stopped: None,
         model: None,

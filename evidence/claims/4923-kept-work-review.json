@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "KEPT-WORK-OTHER-STASHES-4923",
+      "area": "plans",
+      "claim": "Stashes that another worktree of the repository makes or drops while a resumed step runs don't count as that step's (issue #4923): a step that undid all of the edits it was given still did, and what one left of them is handed on without the edit it undid.",
+      "tests": [
+        "lib::worktree::another_worktrees_stashes_dont_hide_what_a_stopped_task_undid"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-MAY-LACK-4923",
+      "area": "plans",
+      "claim": "When a stopped step's member can't tell whether what it left has all of the unfinished work it was given, as the files or stashes couldn't be read at its start, or the step changed a file again after it stashed it, it says so, and the boss keeps both attempts: the next one is told of both branches (issue #4923).",
+      "tests": [
+        "lib::worktree::a_stopped_task_says_when_what_it_left_may_lack_what_it_was_handed",
+        "lib::resume::kept_work::work_that_may_lack_what_it_was_given_is_kept_beside_it"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-QUEUED-4923",
+      "area": "plans",
+      "claim": "A check queued on the member that made the work it checks moves to another member that comes online, even one that can't take the check's kept patch. A step queued on the member that kept its work, with an earlier attempt's work beside it, stays there, as no other member can be given all of it (issue #4923).",
+      "tests": [
+        "lib::resume::kept_work::a_check_queued_on_its_maker_moves_to_an_independent_member_that_comes_online",
+        "lib::resume::kept_work::a_queued_step_moves_only_to_a_member_that_can_take_its_patch"
+      ]
+    }
+  ]
+}

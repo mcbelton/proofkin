@@ -1280,8 +1280,10 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   at all, and the model gets its text as external content: a skill it adds to `.proofkin/skills/`
   isn't followed as the repository's. While the step is on a squad, it goes to a member that can
   take the patch, if there is one, rather than to a less busy one that would start over, and
-  doesn't move from that member's queue to one that can't take it. A check still goes to a member
-  that didn't make the work it checks, if there is one, even if it starts over there (#4923). A step
+  doesn't move from that member's queue to one that can't take it, nor from the queue of the
+  member that kept the work to any other when no patch has all of it. A check still goes to a member
+  that didn't make the work it checks, if there is one, even if it starts over there, also from its
+  maker's queue once such a member is online (#4923). A step
   whose member was away at the resume still goes on
   from its branch there if that member is back and gets the step when it starts; one pinned to
   that member, with no fallback squad, waits for it. When the first member was only told of the
@@ -1304,7 +1306,10 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   or starts over and says why. When it said that the attempt undid all of the unfinished work it
   was given, the next one starts over: that work isn't given again. An attempt that stashed that
   work (`git stash`) didn't undo it, so the next one goes on from all of it, also when the stash
-  left that work's new files in the folder (#4923). A step that timed out
+  left that work's new files in the folder, and from what the attempt added after it. Stashes of
+  other worktrees don't count. When the member can't tell whether what the attempt left has all of
+  that work, as when the attempt changed a file again after it stashed it, both are kept, and the
+  next one is told of both branches (#4923). A step that timed out
   with nothing done starts over without a note. Automatic, queued, web UI and command line resumes
   behave the same, and so does a step whose resume timed out again: it goes on from the newest kept
   work, or from the earlier work when that attempt did nothing. The card, the **Resume…** dialog and

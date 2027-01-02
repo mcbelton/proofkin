@@ -106,7 +106,7 @@ impl CutWork {
     }
 
     /// This work and where it is, as [`GoesOn::kept`] says it.
-    fn kept(&self) -> String {
+    pub(super) fn kept(&self) -> String {
         kept_on(self.edits, &self.peer)
     }
 
@@ -1010,7 +1010,7 @@ impl RunRetries {
     }
 
     /// Whether what step `id` is sent with, such as its own earlier work, `holds` what its
-    /// timeout cut short before.
+    /// timeout cut short before; or, once it is cut short again, whether what it left does.
     pub(super) fn given(&self, id: &str, holds: bool) {
         self.change_if_needed(|retries| {
             if let Some(retried) = retries.retried.get_mut(id) {

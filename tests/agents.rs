@@ -24716,24 +24716,30 @@ fn stash(folder: &Path, more: &[&str]) {
 
 /// Issue #4923: a resumed step stashes the edits it was given, then times out. It didn't undo
 /// them, so the next resume's model gets them again, all of them also when a plain `git stash`
-/// left the new file in the folder.
+/// left the new file in the folder, and with what the step added after it stashed them.
 #[tokio::test]
 async fn a_resume_after_a_timeout_with_stashed_edits_has_the_earlier_edits() {
     tokio::join!(
-        resumes_after_stashing(|_, folder| {
+        resumes_after_stashing(None, |_, folder| {
             stash(folder, &["--include-untracked"]);
             assert!(!folder.join("first.txt").exists());
             Some(1)
         }),
-        resumes_after_stashing(|_, folder| {
+        resumes_after_stashing(None, |_, folder| {
             stash(folder, &[]);
             assert!(folder.join("first.txt").exists());
+            Some(1)
+        }),
+        resumes_after_stashing(Some("own.txt"), |_, folder| {
+            stash(folder, &[]);
+            add_file(folder, "own.txt");
             Some(1)
         }),
     );
 }
 
-async fn resumes_after_stashing(stashes: Turn) {
+/// The second attempt `stashes`, and adds file `own`, if any, after it.
+async fn resumes_after_stashing(own: Option<&str>, stashes: Turn) {
     let run = TurnsRun::start(&[
         |_, folder| {
             std::fs::write(folder.join("README.md"), "demo\nedited\n").unwrap();
@@ -24759,7 +24765,13 @@ async fn resumes_after_stashing(stashes: Turn) {
         assert_eq!(files["README.md"], "demo\nedited\n");
         assert_eq!(files["first.txt"], "first.txt\n");
     }
-    assert_went_on(&third, "work", 2, &["README.md", "first.txt", "last.txt"]);
+    let mut all = vec!["README.md", "first.txt", "last.txt"];
+    if let Some(own) = own {
+        assert!(given[2].1.contains_key(own), "{:?}", given[2].1);
+        all.push(own);
+    }
+    let edits = if own.is_some() { 1 } else { 2 };
+    assert_went_on(&third, "work", edits, &all);
 }
 
 /// Issue #4923: a step done again for the changes its approver asked for times out. The resume

@@ -3,7 +3,7 @@
     {
       "id": "KEPT-WORK-STASHED-4923",
       "area": "plans",
-      "claim": "A resumed step that stashed the edits it was given and then timed out didn't undo them (issue #4923): the repository's stashes changed since it got them, so its member says it kept nothing new, also when a plain git stash left only the new files of those edits in its folder, and the next resume goes on from all of the earlier edits. One that left nothing and no changed stash, also when it dropped its own stash, did undo them, and the next starts over.",
+      "claim": "A resumed step that stashed the edits it was given and then timed out didn't undo them (issue #4923): a stash made since it got them has them, so its member says it kept nothing new, also when a plain git stash left only the new files of those edits in its folder, and the next resume goes on from all of the earlier edits. What it added after it stashed them is handed on together with them. One that left nothing and no such stash, also when it dropped its own stash, did undo them, and the next starts over.",
       "tests": [
         "lib::worktree::a_stopped_task_that_stashed_the_work_it_was_handed_didnt_undo_it",
         "lib::worktree::a_stopped_task_says_when_it_undid_the_work_it_was_handed",
