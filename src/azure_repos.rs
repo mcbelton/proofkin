@@ -1548,7 +1548,11 @@ impl AzureRepos {
             .context("Azure DevOps didn't identify the pull request's head")?
             .to_owned();
         let base = self.live_base(&pr).await;
-        seen.open = (base.as_ref().ok()).map(|base| (head.clone(), base.clone()));
+        let seen_base = base.as_ref().map(PullBase::clone);
+        seen.open = Some((
+            head.clone(),
+            seen_base.map_err(|error| format!("{error:#}")),
+        ));
         let evaluations = self.evaluations(pull.number).await?;
         let builds = builds_of(&evaluations)?;
         seen.ci = Some(with_builds(status_of(&pr, pull.number), &builds).ci());

@@ -62,32 +62,43 @@ impl SkillSizes {
 
     /// [`Self::look`] for `branch` at `head` into `base`, which the boss watches without its
     /// folder's agent: in the boss's own clone of repository `slug` on `host`. Without one, it
-    /// says nothing.
+    /// says nothing. When `base` is why it couldn't be read, what was measured at `head` stays,
+    /// but not what was at another head.
     pub(crate) async fn look_here(
         &mut self,
         profile: &Profile,
         (host, slug): (&str, &str),
         branch: &str,
         head: &str,
-        base: &PullBase,
+        base: &Result<PullBase, String>,
     ) {
-        let ends = Ends {
-            branch,
-            head,
-            base: &base.branch,
-            base_commit: &base.commit,
-        };
-        match crate::repo_settings::linked(profile, host, slug) {
-            Ok(None) => *self = Self::default(),
-            Ok(Some(repo)) => {
+        let why = match (crate::repo_settings::linked(profile, host, slug), base) {
+            (Ok(None), _) => {
+                *self = Self::default();
+                return;
+            }
+            (Ok(Some(repo)), Ok(base)) => {
                 let pulls = super::ProfilePulls::new(profile.clone());
+                let ends = Ends {
+                    branch,
+                    head,
+                    base: &base.branch,
+                    base_commit: &base.commit,
+                };
                 self.look(&pulls, &repo.name, &repo.path, &ends).await;
+                return;
             }
-            Err(error) => {
-                self.measured = None;
-                self.note = Some(unmeasured(ends.base, &format!("{error:#}")));
+            (Ok(Some(_)), Err(why)) => {
+                if self.measured.as_ref().is_some_and(|(at, _)| at == head) {
+                    return;
+                }
+                why.clone()
             }
-        }
+            (Err(error), _) => format!("{error:#}"),
+        };
+        self.measured = None;
+        let base = base.as_ref().map_or("its base", |base| &base.branch);
+        self.note = Some(unmeasured(base, &why));
     }
 }
 

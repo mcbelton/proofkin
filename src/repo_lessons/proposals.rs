@@ -1095,8 +1095,8 @@ pub(super) async fn tend_scoped(
     let mut said = Vec::new();
     let mut answer = None;
     if let Some(pull) = &store.pull {
-        let mut outcome = match look(github, profile, repo, pull).await? {
-            Look::At(outcome) => outcome,
+        let (mut outcome, retargeted) = match look(github, profile, repo, pull).await? {
+            Look::At(outcome, retargeted) => (outcome, retargeted),
             Look::Retargeted(why) => {
                 let answer = asked.map(|_| refused(why.clone()));
                 return Ok((vec![why], answer));
@@ -1129,6 +1129,7 @@ pub(super) async fn tend_scoped(
                 by,
                 mode,
                 asked.map(|(_, ask)| ask),
+                retargeted,
                 now,
             )
             .await?;
@@ -1160,12 +1161,21 @@ pub(super) async fn tend_scoped(
             PullOutcome::Closed(_) => None,
         };
         // The pull request as the boss followed it to its merge: its lessons now.
-        let pull = Store::read(&profile.dir, repo)?
-            .pull
-            .filter(|open| open.number == pull.number)
-            .unwrap_or_else(|| pull.clone());
+        let as_followed = || {
+            let open = Store::read(&profile.dir, repo)?.pull;
+            let open = open.filter(|open| open.number == pull.number);
+            anyhow::Ok(open.unwrap_or_else(|| pull.clone()))
+        };
+        let mut pull = as_followed()?;
+        if let Some(shrinking) = &pull.following.shrinking
+            && merge::has_pushed(github, repo, pull.number, &shrinking.commit).await?
+        {
+            // The reply to that push was lost: the lessons it dropped aren't rejected.
+            said.extend(merge::shrunk(profile, repo, by, &pull, shrinking, now).await?);
+            pull = as_followed()?;
+        }
         super::repair::closed(&pull, workers);
-        let makes_way = (pull.following.oversize.as_ref()).is_some_and(|o| o.closing.is_some());
+        let makes_way = (pull.following.oversize.as_ref()).is_some_and(|o| o.close_asked());
         said.extend(if merged.is_none() && makes_way {
             // The boss closed it, though GitHub's reply was lost.
             let base = github.fetch(repo).await?;
@@ -1286,7 +1296,8 @@ pub(super) async fn repair_now_with(
 
 /// What GitHub says of the stored pull request (see [`look`]).
 enum Look {
-    At(PullOutcome),
+    /// Where it stands, and whether it merges into another branch than the linked one.
+    At(PullOutcome, bool),
     /// A foreign compaction that no longer merges into the linked branch: the boss stopped
     /// following it, and why.
     Retargeted(String),
@@ -1300,7 +1311,8 @@ async fn look(
 ) -> Result<Look> {
     let (outcome, base) =
         crate::pulls::pull_outcome_and_base(github.api(), &repo.slug, pull.number).await?;
-    if pull.foreign_compaction() && base.is_some_and(|base| base != repo.branch) {
+    let retargeted = base.is_some_and(|base| base != repo.branch);
+    if pull.foreign_compaction() && retargeted {
         Store::update(&profile.dir, repo, |store| {
             store.pull.take_if(|open| open.number == pull.number);
         })?;
@@ -1334,7 +1346,7 @@ async fn look(
             }
         })?;
     }
-    Ok(Look::At(outcome))
+    Ok(Look::At(outcome, retargeted))
 }
 
 /// Before lessons are gathered: finds a compaction open on GitHub, or one whose create reply
@@ -1358,10 +1370,10 @@ pub(super) async fn check_decline(
         };
         match look(github, profile, repo, &open).await? {
             Look::Retargeted(why) => said.push(why),
-            Look::At(PullOutcome::Closed(at)) => {
+            Look::At(PullOutcome::Closed(at), _) => {
                 said.extend(declined(profile, repo, &open, at.unwrap_or(now))?);
             }
-            Look::At(_) => {
+            Look::At(..) => {
                 said.extend(found);
                 break;
             }
@@ -1420,9 +1432,9 @@ async fn decline_with(
     // It may have closed already, as when GitHub's reply to an earlier Decline was lost.
     let closed = match look(github, profile, repo, &pull).await? {
         Look::Retargeted(why) => return Ok(Some(why)),
-        Look::At(PullOutcome::Merged(_)) => return Ok(None),
-        Look::At(PullOutcome::Closed(at)) => at,
-        Look::At(PullOutcome::Open(_)) => {
+        Look::At(PullOutcome::Merged(_), _) => return Ok(None),
+        Look::At(PullOutcome::Closed(at), _) => at,
+        Look::At(PullOutcome::Open(_), _) => {
             github
                 .close(
                     repo,
@@ -1479,8 +1491,8 @@ async fn follow_with(
     };
     match look(github, profile, repo, &pull).await? {
         Look::Retargeted(why) => bail!(why),
-        Look::At(PullOutcome::Open(_)) => {}
-        Look::At(_) => bail!("lessons compaction {url} is no longer open"),
+        Look::At(PullOutcome::Open(_), _) => {}
+        Look::At(..) => bail!("lessons compaction {url} is no longer open"),
     }
     let state = compaction::state_for(profile, repo, &pull.branch).await?;
     if let Some(why) = state.not_own(&pull.branch) {
@@ -3011,6 +3023,27 @@ pub(super) mod tests {
         assert!(open.compaction && open.number == 32);
         assert!(store.rejected.is_empty());
         assert_eq!(store.lessons, [lesson]);
+    }
+
+    /// Issue #5014: the boss never asked GitHub to close it, as the comment that says why failed,
+    /// so its owner closed it: its lessons are rejected.
+    #[tokio::test]
+    async fn a_lessons_pull_request_its_owner_closes_after_a_failed_explanation_is_rejected() {
+        let (g, github, model, lesson) = outgrown(5_530).await;
+        github.fails_once.lock().unwrap().push("closing comment");
+        assert!(compact(&g, &github, &model).await.is_err());
+        assert_eq!(closing_calls(&github), (1, 0), "only the size was said");
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let over = store.pull.unwrap().following.oversize.unwrap();
+        assert!(over.closing.is_some());
+
+        github.set(31, "CLOSED", "");
+        compact(&g, &github, &model).await.unwrap();
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let rejected: Vec<&Lesson> = store.rejected.iter().map(|r| &r.lesson).collect();
+        assert_eq!(rejected, [&lesson]);
+        assert!(store.lessons.is_empty());
+        assert_eq!(closing_calls(&github), (1, 0));
     }
 
     /// The skill the one open compaction proposes, once it is checked to hold each lesson that

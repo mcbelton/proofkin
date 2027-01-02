@@ -3080,6 +3080,120 @@ async fn on_azure_repos_the_boss_follows_and_merges_a_pull_request_whose_agent_i
     worker.shutdown().await;
 }
 
+/// Issue #5014: the boss, watching a pull request on Azure Repos alone, says a repository skill
+/// its merge makes too large. Once the pull request is at another head, whose base Azure DevOps
+/// fails to give, its card no longer says that size, but that the size isn't known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_new_head_whose_base_cant_be_read_drops_the_last_heads_skill_size() {
+    let _az = FAKE_AZ.lock().await;
+    let mut world = World::new(json!({
+        "prs": [],
+        "policies": [ci_build("running", json!({ "buildId": 1 }))],
+    }))
+    .await;
+    world.boss_profile.config.plan_merge = PlanMerge::Auto;
+    world.boss_profile.save().unwrap();
+    world.connect(&world.boss_profile).await;
+    // The boss's own clone, which has each commit.
+    RepoStore {
+        repos: vec![Repo {
+            name: "app".into(),
+            slug: world.repo.slug.clone(),
+            host: world.repo.host.clone(),
+            path: world.clone.clone(),
+            branch: "main".into(),
+        }],
+    }
+    .save(&world.boss_profile.repos_path())
+    .unwrap();
+    world.open_pull_request();
+    let skill = ".proofkin/skills/review.md";
+    let file = world.clone.join(skill);
+    let push = || {
+        let to = format!("HEAD:refs/heads/{BRANCH}");
+        git(&world.clone, &["push", "-q", "origin", &to]);
+    };
+    git(&world.clone, &["checkout", "-q", "--detach", &world.signed]);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "x".repeat(65_600)).unwrap();
+    git(&world.clone, &["add", "-f", "--", skill]);
+    git(&world.clone, &["commit", "-qm", "Add a skill"]);
+    push();
+    git(&world.clone, &["rm", "-q", "--", skill]);
+    git(&world.clone, &["commit", "-qm", "Drop the skill"]);
+
+    let worker = world.worker(|worker| worker.serve_checks = true);
+    let (boss, worker) = world.start(worker).await;
+    let mut ctx = RunContext::default();
+    ctx.merge_checks.every = Duration::from_millis(50);
+    let pull = json!({
+        "request": {
+            "pull": {
+                "number": 7,
+                "url": "https://dev.azure.com/acme/app/_git/app/pullrequest/7",
+            },
+            "signed": world.record,
+            "from": "worker",
+            "why": "worker was gone",
+        },
+        "repo": { "host": "dev.azure.com", "slug": "acme/app/app" },
+        "on_boss": true,
+    });
+    ctx.resume
+        .pulls
+        .insert("ship".into(), serde_json::from_value(pull).unwrap());
+    let text = [
+        "track: off",
+        "make @worker:app Signed work",
+        "ship after make pr @worker:app reviewers=none",
+    ]
+    .join("\n");
+    // Each look lists the policies once, after it read the head and its base.
+    let looked = |state: &Value, times: u64| state["policyLists"].as_u64() >= Some(times);
+    let person = async {
+        world
+            .change_once(
+                |state| looked(state, 3),
+                |state| {
+                    push();
+                    state["failing"] = json!(["repos ref list"]);
+                },
+            )
+            .await;
+        world
+            .change_once(
+                |state| looked(state, 7),
+                |state| {
+                    state["failing"] = json!([]);
+                    state["policies"][0]["status"] = json!("approved");
+                },
+            )
+            .await;
+    };
+    let ((states, said), ()) = tokio::join!(world.run_plan_in(&boss, &text, ctx, None), person);
+    assert!(
+        matches!(states["ship"], StepState::Done { .. }),
+        "{:?}\n{said:#?}",
+        states["ship"]
+    );
+    let first = |words: &str| {
+        said.iter()
+            .position(|text| text.contains(words))
+            .unwrap_or_else(|| panic!("no {words:?} in {said:#?}"))
+    };
+    let size = "review.md would be 65,600 bytes once merged into main";
+    let unknown = first("once merged into its base, isn't known: ");
+    assert!(said[unknown].contains("TF400898"), "{said:#?}");
+    assert!(first(size) < unknown, "{said:#?}");
+    let after = said.iter().skip(unknown);
+    assert!(
+        after.into_iter().all(|text| !text.contains(size)),
+        "{said:#?}"
+    );
+    boss.shutdown().await;
+    worker.shutdown().await;
+}
+
 /// Issue #1894: the boss reviews the threads a round declined on Azure Repos as on GitHub, for
 /// delegated sign-offs. The step's round declines a reviewer's two threads and waits for a
 /// person; the boss, with the account its owner connected the repository to, shows its model the

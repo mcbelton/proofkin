@@ -384,7 +384,8 @@ impl GithubCredentials {
             .as_str()
             .filter(|head| full_commit_id(head))
             .context("GitHub didn't identify the pull request's head")?;
-        seen.open = pull_base(pr).ok().map(|base| (head.to_owned(), base));
+        let base = pull_base(pr).map_err(|error| format!("{error:#}"));
+        seen.open = Some((head.to_owned(), base));
         seen.ci = Some(unattended_ci(pr));
         if pr["mergeable"].as_str() == Some("CONFLICTING") {
             bail!("merge conflicts need to be resolved");
@@ -1508,8 +1509,9 @@ pub(crate) struct UnattendedSeen {
     pub(crate) bare: Option<(String, std::time::Instant)>,
     /// How CI stands on its head, which its step's card shows (#1399).
     pub(crate) ci: Option<crate::protocol::Ci>,
-    /// Its head and base while it is open, whether or not it is ready to merge (#5014).
-    pub(crate) open: Option<(String, crate::pulls::PullBase)>,
+    /// Its head and base, or why its base couldn't be read, while it is open, whether or not it
+    /// is ready to merge (#5014).
+    pub(crate) open: Option<(String, Result<crate::pulls::PullBase, String>)>,
     /// Set by the caller under the strict merge queue: a head GitHub reports `BEHIND` its base
     /// branch, as when branch protection requires branches to be up to date, is otherwise
     /// ready, and the queue brings it up to date in its turn (#3115).

@@ -6029,8 +6029,8 @@ pub(super) async fn watch_without_peer(
         // to its owner (`left`) names the head they may ask the boss to merge (#2623).
         let ci = head_seen.ci;
         // Whether its merge would make a repository skill too large (#5014), said while it is
-        // open, also while its checks run or fail. A look that couldn't read it keeps what the
-        // last one found.
+        // open, also while its checks run or fail. A look that couldn't read it, or only its base
+        // at the same head, keeps what the last one found.
         if let Some((head, base)) = &head_seen.open {
             let repo = (host, slug);
             Box::pin(skill_sizes.look_here(profile, repo, &git.branch, head, base)).await;
