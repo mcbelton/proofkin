@@ -748,6 +748,52 @@ impl ReviewThread {
         thread
     }
 
+    /// The thread as a prompt that lists threads as JSON writes it: its comments in order, then
+    /// its [code](code_excerpt), once. It always keeps the first comment, the last, a person's
+    /// latest, a round's reply that still stands and the code, all whole. Of the others it keeps
+    /// those that fit in about `room` bytes, trying the newest first, and says how many it
+    /// leaves out.
+    pub(crate) fn for_prompt(&self, mut room: usize) -> PromptThread<'_> {
+        let hunk = self.comments.first().map_or("", |first| &first.diff_hunk);
+        let code = code_excerpt(hunk);
+        let must = [
+            self.comments.first(),
+            self.person_comment(),
+            self.answered().last(),
+            self.comments.last(),
+        ];
+        let must = |comment: &ReviewComment| {
+            (must.iter().flatten()).any(|kept| std::ptr::eq(*kept, comment))
+        };
+        let size = |comment| {
+            serde_json::to_string_pretty(&PromptComment::of(comment))
+                .expect("a review comment serializes")
+                .len()
+        };
+        let mut comments: Vec<_> = (self.comments.iter().rev())
+            .filter(|comment| {
+                must(comment) || {
+                    let left = room.checked_sub(size(comment));
+                    room = left.unwrap_or(room);
+                    left.is_some()
+                }
+            })
+            .map(PromptComment::of)
+            .collect();
+        comments.reverse();
+        let left_out = self.comments.len() - comments.len();
+        PromptThread {
+            id: &self.id,
+            path: &self.path,
+            line: self.line,
+            is_outdated: self.is_outdated,
+            copilot: self.copilot,
+            comments_left_out: (left_out > 0).then_some(left_out),
+            comments,
+            code,
+        }
+    }
+
     fn has_prior_reply(&self) -> bool {
         self.mark_writers
             .as_ref()
@@ -1331,13 +1377,13 @@ pub(super) struct Page<Node> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct PageInfo {
+pub(crate) struct PageInfo {
     has_next_page: bool,
     end_cursor: Option<String>,
 }
 
 impl PageInfo {
-    pub(super) fn next(self, previous: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn next(self, previous: Option<&str>) -> Result<Option<String>> {
         if !self.has_next_page {
             return Ok(None);
         }
@@ -2158,13 +2204,123 @@ fn was_resolved(data: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The most of a thread's code that a prompt has, in lines.
+const MAX_CODE_LINES: usize = 30;
+/// The most of a thread's code that a prompt has, in characters.
+const MAX_CODE_CHARS: usize = 2000;
+/// The most of a thread that a prompt has as text, in characters (see [`thread_text`]).
+pub(crate) const MAX_THREAD_TEXT_CHARS: usize = 8000;
+/// Room for the line of [`thread_text`] that says how many comments it leaves out.
+const OMITTED_CHARS: usize = 80;
+
+/// A [`ReviewThread`] as [`ReviewThread::for_prompt`] gives it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PromptThread<'a> {
+    id: &'a str,
+    path: &'a str,
+    line: Option<u64>,
+    is_outdated: bool,
+    copilot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) comments_left_out: Option<usize>,
+    comments: Vec<PromptComment<'a>>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    code: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptComment<'a> {
+    id: &'a str,
+    author: Option<&'a Author>,
+    body: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_commit: Option<&'a CommitId>,
+}
+
+impl<'a> PromptComment<'a> {
+    fn of(comment: &'a ReviewComment) -> Self {
+        Self {
+            id: &comment.id,
+            author: comment.author.as_ref(),
+            body: &comment.body,
+            original_commit: comment.original_commit.as_ref(),
+        }
+    }
+}
+
+/// The end of `hunk`, the code a review thread is about: a hunk ends at the commented line, so
+/// what goes is its beginning. It has at most [`MAX_CODE_LINES`] lines and [`MAX_CODE_CHARS`]
+/// characters, a "…" first when the latter cut it.
+fn code_excerpt(hunk: &str) -> String {
+    // Before the cut, which could leave a part of a secret that no longer looks like one.
+    let hunk = crate::redact::redact(hunk).0;
+    let lines: Vec<&str> = hunk.trim_end_matches(['\r', '\n']).lines().collect();
+    let code = lines[lines.len().saturating_sub(MAX_CODE_LINES)..].join("\n");
+    let chars = code.chars().count();
+    if chars <= MAX_CODE_CHARS {
+        return code;
+    }
+    let end = code.chars().skip(chars - (MAX_CODE_CHARS - 1));
+    std::iter::once('…').chain(end).collect()
+}
+
+/// A review thread as a prompt's text: its `comments`, oldest first, each with who wrote it, then
+/// the end of its `hunk` (see [`code_excerpt`]). When that is over `max` characters, it keeps the
+/// first comment, the last and the code, and of the comments between only the newest that fit,
+/// saying how many it leaves out. The first and the last are never cut, so it may still be over
+/// `max`: cut nothing of it later.
+pub(crate) fn thread_text(comments: &[String], hunk: &str, max: usize) -> String {
+    let mut code = code_excerpt(hunk);
+    if !code.is_empty() {
+        code = format!("On this code, which ends at the commented line:\n{code}");
+    }
+    // Each part that isn't empty, with the blank line after it, which the last doesn't have.
+    let size = |part: &str| match part.chars().count() {
+        0 => 0,
+        chars => chars + 2,
+    };
+    let max = max.saturating_add(2);
+    let all = comments.iter().map(|part| size(part)).sum::<usize>() + size(&code);
+    let mut from = 1;
+    if let [first, between @ .., last] = comments
+        && all > max
+    {
+        let ends = size(first) + size(last) + size(&code) + OMITTED_CHARS;
+        let mut room = max.saturating_sub(ends);
+        from += between.len();
+        for comment in between.iter().rev() {
+            let Some(left) = room.checked_sub(size(comment)) else {
+                break;
+            };
+            room = left;
+            from -= 1;
+        }
+    }
+    let omitted = match from - 1 {
+        0 => String::new(),
+        1 => "(1 comment after the first is left out here.)".to_owned(),
+        n => format!("({n} comments after the first are left out here.)"),
+    };
+    let first = comments.first().into_iter().map(String::as_str);
+    let later = comments.iter().skip(from).map(String::as_str);
+    let parts: Vec<&str> = first
+        .chain([omitted.as_str()])
+        .chain(later)
+        .chain([code.as_str()])
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts.join("\n\n")
+}
+
 /// A review thread a peer opened itself, whose last comment is a round's reply that it is fixed
 /// (#4770): the peer checks that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FixedThread {
     pub(super) id: String,
     pub(super) location: String,
-    /// The code it was opened on, and its comments with who wrote each.
+    /// Where it is, its comments with who wrote each, and its code (see [`thread_text`]).
     pub(super) text: String,
     /// The ID of that reply: a thread with a newer comment isn't as it was checked.
     pub(super) reply: String,
@@ -2241,19 +2397,22 @@ pub(super) async fn threads_to_check(
             if !writes(hub, slug, by, &mut checked).await? {
                 continue;
             }
-            let mut text = format!("On this code:\n{}\n", comments[0].diff_hunk);
-            for comment in &comments {
-                let by = comment.author.as_ref().map_or("ghost", |a| &a.login);
-                text.push_str(&format!("\n{by} wrote:\n{}\n", comment.body));
-            }
+            let location = match thread.line {
+                Some(line) => format!("{}:{line}", thread.path),
+                None => thread.path,
+            };
+            let mut said: Vec<String> = (comments.iter())
+                .map(|comment| {
+                    let by = comment.author.as_ref().map_or("ghost", |a| &a.login);
+                    format!("{by} wrote:\n{}", comment.body)
+                })
+                .collect();
+            said[0] = format!("At {location}.\n\n{}", said[0]);
             found.push(FixedThread {
                 reply: reply.id.clone(),
-                location: match thread.line {
-                    Some(line) => format!("{}:{line}", thread.path),
-                    None => thread.path,
-                },
+                location,
                 id: thread.id,
-                text,
+                text: thread_text(&said, &comments[0].diff_hunk, MAX_THREAD_TEXT_CHARS),
             });
         }
         cursor = threads.page_info.next(cursor.as_deref())?;
@@ -3770,6 +3929,8 @@ pub(crate) fn prompt(
         )
     };
     let threads: Vec<_> = threads.iter().map(|t| t.without_notices()).collect();
+    // Whole: nothing limits this prompt, and a request refers to the answers before it.
+    let threads: Vec<_> = threads.iter().map(|t| t.for_prompt(usize::MAX)).collect();
     let json = serde_json::to_string_pretty(&threads).expect("review threads serialize");
     let json = crate::redact::redact(&json).0;
     let mut content = crate::boundary::wrap("GitHub pull request review threads", &json);
@@ -3996,10 +4157,277 @@ fn read_answers<'ids, T: DeserializeOwned>(
     .collect()
 }
 
+/// A review thread for the tests of what prompts say of one (#5216).
+#[cfg(test)]
+pub(crate) mod sample {
+    use super::*;
+
+    /// The hunk of a new file of about 25,000 characters that ends at its line 667:
+    /// `value_001` to `value_667`.
+    pub(crate) fn long_hunk() -> String {
+        let lines: Vec<String> = (1..=667)
+            .map(|n| format!("+    let value_{n:03} = compute_it({n:03});"))
+            .collect();
+        format!("@@ -0,0 +1,667 @@\n{}", lines.join("\n"))
+    }
+
+    /// Thread `T1` on line 667 of `src/lib.rs`, about `hunk`, with what each of `said` wrote.
+    pub(crate) fn thread(said: &[(&str, &str)], hunk: &str) -> ReviewThread {
+        let comment = |(at, (login, body)): (usize, &(&str, &str))| ReviewComment {
+            id: format!("C{}", at + 1),
+            author: Some(Author {
+                login: (*login).to_owned(),
+                kind: "User".to_owned(),
+            }),
+            body: (*body).to_owned(),
+            diff_hunk: hunk.to_owned(),
+            original_commit: None,
+            url: None,
+            pull_request_review: None,
+            by_peer: false,
+        };
+        ReviewThread {
+            id: "T1".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            line: Some(667),
+            is_outdated: false,
+            comments: said.iter().enumerate().map(comment).collect(),
+            copilot: false,
+            latest_from_worker: false,
+            mark_writers: None,
+            answerers: HashSet::new(),
+            adopted: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::evidence::WORKER_CHECK_GUIDANCE;
+
+    /// Issue #5216: a prompt's code is the end of the hunk, at most 30 lines and 2,000
+    /// characters of it, cut between characters, so the commented line is always there.
+    #[test]
+    fn a_threads_code_is_the_hunks_end_within_both_limits() {
+        let lines: Vec<String> = (1..=31).map(|n| format!("+line {n}")).collect();
+        assert_eq!(code_excerpt(&lines.join("\n")), lines[1..].join("\n"));
+        assert_eq!(
+            code_excerpt(&lines[1..].join("\r\n")),
+            lines[1..].join("\n")
+        );
+
+        let whole = "é".repeat(MAX_CODE_CHARS);
+        assert_eq!(code_excerpt(&whole), whole);
+        let cut = code_excerpt(&format!("{}\n+commented(\"ü\");\n", "é".repeat(3000)));
+        assert_eq!(cut.chars().count(), MAX_CODE_CHARS);
+        assert!(cut.starts_with("…é"), "{cut}");
+        assert!(cut.ends_with("é\n+commented(\"ü\");"), "{cut}");
+        assert_eq!(code_excerpt(""), "");
+
+        // No part of a secret that the cut goes through, for a prompt with the thread as text.
+        let hunk = format!("+ghp_{}\n+// {}", "a1B2".repeat(9), "é ".repeat(990));
+        let text = thread_text(&["ada wrote:\nIt panics.".to_owned()], &hunk, 8000);
+        assert!(!text.contains("a1B2"), "{text}");
+    }
+
+    /// Issue #5216: a short discussion is there whole, in order, before the code.
+    #[test]
+    fn a_short_discussion_is_whole_and_comes_before_its_code() {
+        let said = [
+            "ada wrote:\nIt panics.",
+            "bob wrote:\nWhere?",
+            "ada wrote:\nHere.",
+        ];
+        assert_eq!(
+            thread_text(&said.map(str::to_owned), "@@ -1 +1 @@\n+parse();", 8000),
+            "ada wrote:\nIt panics.\n\nbob wrote:\nWhere?\n\nada wrote:\nHere.\n\n\
+             On this code, which ends at the commented line:\n@@ -1 +1 @@\n+parse();"
+        );
+    }
+
+    /// Issue #5216: of 40 long comments the first and the last stay whole, with the newest
+    /// between that fit, and the text says how many it leaves out. Two that are over the limit
+    /// on their own still stay whole, with the code.
+    #[test]
+    fn a_long_discussion_keeps_its_ends_whole_and_counts_what_it_leaves_out() {
+        let said = |size: usize| -> Vec<String> {
+            (1..=40)
+                .map(|n| format!("user{n:02} wrote:\n{}", "é".repeat(size)))
+                .collect()
+        };
+        for (size, kept, omitted) in [(1000, 7, 33), (5000, 2, 38)] {
+            let said = said(size);
+            let text = thread_text(&said, "+commented();", MAX_THREAD_TEXT_CHARS);
+            let mut parts = vec![
+                said[0].clone(),
+                format!("({omitted} comments after the first are left out here.)"),
+            ];
+            parts.extend_from_slice(&said[41 - kept..]);
+            parts.push("On this code, which ends at the commented line:\n+commented();".to_owned());
+            assert!(text == parts.join("\n\n"), "{size}: {text}");
+            assert_eq!(text.chars().count() <= MAX_THREAD_TEXT_CHARS, size == 1000);
+        }
+    }
+
+    /// Issue #5216: a discussion of exactly the limit, its blank lines counted, is there whole,
+    /// with code and without; one character more leaves out the comment between.
+    #[test]
+    fn a_discussion_of_exactly_the_limit_is_whole() {
+        for hunk in ["", "+commented();"] {
+            let code = match hunk {
+                "" => String::new(),
+                _ => format!("\n\nOn this code, which ends at the commented line:\n{hunk}"),
+            };
+            let between = MAX_THREAD_TEXT_CHARS - 6000 - 4 - code.chars().count();
+            let said = |between: usize| ["a".repeat(3000), "é".repeat(between), "c".repeat(3000)];
+
+            let whole = said(between);
+            let text = thread_text(&whole, hunk, MAX_THREAD_TEXT_CHARS);
+            assert_eq!(text.chars().count(), MAX_THREAD_TEXT_CHARS, "{hunk:?}");
+            assert!(text == whole.join("\n\n") + &code, "{hunk:?}: {text}");
+
+            let over = said(between + 1);
+            let text = thread_text(&over, hunk, MAX_THREAD_TEXT_CHARS);
+            let left_out = "(1 comment after the first is left out here.)";
+            let kept = [over[0].as_str(), left_out, over[2].as_str()].join("\n\n") + &code;
+            assert!(text == kept, "{hunk:?}: {text}");
+        }
+    }
+
+    /// Issue #5216: a round's prompt lists a thread's comments in order, each with its author,
+    /// then the end of its code once, and no part of a secret that the cut goes through.
+    #[test]
+    fn a_rounds_prompt_has_the_comments_in_order_then_the_end_of_the_code() {
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        let hunk = format!(
+            "@@ -0,0 +1,3 @@\n+let token = \"{token}\";\n+// {}\n+commented();",
+            "é ".repeat(980)
+        );
+        assert!(hunk.chars().rev().take(MAX_CODE_CHARS).any(|c| c == 'B'));
+        let said = [("ada", "It panics."), ("bob", "Where?"), ("ada", "Here.")];
+        let thread = sample::thread(&said, &hunk);
+        let text = prompt(&[&thread], "Run the checks.", false, None);
+        let (_, listed) = text
+            .split_once("<external_content source=\"GitHub pull request review threads\">")
+            .unwrap();
+        let (listed, _) = listed.split_once("</external_content>").unwrap();
+        assert!(
+            listed.find("Here.").unwrap() < listed.find("commented();").unwrap(),
+            "{listed}"
+        );
+        let listed: serde_json::Value = serde_json::from_str(listed.trim()).unwrap();
+        let listed = &listed[0];
+        assert_eq!(
+            (&listed["id"], &listed["line"]),
+            (&json!("T1"), &json!(667))
+        );
+        for (at, (login, body)) in said.iter().enumerate() {
+            let comment = &listed["comments"][at];
+            assert_eq!(comment["author"]["login"], *login);
+            assert_eq!(comment["body"], *body);
+            assert!(comment.get("diffHunk").is_none(), "{comment}");
+        }
+        let code = listed["code"].as_str().unwrap();
+        assert!(code.ends_with("\n+commented();"), "{code}");
+        assert!(code.chars().count() <= MAX_CODE_CHARS);
+        assert!(!code.contains("a1B2"), "{code}");
+    }
+
+    /// Issue #5216: a bot's long thread cut for the decline review keeps the bot's finding, the
+    /// person's request, the worker's reply and the last comment, though bots commented since.
+    #[test]
+    fn a_bots_thread_cut_for_a_prompt_keeps_the_request_and_the_reply_to_it() {
+        let long = "x".repeat(5000);
+        let declined = format!("Not changed: it can't.\n\n{REPLY_MARKER}");
+        let said = [
+            ("scanner", "It panics."),
+            ("scanner", long.as_str()),
+            ("ada", "Please fix it."),
+            ("scanner", long.as_str()),
+            ("worker", declined.as_str()),
+            ("scanner", long.as_str()),
+            ("scanner", "Scanned again."),
+        ];
+        let mut thread = sample::thread(&said, "+commented();");
+        for comment in &mut thread.comments {
+            let author = comment.author.as_mut().unwrap();
+            if author.login == "scanner" {
+                author.kind = "Bot".to_owned();
+            }
+        }
+        thread.adopted = Some(Adoption {
+            requests: vec!["C3".to_owned()],
+            unanswered: None,
+        });
+        let listed = |room| serde_json::to_value(thread.for_prompt(room)).unwrap();
+        let cut = listed(4000);
+        let kept: Vec<_> = (cut["comments"].as_array().unwrap().iter())
+            .map(|comment| comment["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, ["C1", "C3", "C5", "C7"]);
+        assert_eq!(cut["commentsLeftOut"], 3);
+        let whole = listed(usize::MAX);
+        assert_eq!(whole["comments"].as_array().unwrap().len(), said.len());
+        assert!(whole.get("commentsLeftOut").is_none(), "{whole}");
+    }
+
+    /// Issue #5216: a comment too long for the room left is the only one left out: the shorter
+    /// ones before it still go in.
+    #[test]
+    fn a_long_comment_left_out_of_a_prompt_keeps_the_shorter_ones_before_it() {
+        let log = "x".repeat(5000);
+        let said = [
+            ("ada", "It panics."),
+            ("ada", "To reproduce: parse an empty file."),
+            ("scanner", log.as_str()),
+            ("ada", "On Windows too."),
+            ("ada", "Any news?"),
+        ];
+        let thread = sample::thread(&said, "+commented();");
+        let cut = serde_json::to_value(thread.for_prompt(1000)).unwrap();
+        let kept: Vec<_> = (cut["comments"].as_array().unwrap().iter())
+            .map(|comment| comment["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, ["C1", "C2", "C4", "C5"]);
+        assert_eq!(cut["commentsLeftOut"], 1);
+    }
+
+    /// Issue #5216: once the reviewer looked at a head, whatever it said of the fix, the thread
+    /// stays as the round answered it: nobody checks it again there, and no round gets it.
+    #[test]
+    fn a_thread_whose_fix_was_looked_at_stays_answered_and_starts_no_round() {
+        let checker = |ended: &[&str]| {
+            [FixChecker {
+                peer: "ada".into(),
+                reviews: Vec::new(),
+                ended: ended.iter().map(|head| (*head).to_owned()).collect(),
+                pending: Some(PendingReview {
+                    login: "writer".into(),
+                    head: "first".into(),
+                }),
+            }]
+        };
+        let fixed = "Fixed in `second`.\n\n<!-- proofkin-review-reply -->";
+        let mut thread = sample::thread(&[("writer", "It panics."), ("worker", fixed)], "+a();");
+        thread.comments[0].original_commit = Some(CommitId {
+            oid: "first".into(),
+        });
+        thread.comments[0].pull_request_review = Some(ReviewLink {
+            url: "https://github.com/acme/app/pull/7#pullrequestreview-5".into(),
+        });
+        for (ended, checking) in [(vec![], 1), (vec!["second"], 0)] {
+            let mut reviews = ReviewThreads {
+                replied: vec![thread.clone()],
+                unresolved: 1,
+                ..ReviewThreads::default()
+            };
+            reviews.hold_checking(&checker(&ended), "second");
+            assert_eq!(reviews.checking.len(), checking, "{ended:?}");
+            assert_eq!(reviews.replied.len(), 1 - checking, "{ended:?}");
+            assert!(reviews.candidates.is_empty(), "{ended:?}");
+        }
+    }
 
     fn thread(id: &str) -> ReviewThread {
         ReviewThread {

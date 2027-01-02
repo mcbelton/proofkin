@@ -1195,3 +1195,305 @@ fn a_relative_link_opens_the_other_document_in_the_reader_at_its_heading() {
 fn the_documents_reader_holds_a_diagrams_description_in_the_pane_that_scrolls() {
     run_docs_markdown_case("diagram");
 }
+
+#[tokio::test]
+async fn ui_previews_prototypes_and_review_packs_in_a_sandbox_by_capability() {
+    let home = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    proofkin::spec::init(app.path(), "Wishlist", false).unwrap();
+    let mut shares = ShareStore::with_data(home.path().join("data"));
+    shares
+        .add_with(
+            "app",
+            app.path(),
+            Access::ReadOnly,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+    let mut browser = proofkin::mcp::McpServer::local("npx", vec!["@playwright/mcp".into()]);
+    browser
+        .env
+        .insert("API_TOKEN".into(), "mcp-secret-6620".into());
+    shares.add_mcp("app", "browser", browser).unwrap();
+    let mut config = AgentConfig::new("solo", SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = shares;
+    let (agent, events) = Agent::bind(config).await.unwrap();
+    let info = UiInfo {
+        profile: Profile::open_in(home.path(), "solo").unwrap(),
+        network: Network::Local,
+        serving: true,
+        access: Access::ReadOnly,
+        workspace: home.path().to_path_buf(),
+        providers: Vec::new(),
+        accounts: Vec::new(),
+        workers: None,
+    };
+    let server = ui::start(
+        agent.clone(),
+        events,
+        info,
+        None,
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, token) = rest.split_once("/#t=").unwrap();
+    let port: u16 = port.parse().unwrap();
+    let host = format!("127.0.0.1:{port}");
+
+    let state = request(port, "GET", "/api/state", &host, Some(token), None)
+        .await
+        .json();
+    // The owner's UI lists the folder's MCP servers, never their secret values.
+    assert_eq!(state["me"]["shares"][1]["mcp"][0]["name"], "browser");
+    assert!(!state.to_string().contains("mcp-secret-6620"));
+    let marked: Vec<(String, Value)> = state["me"]["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap().to_owned(), s["preview"].clone()))
+        .collect();
+    assert_eq!(
+        marked,
+        [
+            ("data".to_owned(), Value::Null),
+            ("app".to_owned(), Value::from("prototype"))
+        ],
+        "folders holding a prototype are marked for preview"
+    );
+
+    let share = r#"{"share":"app"}"#;
+    let anonymous = request(port, "POST", "/api/previews", &host, None, Some(share)).await;
+    assert_eq!(anonymous.status, 401, "creating a preview needs the token");
+    let missing = request(
+        port,
+        "POST",
+        "/api/previews",
+        &host,
+        Some(token),
+        Some(r#"{"share":"nope"}"#),
+    )
+    .await;
+    assert_eq!(missing.status, 400);
+    let made = request(
+        port,
+        "POST",
+        "/api/previews",
+        &host,
+        Some(token),
+        Some(share),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let url = made.json()["url"].as_str().unwrap().to_owned();
+    let cap = url
+        .trim_start_matches("/preview/")
+        .trim_end_matches('/')
+        .to_owned();
+    assert_eq!(cap.len(), 32);
+
+    // The capability is the authorization; the content runs sandboxed, offline.
+    let page = request(port, "GET", &url, &host, None, None).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("data-story=\"US-1\""));
+    for header in [
+        "content-security-policy: sandbox allow-scripts",
+        "connect-src 'none'",
+        "form-action 'none'",
+        "x-content-type-options: nosniff",
+        "content-type: text/html",
+    ] {
+        assert!(
+            page.headers.contains(header),
+            "{header} in {}",
+            page.headers
+        );
+    }
+    assert!(!page.headers.contains("allow-same-origin"));
+    let bare = request(port, "GET", &format!("/preview/{cap}"), &host, None, None).await;
+    assert_eq!(bare.status, 308);
+    assert!(bare.headers.contains(&format!("location: /preview/{cap}/")));
+    let foreign = request(port, "GET", &url, "evil.example:80", None, None).await;
+    assert_eq!(foreign.status, 403, "the Host check covers previews");
+    let other = request(
+        port,
+        "GET",
+        &format!("/preview/{}/", "0".repeat(32)),
+        &host,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(other.status, 404);
+    let escape = request(
+        port,
+        "GET",
+        &format!("{url}..%2F..%2Fspec%2FSPEC.md"),
+        &host,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(escape.status, 404, "only prototype files are served");
+
+    // With a design package, the folder previews as a review pack: decks as slide
+    // shows, design documents as pages, the prototype, all in the same sandbox.
+    proofkin::design::init(app.path(), "Wishlist", false).unwrap();
+    let made = request(
+        port,
+        "POST",
+        "/api/previews",
+        &host,
+        Some(token),
+        Some(share),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let pack = made.json()["url"].as_str().unwrap().to_owned();
+    let index = request(port, "GET", &pack, &host, None, None).await;
+    for link in [
+        "href=\"prototype/index.html\"",
+        "href=\"review/leadership.html\">Leadership review (deck)",
+        "href=\"design/threat-model.html\"",
+        "href=\"design/adr/ADR-0001-cursor-paging.html\"",
+    ] {
+        assert!(index.body.contains(link), "{link} in {}", index.body);
+    }
+    let deck = request(
+        port,
+        "GET",
+        &format!("{pack}review/leadership.html"),
+        &host,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(deck.status, 200);
+    assert!(
+        deck.headers
+            .contains("content-security-policy: sandbox allow-scripts")
+    );
+    assert_eq!(deck.body.matches("<section class=\"slide").count(), 6);
+    let state = request(port, "GET", "/api/state", &host, Some(token), None)
+        .await
+        .json();
+    assert_eq!(state["me"]["shares"][1]["preview"], "review pack");
+
+    // An approval that comes with a prototype can be previewed before answering.
+    let files = [(
+        "prototype/index.html".to_owned(),
+        "<h1>Proto</h1>".to_owned(),
+    )]
+    .into();
+    let asker = agent.clone();
+    let waiting = tokio::spawn(async move {
+        asker
+            .request_approval_with(None, "Plan step product-ok", "Accept the prototype", files)
+            .await
+    });
+    let approval = tokio::time::timeout(wait(), async {
+        loop {
+            let state = request(port, "GET", "/api/state", &host, Some(token), None)
+                .await
+                .json();
+            if let Some(a) = state["approvals"].as_array().and_then(|a| a.first()) {
+                return a.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(approval["preview"], "prototype");
+    let body = format!(r#"{{"approval":{}}}"#, approval["id"]);
+    let made = request(
+        port,
+        "POST",
+        "/api/previews",
+        &host,
+        Some(token),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{}", made.body);
+    let page = request(
+        port,
+        "GET",
+        made.json()["url"].as_str().unwrap(),
+        &host,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(page.body, "<h1>Proto</h1>");
+    // This request can only be approved or rejected; asking for changes is refused.
+    let answer = |id: &Value, body: &'static str| {
+        let (host, token, path) = (
+            host.clone(),
+            token.to_owned(),
+            format!("/api/approvals/{id}"),
+        );
+        async move { request(port, "POST", &path, &host, Some(&token), Some(body)).await }
+    };
+    let refused = answer(
+        &approval["id"],
+        r#"{"approved":false,"changes":true,"note":"Bigger"}"#,
+    )
+    .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert!(refused.body.contains("can only be approved or rejected"));
+    assert_eq!(
+        answer(&approval["id"], r#"{"approved":true}"#).await.status,
+        200
+    );
+    assert!(waiting.await.unwrap().unwrap().ok);
+
+    // One that offers it: asking for changes needs a note, and is signed as not approved.
+    let asker = agent.clone();
+    let waiting = tokio::spawn(async move {
+        let ask = proofkin::agent::ApprovalAsk {
+            title: "Plan step ok".into(),
+            text: "Ship it?".into(),
+            changes: true,
+            ..Default::default()
+        };
+        let id = asker.new_task_id();
+        asker.request_approval_as(None, id, &ask).await
+    });
+    let approval = tokio::time::timeout(wait(), async {
+        loop {
+            let state = request(port, "GET", "/api/state", &host, Some(token), None)
+                .await
+                .json();
+            if let Some(a) = state["approvals"].as_array().and_then(|a| a.first()) {
+                return a.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(approval["changes"], true);
+    let bare = answer(&approval["id"], r#"{"approved":false,"changes":true}"#).await;
+    assert_eq!(bare.status, 400);
+    assert!(bare.body.contains("say what to change"), "{}", bare.body);
+    let asked = answer(
+        &approval["id"],
+        r#"{"approved":false,"changes":true,"note":"Make it bigger"}"#,
+    )
+    .await;
+    assert_eq!(asked.status, 200, "{}", asked.body);
+    let answered = waiting.await.unwrap().unwrap();
+    assert!(!answered.ok && answered.verified);
+    assert!(
+        answered.output.ends_with(" Make it bigger")
+            && answered.output.starts_with(proofkin::agent::CHANGES_ASKED),
+        "{}",
+        answered.output
+    );
+    agent.shutdown().await;
+}

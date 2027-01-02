@@ -19,19 +19,22 @@ use crate::inbox::actions::handlers::ActionKind;
 use crate::inbox::actions::runs::{On, Runs, Status};
 use crate::inbox::triage::one_line;
 use crate::inbox::{Ref, cut};
+use crate::pulls::reviews::{MAX_THREAD_TEXT_CHARS, PageInfo, thread_text};
 use crate::standin::{Asking, ModelUse, stand_in_label};
 
 /// The step the model is asked for when it answers the replies on the handler's threads.
 pub const REPLIES_STEP: &str = "inbox review replies";
-/// The most replies of a thread the model and a review get, the newest.
-const MAX_REPLIES: usize = 5;
-/// The most of a reply the model and a review get, in characters.
-const MAX_REPLY_CHARS: usize = 1000;
-/// GitHub's GraphQL query of a pull request's review threads, with their comments.
+/// GitHub's GraphQL query of a pull request's review threads, with the first page of their
+/// comments.
 const THREADS_QUERY: &str = "query ReviewThreads($owner: String!, $name: String!, $number: \
     Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
     reviewThreads(first: 100) { nodes { id isResolved path line originalLine comments(first: \
-    50) { nodes { databaseId body author { login } pullRequestReview { databaseId } } } } } } } }";
+    50) { pageInfo { hasNextPage endCursor } nodes { databaseId body diffHunk author { login } \
+    pullRequestReview { databaseId } } } } } } } }";
+/// GitHub's GraphQL query of a later page of a review thread's comments.
+const COMMENTS_QUERY: &str = "query ReviewThreadComments($id: ID!, $after: String!) { node(id: \
+    $id) { ... on PullRequestReviewThread { comments(first: 100, after: $after) { pageInfo { \
+    hasNextPage endCursor } nodes { body author { login } } } } } }";
 
 /// What the handler proposed on a pull request, as its runs keep it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,9 +139,11 @@ pub struct Own {
     /// Whether it is still open: nobody resolved it.
     pub open: bool,
     /// What others replied there since the handler's last comment and the owner's, oldest
-    /// first, the newest [`MAX_REPLIES`]: who, and what, cut. When there are any, they wait for
-    /// an answer.
+    /// first: who, and what. When there are any, they wait for an answer.
     pub replies: Vec<(String, String)>,
+    /// The code it is about, up to its line, as GitHub shows it; empty on Azure Repos, which
+    /// gives none.
+    pub hunk: String,
 }
 
 /// The handler's own threads on pull request `number` of `repository`, as `posted` says it
@@ -164,14 +169,7 @@ pub(in crate::inbox::actions) async fn own(
         let data = repository.graphql(THREADS_QUERY, variables).await?;
         let threads = &data["repository"]["pullRequest"]["reviewThreads"]["nodes"];
         for thread in threads.as_array().into_iter().flatten() {
-            let comments: Vec<&Value> = thread["comments"]["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .collect();
-            let Some(first) = comments.first() else {
-                continue;
-            };
+            let first = &thread["comments"]["nodes"][0];
             let review = first["pullRequestReview"]["databaseId"].as_u64();
             if !review.is_some_and(|review| posted.reviews.contains(&review)) {
                 continue;
@@ -182,11 +180,12 @@ pub(in crate::inbox::actions) async fn own(
                 node: thread["id"].as_str().map(str::to_owned),
                 thread: None,
             };
+            let comments = all_comments(repository, thread).await?;
             let said = comments[1..].iter().map(|comment| {
                 let who = comment["author"]["login"].as_str().unwrap_or("someone");
                 (who, comment["body"].as_str().unwrap_or_default())
             });
-            found.extend(kept(
+            let own = kept(
                 at,
                 thread["path"].as_str(),
                 line,
@@ -194,7 +193,9 @@ pub(in crate::inbox::actions) async fn own(
                 thread["isResolved"].as_bool() != Some(true),
                 said,
                 mine,
-            ));
+            );
+            let hunk = first["diffHunk"].as_str().unwrap_or_default().to_owned();
+            found.extend(own.map(|own| Own { hunk, ..own }));
         }
     } else {
         let azure = repository.azure()?;
@@ -260,6 +261,31 @@ pub(in crate::inbox::actions) async fn own(
     Ok(found)
 }
 
+/// Every comment of the review thread `thread` of [`THREADS_QUERY`]'s answer, oldest first, its
+/// later pages read from GitHub: a page it can't read fails, since an answer there could be
+/// what settles the replies before it.
+async fn all_comments(repository: &Repository, thread: &Value) -> Result<Vec<Value>, String> {
+    let mut comments = Vec::new();
+    let mut page = thread["comments"].clone();
+    let mut cursor: Option<String> = None;
+    loop {
+        let Value::Array(nodes) = page["nodes"].take() else {
+            return Err("GitHub didn't give all the comments of a review thread".to_owned());
+        };
+        comments.extend(nodes);
+        cursor = PageInfo::deserialize(&page["pageInfo"])
+            .map_err(anyhow::Error::from)
+            .and_then(|info| info.next(cursor.as_deref()))
+            .map_err(|e| format!("reading a review thread's comments: {e:#}"))?;
+        if cursor.is_none() {
+            return Ok(comments);
+        }
+        let variables = json!({ "id": thread["id"], "after": cursor });
+        let mut data = repository.graphql(COMMENTS_QUERY, variables).await?;
+        page = data["node"]["comments"].take();
+    }
+}
+
 /// The handler's own thread at `at`, on line `line` of `path`, that `first` began, still `open`
 /// or not, and whose later comments say `said`, each by whom: none for one on no file or line,
 /// or one the handler's label didn't begin.
@@ -282,11 +308,9 @@ fn kept<'a>(
             // Answered since: by the handler, or by the owner themselves.
             replies.clear();
         } else if !body.trim().is_empty() {
-            replies.push((who.to_owned(), cut(body.trim(), MAX_REPLY_CHARS)));
+            replies.push((who.to_owned(), body.trim().to_owned()));
         }
     }
-    let skip = replies.len().saturating_sub(MAX_REPLIES);
-    replies.drain(..skip);
     Some(Own {
         thread: Answer {
             at,
@@ -296,6 +320,7 @@ fn kept<'a>(
         },
         open,
         replies,
+        hunk: String::new(),
     })
 }
 
@@ -355,13 +380,13 @@ pub async fn answer_replies(
         .iter()
         .map(|(id, own)| {
             let thread = &own.thread;
-            let mut text = format!(
-                "On {} line {}, {owner}'s stand-in said:\n{}\n",
+            let mut said = vec![format!(
+                "On {} line {}, {owner}'s stand-in said:\n{}",
                 thread.path, thread.line, thread.text
-            );
-            for (who, said) in &own.replies {
-                text.push_str(&format!("\n{who} replied:\n{said}\n"));
-            }
+            )];
+            let replies = own.replies.iter();
+            said.extend(replies.map(|(who, text)| format!("{who} replied:\n{text}")));
+            let text = thread_text(&said, &own.hunk, MAX_THREAD_TEXT_CHARS);
             crate::boundary::wrap(&format!("{pull}: thread {id}"), &text)
         })
         .collect();

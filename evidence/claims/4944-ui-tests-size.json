@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-TESTS-SIZE-4944",
+      "area": "evidence",
+      "claim": "The web UI's Rust tests stay split by area (issue #4944): CI fails, naming the file with its lines and its limit, when `tests/ui.rs` has over 900 lines, or a Rust file in `tests/ui/` or a folder of it has 6,000 or more. A file added later is checked without being listed, and a last line that nothing ends counts.",
+      "tests": [
+        "evidence::the_ui_tests_stay_split_by_area_with_every_file_under_its_line_limit"
+      ]
+    }
+  ]
+}
