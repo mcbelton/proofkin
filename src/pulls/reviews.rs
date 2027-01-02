@@ -749,24 +749,49 @@ impl ReviewThread {
     }
 
     /// The thread as a prompt that lists threads as JSON writes it: its comments in order, then
-    /// its [code](code_excerpt), once.
-    pub(crate) fn for_prompt(&self) -> PromptThread<'_> {
+    /// its [code](code_excerpt), once. Of a thread over about `max` bytes it keeps the first
+    /// comment, the last, a person's latest, a round's reply that still stands and the code, all
+    /// whole, and of the others only the newest that fit, saying how many it leaves out. So it
+    /// may still be over `max`.
+    pub(crate) fn for_prompt(&self, max: usize) -> PromptThread<'_> {
         let hunk = self.comments.first().map_or("", |first| &first.diff_hunk);
+        let code = code_excerpt(hunk);
+        let must = [
+            self.comments.first(),
+            self.person_comment(),
+            self.answered().last(),
+            self.comments.last(),
+        ];
+        let must = |comment: &ReviewComment| {
+            (must.iter().flatten()).any(|kept| std::ptr::eq(*kept, comment))
+        };
+        let size = |comment| {
+            serde_json::to_string_pretty(&PromptComment::of(comment))
+                .expect("a review comment serializes")
+                .len()
+        };
+        let ends: usize = (self.comments.iter().filter(|c| must(c))).map(size).sum();
+        let mut room = Some(max.saturating_sub(ends + code.len()));
+        let mut comments: Vec<_> = (self.comments.iter().rev())
+            .filter(|comment| {
+                must(comment) || {
+                    room = room.and_then(|left| left.checked_sub(size(comment)));
+                    room.is_some()
+                }
+            })
+            .map(PromptComment::of)
+            .collect();
+        comments.reverse();
+        let left_out = self.comments.len() - comments.len();
         PromptThread {
             id: &self.id,
             path: &self.path,
             line: self.line,
             is_outdated: self.is_outdated,
             copilot: self.copilot,
-            comments: (self.comments.iter())
-                .map(|comment| PromptComment {
-                    id: &comment.id,
-                    author: comment.author.as_ref(),
-                    body: &comment.body,
-                    original_commit: comment.original_commit.as_ref(),
-                })
-                .collect(),
-            code: code_excerpt(hunk),
+            comments_left_out: (left_out > 0).then_some(left_out),
+            comments,
+            code,
         }
     }
 
@@ -2198,6 +2223,8 @@ pub(crate) struct PromptThread<'a> {
     line: Option<u64>,
     is_outdated: bool,
     copilot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comments_left_out: Option<usize>,
     comments: Vec<PromptComment<'a>>,
     #[serde(skip_serializing_if = "String::is_empty")]
     code: String,
@@ -2211,6 +2238,17 @@ struct PromptComment<'a> {
     body: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     original_commit: Option<&'a CommitId>,
+}
+
+impl<'a> PromptComment<'a> {
+    fn of(comment: &'a ReviewComment) -> Self {
+        Self {
+            id: &comment.id,
+            author: comment.author.as_ref(),
+            body: &comment.body,
+            original_commit: comment.original_commit.as_ref(),
+        }
+    }
 }
 
 /// The end of `hunk`, the code a review thread is about: a hunk ends at the commented line, so
@@ -3892,7 +3930,8 @@ pub(crate) fn prompt(
         )
     };
     let threads: Vec<_> = threads.iter().map(|t| t.without_notices()).collect();
-    let threads: Vec<_> = threads.iter().map(ReviewThread::for_prompt).collect();
+    // Whole: nothing limits this prompt, and a request refers to the answers before it.
+    let threads: Vec<_> = threads.iter().map(|t| t.for_prompt(usize::MAX)).collect();
     let json = serde_json::to_string_pretty(&threads).expect("review threads serialize");
     let json = crate::redact::redact(&json).0;
     let mut content = crate::boundary::wrap("GitHub pull request review threads", &json);
@@ -4294,6 +4333,44 @@ mod tests {
         assert!(code.ends_with("\n+commented();"), "{code}");
         assert!(code.chars().count() <= MAX_CODE_CHARS);
         assert!(!code.contains("a1B2"), "{code}");
+    }
+
+    /// Issue #5216: a bot's long thread cut for the decline review keeps the bot's finding, the
+    /// person's request, the worker's reply and the last comment, though bots commented since.
+    #[test]
+    fn a_bots_thread_cut_for_a_prompt_keeps_the_request_and_the_reply_to_it() {
+        let long = "x".repeat(5000);
+        let declined = format!("Not changed: it can't.\n\n{REPLY_MARKER}");
+        let said = [
+            ("scanner", "It panics."),
+            ("scanner", long.as_str()),
+            ("ada", "Please fix it."),
+            ("scanner", long.as_str()),
+            ("worker", declined.as_str()),
+            ("scanner", long.as_str()),
+            ("scanner", "Scanned again."),
+        ];
+        let mut thread = sample::thread(&said, "+commented();");
+        for comment in &mut thread.comments {
+            let author = comment.author.as_mut().unwrap();
+            if author.login == "scanner" {
+                author.kind = "Bot".to_owned();
+            }
+        }
+        thread.adopted = Some(Adoption {
+            requests: vec!["C3".to_owned()],
+            unanswered: None,
+        });
+        let listed = |max| serde_json::to_value(thread.for_prompt(max)).unwrap();
+        let cut = listed(4000);
+        let kept: Vec<_> = (cut["comments"].as_array().unwrap().iter())
+            .map(|comment| comment["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, ["C1", "C3", "C5", "C7"]);
+        assert_eq!(cut["commentsLeftOut"], 3);
+        let whole = listed(usize::MAX);
+        assert_eq!(whole["comments"].as_array().unwrap().len(), said.len());
+        assert!(whole.get("commentsLeftOut").is_none(), "{whole}");
     }
 
     /// Issue #5216: once the reviewer looked at a head, whatever it said of the fix, the thread
