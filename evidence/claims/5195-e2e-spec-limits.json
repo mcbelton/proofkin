@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "E2E-SPEC-TESTS-PAST-REPORT-5195",
+      "area": "checks",
+      "claim": "A single browser test spec whose command exits with zero doesn't pass when a test after the 1,000 its report keeps failed (issue #5195), and the answer says how many tests came after those and how many of them failed. More tests that passed don't fail it.",
+      "tests": [
+        "lib::e2e::a_spec_with_a_failed_test_after_those_the_report_keeps_didnt_pass"
+      ]
+    },
+    {
+      "id": "E2E-SPEC-FLAKY-SCREENSHOTS-5195",
+      "area": "checks",
+      "claim": "The report and the answer on a single browser test spec have the screenshots of a flaky test's last failed attempt with those of the retry that passed (issue #5195).",
+      "tests": [
+        "lib::e2e::a_specs_answer_gives_the_screenshots_of_a_flaky_tests_failed_attempt"
+      ]
+    },
+    {
+      "id": "DRAFT-E2E-ATTEMPTS-KEPT-5195",
+      "area": "plans",
+      "claim": "A drafted step whose only check was an e2e taken out for its fallback squad keeps its attempts= when the plan conventions give it another check (issue #5195).",
+      "tests": [
+        "lib::plan_draft::a_step_the_conventions_check_keeps_its_attempts_when_its_e2e_goes"
+      ]
+    }
+  ]
+}

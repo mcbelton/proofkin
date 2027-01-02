@@ -8029,6 +8029,34 @@ async fn a_sandboxed_steps_instructions_point_to_the_checks_tool_for_tests_needi
     }
 }
 
+/// Issue #5195: the instructions of a step checked with `e2e` say how its model runs browser
+/// tests, before the note every model step ends with. Those of a step without that check, on
+/// the same folder, don't mention them.
+#[tokio::test]
+async fn only_a_step_checked_with_e2e_is_told_how_to_run_browser_tests() {
+    let text = "page @worker:app verify=e2e Look at the page
+code after page @worker:app verify=test Look at the code";
+    let (states, asked) = run_empty_attempts_with(text, false, |config| {
+        let checks = parse_checks(&[
+            format!("test={}", exists_check("README.md")),
+            format!("e2e={}", exists_check("README.md")),
+        ]);
+        config.shares.set_checks("app", checks.unwrap()).unwrap();
+    })
+    .await;
+    for id in ["page", "code"] {
+        assert!(
+            matches!(&states[id], StepState::Done { verified: true, .. }),
+            "{:?}",
+            states[id]
+        );
+    }
+    let told = "This task is checked with `e2e`";
+    assert!(asked[0].contains(told), "{}", asked[0]);
+    assert!(asked[0].ends_with(proofkin::plan::NOT_DONE_NOTE));
+    assert!(!asked[1].contains(told), "{}", asked[1]);
+}
+
 #[tokio::test]
 async fn an_empty_step_retries_and_fails_before_its_work_is_applied() {
     let (states, asked) = run_empty_attempts(EMPTY_WORK_WITH_REVIEW, false).await;

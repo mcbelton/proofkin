@@ -3022,8 +3022,10 @@ proofkin share add proofkin D:\src\proofkin --access full --worktrees `
 For a repository linked by `proofkin repo link`, the same `--check e2e="node scripts/e2e-changed.mjs"`
 does it; for a folder already shared, add the line `e2e=node scripts/e2e-changed.mjs` under
 **Settings > Shared folders and checks**. Checks run with the folder's `full` access, as the
-folder's own code does. Then ask the folder's steps for it yourself: `verify=test,e2e`. A plan's
-draft doesn't add it yet.
+folder's own code does. [A drafted plan](plans.md#drafting-a-plan-with-a-model) then asks for it
+in the steps that change `ui/` or `e2e/`; in a plan you write, ask for it yourself:
+`verify=test,e2e`. The plan check warns when a step changes `ui/` or `e2e/` and
+[no worker it can go to has the check](plans.md#plan-browser-tests).
 
 **What the worker needs.** Node.js 22.12 or later with `npm`, `git`, and the Rust toolchain that
 builds the test agent. The first run needs the network, to install the packages and download
@@ -3077,8 +3079,28 @@ would find no change there and choose no spec, so the step's result says that it
 each test's result, screenshots and trace as an `e2e` check's
 ([commands](commands.md#end-to-end-ux-tests-e2e)): open the run from **Runs**, and its
 **End-to-end tests** section lists failures first, with their screenshots. For now, a step's
-checks and a model's `run_check` keep only the end of the check's output, which has the failed
-assertions. `run_check` can't name one spec yet: `E2E_ONLY` is for a shell.
+checks, and a model's `run_check` of the whole check, keep only the end of the check's output,
+which has the failed assertions.
+
+**One spec, while the model works.** In a step with this check, a model with `full` access can
+run one spec by its file's name, before the check runs them all:
+`run_check` with `name: "e2e"` and `spec: "page-scroll.spec.mjs"`. The worker runs the check
+with `E2E_ONLY` set to that name, outside the model's sandbox, in a check slot, and counts it
+as one of the task's 10 runs. The name must be that of a file in `e2e/tests/` of the step's
+workspace; anything else is refused before it runs, and isn't counted. The answer says:
+
+- each failed test, with its error and the paths of its screenshots, trace and video under
+  `e2e/test-results/`, however large they are. They stay there until browser tests run in that
+  worktree again. A screenshot that a spec attached without a file is saved in `attached/` there;
+- or that no test failed and the setup did (*Setup failed on this machine, so no test ran*),
+  that the spec didn't load, that the run didn't finish, or that it failed without a report, so
+  whether tests ran isn't known, with the end of the output.
+
+A spec whose report has a failed test, or an error outside the tests, fails, also when the check
+exits with 0.
+
+A pass of one spec never counts as the check's: the worker still runs the check after the
+model.
 
 **Doctor.** `proofkin doctor` says whether the check can run on the machine: Node.js, the
 browser and the test agent's tools, with the Playwright version the lockfile asks for. It only

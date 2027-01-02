@@ -1,0 +1,15 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CHECK-E2E-5195",
+      "area": "plans",
+      "claim": "The plan check warns when a model step's text says it changes a file of ui/ or e2e/, or a folder there, and no worker that may take it can run its folder's e2e check (issue #5195), naming the file or folder, the step's folder and the workers, and how to add the check. It looks at the peer the step is pinned to, at its fallback squad's members while that peer isn't connected, or at its squad's members, leaving out those the step can't go to. One worker that can run the check is enough. A step that only reads those files, changes others or changes nothing gets no warning, and one that asks for e2e itself where the folder lacks it gets the error of a missing check instead.",
+      "tests": [
+        "lib::plan::checking::the_plan_check_warns_when_a_pinned_ui_steps_folder_has_no_e2e_check",
+        "lib::plan::checking::the_plan_check_warns_of_a_squads_ui_step_only_when_no_eligible_member_has_the_e2e_check",
+        "lib::plan::checking::the_plan_check_looks_for_the_e2e_check_in_the_fallback_squad_only_while_the_peer_is_away",
+        "lib::plan::checking::the_plan_check_warns_of_no_e2e_check_only_for_a_step_that_changes_the_ui"
+      ]
+    }
+  ]
+}

@@ -276,6 +276,18 @@ report after api,tests @helper Write a one-paragraph status report
   asks for such runs is checked against the squads of the steps it runs after. A member whose
   system isn't known yet might run it, so there is no warning until every member's is known.
   It's a warning: the plan runs, and `os=` doesn't change where a step runs.
+- <a id="plan-browser-tests"></a>**The plan check says when no worker runs a step's browser
+  tests.** A step whose text says it changes a file of `ui/` or `e2e/`, or a folder there
+  (`ui/app/`, `e2e/**`), gets a warning when none of the workers it can go to can run the folder's
+  [`e2e` check](commands.md#end-to-end-ux-tests-e2e): *it changes ui/app.css, but no worker it
+  can go to can run check e2e in folder 'app' (w1 and w2), so none runs its browser tests*. One
+  squad member that can run it is enough, unless placement skips it for its model list (empty, or
+  without the step's model or the member's default) or for its missing PowerShell 7 while another
+  member can take the step. A pinned step is judged by its peer, or by its
+  fallback squad while that peer isn't connected. The plan still runs. To have the tests run,
+  the folder's owner gives it full access and the check, then you add `e2e` to the step's
+  `verify=`. A step that already asks for `e2e` where the folder doesn't have it is refused, as
+  for any missing check.
 - **Work stays on managed machines.** A squad or `#any` step in the folder of a
   [work repository](work-repositories.md#what-makes-a-repository-a-work-repository), or
   one that carries Microsoft 365 content (`workiq=`, the results of a `@workiq` step, or work
@@ -2456,6 +2468,17 @@ by naming each one, and that the boss then leaves its pull request for you to me
 The drafter is told when a project or a repository
 [keeps merges or sign-offs with its owner](#keep-merges-and-sign-offs-with-the-owner), and the
 draft says so whatever the model wrote.
+Where a connected peer offers the [`e2e` check](commands.md#end-to-end-ux-tests-e2e), the
+drafter is told which folders have it, and each drafted step that changes files in `ui/` or
+`e2e/` gets `e2e` after its other checks in `verify=`. That happens only when a peer the step can
+go to (its peer, or a member of its squad) offers the check in the step's folder, with full
+access there, and can itself take the rest of the step: its other checks, its model and its
+machine. It never happens where it would cost the step its fallback squad: where a member other
+than the step's own peer could take the step now, but none could with `e2e`. An `e2e` the model
+wrote is taken out there too, unless the plan conventions ask for it. A step that only reads
+those files, or is told to change nothing, doesn't get it. The step's own instructions then say
+how its model runs the check before it finishes, and one spec of it where the worker's
+`run_check` can.
 
 The drafter is told what each target (each connected peer, `#any` and each squad) offers: the
 models its members let a step ask for, their defaults, the reasoning efforts they allow, the

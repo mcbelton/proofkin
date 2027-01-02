@@ -880,6 +880,10 @@ struct StepEdit {
     verify: Vec<String>,
     /// Its checks that run the whole suite, which its conventions leave to CI (#2835).
     drop: Vec<String>,
+    /// Whether `drop` goes from its `force=` options too.
+    drop_forced: bool,
+    /// Whether its `attempts=` goes: a step without checks can't have one.
+    drop_attempts: bool,
     replace_timeout: Option<u64>,
     options: Vec<String>,
 }
@@ -3133,6 +3137,18 @@ pub(crate) fn with_option(text: &str, step: &str, option: &str) -> Option<String
     Some(edited)
 }
 
+/// Step line `line` without `check` in its `verify=` and `force=` options, and without one this
+/// empties. Where `check` is the step's `only` one, its `attempts=` goes too.
+pub(crate) fn without_check(line: &str, check: &str, only: bool) -> String {
+    let edit = StepEdit {
+        drop: vec![check.to_owned()],
+        drop_forced: true,
+        drop_attempts: only,
+        ..StepEdit::default()
+    };
+    edit_line(line, &edit)
+}
+
 /// Replace an existing timeout and drop checks only in the options before what to do.
 fn edit_options(rest: &str, edit: &StepEdit) -> String {
     if edit.drop.is_empty() && edit.replace_timeout.is_none() {
@@ -3159,8 +3175,14 @@ fn edit_options(rest: &str, edit: &StepEdit) -> String {
             out += &format!("timeout={}", timeout_text(secs));
             copied = end;
         }
+        if edit.drop_attempts && word.starts_with("attempts=") {
+            out += &rest[copied..start];
+            out.truncate(out.trim_end().len());
+            copied = end;
+        }
         if !edit.drop.is_empty()
-            && let Some(checks) = word.strip_prefix("verify=")
+            && let Some((key @ ("verify" | "force"), checks)) = word.split_once('=')
+            && (key == "verify" || edit.drop_forced)
         {
             let kept: Vec<&str> = checks
                 .split(',')
@@ -3171,7 +3193,7 @@ fn edit_options(rest: &str, edit: &StepEdit) -> String {
             if kept.is_empty() {
                 out.truncate(out.trim_end().len());
             } else {
-                out += &format!("verify={}", kept.join(","));
+                out += &format!("{key}={}", kept.join(","));
             }
             copied = end;
         }

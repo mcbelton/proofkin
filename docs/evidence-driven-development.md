@@ -646,7 +646,8 @@ review @alice:app verify=test Check the change:
   included, normally up to 30 minutes each. The Rust claims check and `changed` give builds
   and tests [separate limits](check-time.md#the-claims-checks-build-and-tests). At `full` access it also runs check
   `changed` on the workspace as it is now and up to 20 tests the model names, for tests that
-  need the loopback the sandbox blocks (see [the shell sandbox](security-model.md#the-shell-sandbox-full)); a
+  need the loopback the sandbox blocks (see [the shell sandbox](security-model.md#the-shell-sandbox-full)),
+  or [one browser spec](web-ui.md#giving-a-worker-the-ux-check) of an `e2e` check; a
   CI fix gets the tool too, with its round's checks and named tests (a CI fix of the claims,
   with checks `changed` and `claims gate`). The tool's `changed` selects the same tests as the
   runtime's, and its result names any test it couldn't run, saying it ran a subset, so a pass

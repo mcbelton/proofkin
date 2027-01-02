@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-E2E-FALLBACK-5195",
+      "area": "plans",
+      "claim": "When the drafter asks whether a step's fallback squad can take the step with e2e, the step's own peer doesn't count, though it is in the squad too (issue #5195). The drafting model is told to leave e2e out of verify=, and one it writes all the same is taken out of a step whose fallback squad could take the step without it, but not with it, also while the step's peer is away; it stays where the squad can take the step with it.",
+      "tests": [
+        "lib::plan_draft::a_steps_own_peer_isnt_its_fallback_when_a_draft_adds_e2e",
+        "lib::plan_draft::an_e2e_the_model_wrote_never_costs_a_step_its_fallback_squad"
+      ]
+    },
+    {
+      "id": "E2E-SPEC-REPORT-FAILS-5195",
+      "area": "checks",
+      "claim": "A browser spec run by name with run_check fails when its report has a failed test or an error outside the tests, even when the check exits with 0 (issue #5195). Shown with a stand-in for the script.",
+      "tests": [
+        "checks_tool::a_browser_spec_whose_report_has_a_failure_or_an_error_fails_though_it_exits_with_zero"
+      ]
+    },
+    {
+      "id": "E2E-SPEC-LARGE-FILES-5195",
+      "area": "checks",
+      "claim": "The answer on a browser spec run by name gives the path of each failed test's screenshot and trace that Playwright saved in the workspace, also of one too large for the report by itself or with those before it, whose contents the report leaves out (issue #5195).",
+      "tests": [
+        "lib::e2e::a_specs_answer_gives_the_paths_of_attachments_too_large_for_the_report"
+      ]
+    }
+  ]
+}

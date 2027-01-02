@@ -5,8 +5,13 @@
 //! Also what a draft says when a project or a repository keeps its merges or its sign-offs with
 //! its owner (#4620): [`with_owner_keeps`] writes it, whatever the model wrote, and
 //! [`owner_keeps_section`] tells the model.
+//!
+//! And that a step which changes the web UI or its browser tests is checked with `e2e`, where a
+//! peer it can go to offers that check (#5195): [`with_e2e`] writes it, [`without_costly_e2e`]
+//! takes out one the model wrote that would leave a step's squad, or its fallback squad, unable
+//! to take it, and [`e2e_section`] tells the model.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -14,10 +19,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{Available, TRY_LIMIT, provider_for, tidy};
-use crate::llm::Provider;
+use crate::agent::PeerInfo;
+use crate::e2e::CHECK as E2E;
+use crate::llm::{Access, Provider};
 use crate::models::{ModelChoice, check_effort, check_name, choice, fit_effort};
 use crate::owner_keeps::Settings;
-use crate::plan::{Plan, step_text_at};
+use crate::plan::conventions::without_check;
+use crate::plan::{Plan, Step, Target, browser_files_changed, preflight_placed, step_text_at};
 use crate::profile::Profile;
 use crate::project::StepRepo;
 
@@ -201,6 +209,272 @@ fn with_merge_owner(line: &str) -> String {
         (false, Some(_)) => format!("{options}merge=owner {text}"),
         (false, None) => format!("{} merge=owner", options.trim_end()),
     }
+}
+
+/// Drafted plan `text` with check `e2e` after the other checks of each model step whose text
+/// says it changes files in `ui/` or `e2e/` (#5195, [`browser_files_changed`]), where the plan
+/// check still finds a connected peer for the step with it: one that shares the step's folder
+/// with that check and full access there, and can run the rest of the step, on a machine and a
+/// model the step may have ([`preflight_placed`]). A step keeps its fallback squad: one that
+/// could take the step now without the step's own peer, but not with `e2e`
+/// ([`fallback_takes`]), leaves the step as it is.
+pub(super) fn with_e2e(text: &str, available: &Available) -> String {
+    let plan = Plan::parse_lines(text).0;
+    let changing: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(|step| browser_files_changed(step).is_some())
+        .map(|step| step.id.as_str())
+        .collect();
+    if changing.is_empty() {
+        return text.to_owned();
+    }
+    let add = |step: &mut Step| step.checks.push(E2E.to_owned());
+    let there = takes(&plan, &changing, available, &available.peers, &add);
+    let fallback_now = fallback_takes(&plan, &changing, available, &|_| {});
+    let fallback_with = fallback_takes(&plan, &changing, available, &add);
+    let taken: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(|step| {
+            let id = step.id.as_str();
+            // The plan check only warns of some peers that aren't connected, whose checks
+            // aren't known.
+            let connected = match &step.target {
+                Target::Peer(name) => available.peers.iter().any(|peer| &peer.name == name),
+                Target::Squad(_) => true,
+                Target::Workiq => false,
+            };
+            if connected {
+                let loses = fallback_now.contains(id) && !fallback_with.contains(id);
+                there.contains(id) && (step.fallback.is_none() || !loses)
+            } else {
+                step.fallback.is_some() && fallback_with.contains(id)
+            }
+        })
+        .map(|step| step.id.as_str())
+        .collect();
+    with_lines(text, &taken, |line| with_check(line, E2E))
+}
+
+/// Drafted plan `text` as `conventions` makes it, without the `e2e` the model wrote on a step
+/// that could be taken without that check, but not with it (#5195): by its fallback squad
+/// ([`fallback_takes`]), or by its own squad where it has no fallback. What the step needs is
+/// known only once the conventions are applied, which can add checks and move it to a squad, and
+/// an `e2e` they ask for stays. They apply only to a plan that parses: a step left without
+/// checks loses its `attempts=` too, and has it again once they give it others.
+pub(super) fn without_costly_e2e(
+    text: &str,
+    available: &Available,
+    conventions: &dyn Fn(&str) -> String,
+) -> String {
+    let plan = Plan::parse_lines(text).0;
+    let has_e2e = |step: &&Step| step.checks.iter().any(|check| check == E2E);
+    let checked: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(has_e2e)
+        .map(|step| step.id.as_str())
+        .collect();
+    let written = conventions(text);
+    if checked.is_empty() {
+        return written;
+    }
+    let only: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(|step| step.checks.iter().all(|check| check == E2E))
+        .map(|step| step.id.as_str())
+        .collect();
+    let without = |ids: &BTreeSet<&str>| {
+        let written = conventions(&with_lines(text, ids, |line| {
+            let id = line.split_whitespace().next().unwrap_or_default();
+            without_check(line, E2E, only.contains(id))
+        }));
+        with_attempts_of(&plan, &written)
+    };
+    let taken = |plan: &Plan| {
+        let in_squad = |id: &&str| {
+            plan.steps.iter().any(|step| {
+                step.id == *id && step.fallback.is_none() && matches!(step.target, Target::Squad(_))
+            })
+        };
+        let squads: BTreeSet<&str> = checked.iter().copied().filter(in_squad).collect();
+        let mut taken = takes(plan, &squads, available, &available.peers, &|_| {});
+        taken.extend(fallback_takes(plan, &checked, available, &|_| {}));
+        taken
+    };
+    let plain = Plan::parse_lines(&without(&checked)).0;
+    let with = taken(&Plan::parse_lines(&written).0);
+    let mut costly = taken(&plain);
+    costly.retain(|id| {
+        let asked = plain
+            .steps
+            .iter()
+            .filter(has_e2e)
+            .any(|step| step.id == *id);
+        !asked && !with.contains(id)
+    });
+    if costly.is_empty() {
+        written
+    } else {
+        without(&costly)
+    }
+}
+
+/// Plan `text` with the `attempts=` of `plan` on its steps that have checks but lost it.
+fn with_attempts_of(plan: &Plan, text: &str) -> String {
+    let had: BTreeMap<&str, u32> = plan
+        .steps
+        .iter()
+        .filter_map(|step| Some((step.id.as_str(), step.attempts?)))
+        .collect();
+    let now = Plan::parse_lines(text).0;
+    let lost: BTreeSet<&str> = now
+        .steps
+        .iter()
+        .filter(|step| !step.checks.is_empty() && step.attempts.is_none())
+        .map(|step| step.id.as_str())
+        .filter(|id| had.contains_key(id))
+        .collect();
+    with_lines(text, &lost, |line| {
+        let id = line.split_whitespace().next().unwrap_or_default();
+        with_option(line, &format!("attempts={}", had[id]))
+    })
+}
+
+/// The steps `ids` of `plan` that the plan check finds no error in, and one of `peers` that can
+/// take, once each is as `edit` makes it.
+fn takes<'a>(
+    plan: &Plan,
+    ids: &BTreeSet<&'a str>,
+    available: &Available,
+    peers: &[PeerInfo],
+    edit: &dyn Fn(&mut Step),
+) -> BTreeSet<&'a str> {
+    let mut tried = plan.clone();
+    let edited = tried.steps.iter_mut();
+    edited
+        .filter(|step| ids.contains(step.id.as_str()))
+        .for_each(edit);
+    let (problems, placed) = preflight_placed(
+        &tried,
+        peers,
+        &available.squads,
+        &available.knowledge,
+        &available.skills,
+        &available.recipients,
+    );
+    let refused: BTreeSet<String> = problems
+        .into_iter()
+        .filter(|problem| problem.error)
+        .filter_map(|problem| problem.step)
+        .collect();
+    let kept = ids.iter().copied();
+    kept.filter(|id| placed.contains(*id) && !refused.contains(*id))
+        .collect()
+}
+
+/// The steps `ids` of `plan` that their fallback squad can take once each is as `edit` makes it.
+/// A step goes there when its own peer can't run it, so that peer doesn't count, though it may
+/// be in the squad too.
+fn fallback_takes<'a>(
+    plan: &Plan,
+    ids: &BTreeSet<&'a str>,
+    available: &Available,
+    edit: &dyn Fn(&mut Step),
+) -> BTreeSet<&'a str> {
+    let mut pinned: BTreeMap<&str, BTreeSet<&'a str>> = BTreeMap::new();
+    for step in &plan.steps {
+        if let Target::Peer(peer) = &step.target
+            && step.fallback.is_some()
+            && let Some(id) = ids.get(step.id.as_str())
+        {
+            pinned.entry(peer).or_default().insert(*id);
+        }
+    }
+    let mut taken = BTreeSet::new();
+    for (own, ids) in pinned {
+        let peers = available.peers.iter().filter(|peer| peer.name != own);
+        let others: Vec<PeerInfo> = peers.cloned().collect();
+        taken.extend(takes(plan, &ids, available, &others, &|step| {
+            if let Some(fallback) = step.fallback.take() {
+                step.target = Target::Squad(fallback.squad);
+            }
+            edit(step);
+        }));
+    }
+    taken
+}
+
+/// Plan `text` with the lines of its steps `ids` as `edit` makes them.
+fn with_lines(text: &str, ids: &BTreeSet<&str>, edit: impl Fn(&str) -> String) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+    for (at, _) in tidy::blocks(&lines) {
+        let line = lines[at];
+        if ids.contains(line.split_whitespace().next().unwrap_or_default()) {
+            out[at] = edit(line);
+        }
+    }
+    tidy::rejoined(out.into_iter().map(Some), text)
+}
+
+/// Model step line `line` with `check` after the checks of its last `verify=`, or in one of its
+/// own before its text.
+fn with_check(line: &str, check: &str) -> String {
+    let text_at = step_text_at(line);
+    let (options, text) = line.split_at(text_at.unwrap_or(line.len()));
+    let words: Vec<&str> = options.split_inclusive(char::is_whitespace).collect();
+    if let Some(last) = words.iter().rposition(|word| word.starts_with("verify=")) {
+        let checks = words[last].trim_end();
+        let space = &words[last][checks.len()..];
+        return format!(
+            "{}{},{check}{space}{}{text}",
+            words[..last].concat(),
+            checks.trim_end_matches(','),
+            words[last + 1..].concat()
+        );
+    }
+    with_option(line, &format!("verify={check}"))
+}
+
+/// Step line `line` with `option` after its others.
+fn with_option(line: &str, option: &str) -> String {
+    match step_text_at(line) {
+        Some(at) => format!("{}{option} {}", &line[..at], &line[at..]),
+        None => format!("{} {option}", line.trim_end()),
+    }
+}
+
+/// What the drafting model is told of check `e2e` (#5195), naming the connected peers' folders
+/// that offer it and let their checks run. Empty when none does.
+pub(super) fn e2e_section(available: &Available) -> String {
+    let mut folders: Vec<String> = Vec::new();
+    for peer in available.peers.iter() {
+        for share in &peer.shares {
+            let offers = share.access >= Access::Full && share.checks.iter().any(|c| c == E2E);
+            let named = crate::profile::name_ok(&peer.name) && crate::profile::name_ok(&share.name);
+            if offers && named {
+                folders.push(format!("`@{}:{}`", peer.name, share.name));
+            }
+        }
+    }
+    if folders.is_empty() {
+        return String::new();
+    }
+    format!(
+        "## Browser tests\n\nCheck `e2e` runs a folder's browser tests on the worker, outside \
+         the sandbox of the step's model, where no browser test can run. These offer it: {}. \
+         Leave `e2e` out of `verify=`: Proofkin adds it after the other checks of each model \
+         step whose text says it changes files in `ui/` or `e2e/`, where a peer the step can go \
+         to offers it and the step's fallback squad can still take the step. So name the files \
+         there that a step changes. The step's model can run the check with its `run_check` tool \
+         before it finishes, and a single spec \
+         where that tool takes one, so name the spec file a step adds or edits \
+         (`e2e/tests/NAME.spec.mjs`), and never tell a step to run Playwright in its shell.\n\n",
+        folders.join(", ")
+    )
 }
 
 /// What the drafting model is told of the settings that keep merges and sign-offs with the
