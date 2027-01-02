@@ -57,7 +57,7 @@ impl Tool {
     }
 
     /// Its program on PATH.
-    fn program(self) -> &'static str {
+    pub fn program(self) -> &'static str {
         match self {
             Self::Node => "node",
             Self::Npm => "npm",
