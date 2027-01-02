@@ -13,6 +13,7 @@
 //   PROOFKIN_STRICT_LOAD_BUDGET set, as CI's `latency` job runs it alone in a release build; in
 //   the suite, among other tests, at most 50 ms (#3184's long-task limit), which still catches a
 //   progress event that draws the whole list again;
+// - Tasks drawn whole keeps every card that says the same, and all in it (#5173);
 // - Show more draws the group's next page.
 "use strict";
 const assert = require("node:assert/strict");
@@ -263,6 +264,14 @@ function running(t, text) {
     assert.equal(document.activeElement, focus, "the focus stays where it was");
     assert.equal($("#task-list").scrollTop, 120, "and the list keeps its scroll");
   }
+  // Drawn whole, the cards say the same: each stays the same element, with all in it (#5173).
+  const whole = [cards(), elementsOf($("#task-list"))];
+  context.renderTasks();
+  assert.deepEqual([...cards().keys()], [...whole[0].keys()]);
+  for (const [k, node] of whole[0]) assert.equal(cards().get(k), node, `card ${k} stays as Tasks is drawn whole`);
+  const still = elementsOf($("#task-list"));
+  assert.ok(still.length === whole[1].length && still.every((n, i) => n === whole[1][i]), "and every element in it");
+  assert.equal(document.activeElement, focus, "the focus stays where it was");
   times.sort((a, b) => a - b);
   const median = times[Math.floor(times.length / 2)];
   assert.ok(median <= MAX_DRAW_MS, `a progress event drawn in at most ${MAX_DRAW_MS} ms${STRICT ? "" : " (the suite's ceiling)"}, `

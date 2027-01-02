@@ -10,7 +10,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-const { loadApp } = require("./app-loader.cjs");
+const { loadApp, slice } = require("./app-loader.cjs");
 const { Collection } = require("./collections-fake.cjs");
 const { Element, Node, document, body, mount } = require("./fake-page.cjs");
 
@@ -43,6 +43,8 @@ let logFails = null;
 // A collection read with readKept alone: each read waits for the next gate given, if any.
 const kept = new Collection("kept", "items", [{ id: "k1", name: "One" }]);
 const keptGates = [];
+// The page's state (#5173), its tasks the collection's items.
+const states = new Collection("state", "tasks", [], {}, [], (items) => ({ tasks: items }));
 async function fetch(url, options = {}) {
   const asked = String(url);
   const headers = options.headers ?? {};
@@ -60,6 +62,8 @@ async function fetch(url, options = {}) {
   } else if (route === "/api/standin/queue") {
     answer = queue.answer(asked, headers);
     if (queueGate) await queueGate;
+  } else if (route === "/api/state") {
+    answer = states.answer(asked, headers);
   } else if (route === "/api/kept") {
     answer = kept.answer(asked, headers);
     const gate = keptGates.shift();
@@ -116,6 +120,185 @@ const settle = async () => {
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const ids = (list) => plain(list.map((item) => item.id));
 const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` If-None-Match: ${r.match}` : ""}`);
+
+/// The page's state (#5173): a notice, with the parts it names or an older boss's without, reads
+/// the state, and only what changed in it is drawn: Tasks by the ids that changed.
+async function stateCases() {
+  vm.runInContext(slice("// ---------- live updates ----------", "// ---------- wiring ----------"), sandbox);
+  const drawn = [];
+  const asked = [];
+  const draws = (name) => () => { drawn.push(name); };
+  for (const name of ["renderMe", "renderFeed", "renderApprovals", "renderSquads", "renderProjects", "renderPlansDialog",
+    "renderMeAvatar", "renderWorkers", "renderTaskOptions", "redrawChats", "onFactoryApprovals", "onIdeasEvent"]) sandbox[name] = draws(name);
+  for (const name of ["liveAudit", "liveRuns", "liveOps", "loadSchedules", "readSettings", "loadWorkers", "loadChats", "loadChatMemory", "liveScheduleSettings"]) {
+    sandbox[name] = async () => { asked.push(name); };
+  }
+  Object.assign(sandbox, {
+    state: { ignored: [], tasks: [], peers: [], feed: [] }, checkUiUpdate: () => false, renderPlanDraftModels: () => {},
+    syncAskTurns: () => {}, renderLive: () => {}, flushRedraws: () => [],
+    requestRedraw: (pane, { rows = false, ids = null } = {}) => {
+      drawn.push(pane === "tasks" ? `tasks ${rows ? [...ids ?? ["?"]].join(",") : "whole"}` : pane);
+    },
+  });
+  const t = (id, text) => ({ id, status: "running", progress: { text } });
+  Object.assign(states.own, {
+    seq: 1, me: { name: "boss" }, peers: [{ id: "p1", name: "w1" }], trusted: [], squads: [], ignored: [], approvals: [],
+    feed: [{ id: 1, text: "Hello" }], feed_page: { next: null }, releases: [], counts: { needs_you: 0, inbox: {} },
+  });
+  states.set([t(1, "a"), t(2, "a")]);
+  await sandbox.loadState();
+  assert.ok(drawn.includes("tasks whole") && drawn.includes("renderFeed"), "the first state draws everything");
+  const event = async (parts, own, items = states.items) => {
+    drawn.length = 0;
+    asked.length = 0;
+    Object.assign(states.own, own);
+    const { changes, ...msg } = states.set(items);
+    sandbox.applyEvent({ ...msg, changes, ...(parts ? { parts } : {}) });
+    await settle();
+    return [...new Set(drawn)].sort();
+  };
+  // All that shows the peers, as their own event draws it.
+  const peersDraw = ["peers", "redrawChats", "renderMeAvatar", "renderPlansDialog", "renderProjects", "renderSquads", "renderWorkers"];
+  // The peers' cards say this agent's name and machine; drawn, they draw the composer's choices.
+  const meDraws = ["peers", "redrawChats", "renderMe"];
+  const problems = [];
+  const check = (got, want, what) => {
+    if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`${what}: ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+  };
+  check(await event(null, {}), [], "an older boss's notice that changed nothing draws");
+  check(asked.length > 0, true, "and it reads all the page shows, as before");
+  check(await event(null, { approvals: [{ id: 9 }], counts: { needs_you: 1, inbox: {} } }), ["renderApprovals"], "an older boss's notice of a new approval draws");
+  check(plain(sandbox.state.approvals), [{ id: 9 }], "and the page has it");
+  check(await event(["peers"], { peers: [{ id: "p1", name: "w1", load: 1 }] }),
+    [...peersDraw].sort(), "a notice that names the peers draws");
+  check(asked, [], "and reads nothing else");
+  check(await event(["peers"], { peers: [{ id: "p1", name: "w1", load: 1, queue: { ranked: true, tasks: [{ place: 2 }] } }] }),
+    [...peersDraw, "tasks ?"].sort(), "a peer's queue, which some steps' cards say, draws");
+  check(await event(["me"], { me: { name: "boss", paused: true } }), meDraws, "a notice that names this agent draws");
+  check(await event(["approvals"], { approvals: [{ id: 9 }, { id: 10 }], counts: { needs_you: 2, inbox: {} } }), ["onFactoryApprovals", "onIdeasEvent", "renderApprovals"],
+    "a notice that names the approvals draws");
+  check(await event(["releases"], { releases: [{ folder: "app" }] }), ["needs-you"], "a notice that names the releases draws");
+  const first = sandbox.state.tasks[0];
+  check(await event([], {}, [t(1, "a"), t(2, "b"), t(3, "a")]), ["peers", "tasks 2,3"], "a notice of tasks, which the peers' cards say too, draws");
+  check(sandbox.state.tasks[0] === first, true, "a task that says the same stays the same object");
+  check(await event(["me"], { me: { name: "boss" } }, [t(1, "a"), t(3, "a")]), [...meDraws, "tasks 2"], "a part and a task that went, together, draw");
+  check(await event(["run_links"], { run_links: [{ id: "r1" }] }), ["tasks whole"], "what every card may show changed: draws");
+  check(asked, ["liveRuns"], "and reads the runs it is of");
+  check(await event(["run_links"], {}), [], "a notice of a part that says the same draws");
+  check(await event(["peers"], { peer_names: { w1: "Ann" } }),
+    [...peersDraw, "renderFeed", "tasks whole"].sort(), "a peer renamed draws");
+  // The feed's cursor alone: none earlier any more, then again. What the page read earlier stays.
+  const item = (id, more = {}) => ({ id, text: `Item ${id}`, ...more });
+  const page = (next, items, own = {}) => event(["feed", "feed_page"], { feed: items, feed_page: { next }, ...own });
+  const has = (feedNext, items) => Object.assign(sandbox.state, { feed: items, feedNext });
+  const feed = () => [ids(sandbox.state.feed), sandbox.state.feedNext];
+  check(await page(null, [item(4), item(5)]), ["renderFeed"], "new items draw");
+  check(await page("c4", [item(4), item(5)]), ["renderFeed"], "a cursor to earlier items draws");
+  check(feed(), [[4, 5], "c4"], "and the feed has it");
+  check(await page(null, [item(4), item(5)]), ["renderFeed"], "a cursor that went draws");
+  check(feed(), [[4, 5], null], "and the feed has none");
+  check(await page("c4", [item(4), item(5)]), ["renderFeed"], "a cursor that is back draws");
+  check(feed(), [[4, 5], "c4"], "and the feed has it again");
+  has("c3", [item(3), item(4), item(5)]);
+  check(await page("c4b", [item(4), item(5)]), [], "the newest page's cursor moving on, with more than it read, draws");
+  check(feed(), [[3, 4, 5], "c3"], "and the page keeps the earlier item and its own cursor");
+  check(await page(null, [item(3), item(4), item(5)]), ["renderFeed"], "with earlier items read, a cursor that went draws");
+  check(feed(), [[3, 4, 5], null], "and the earlier item the agent still has stays");
+  check(await page("c4", [item(4), item(5)]), [], "with the whole feed read, a cursor that is back draws");
+  check(feed(), [[3, 4, 5], null], "and nothing is before what the page has");
+  // Items the agent dropped go, and those before its newest page stay.
+  const refused = item(2, { peer: "p9" });
+  has("c1", [item(1), refused, item(3), item(4), item(5), item(6)]);
+  check(await page("c3", [item(3), item(5), item(6)]), ["renderFeed"], "an item gone from the newest page draws");
+  check(feed(), [[1, 2, 3, 5, 6], "c1"], "and only it goes");
+  await page("c3", [item(3), item(5), item(6)], { ignored: ["p9"] });
+  check(feed(), [[1, 3, 5, 6], "c1"], "a refusal of a peer now ignored goes from the earlier items");
+  check(await page(null, [item(3), item(5)], { ignored: [] }).then((d) => d.includes("renderFeed")), true, "items gone from the whole feed draw");
+  check(feed(), [[3, 5], null], "and all that it hasn't go");
+  // Paused, a deletion and the cursor wait for Resume, the deletion counted.
+  sandbox.live().paused = true;
+  check(await page("c5", [item(5)]), [], "paused, a cursor that is back, with the whole feed read, draws");
+  check(sandbox.liveWaiting("feed"), 0, "and there is nothing to wait for");
+  check(await page(null, [item(5)]), [], "paused, an item gone draws");
+  check([feed(), sandbox.liveWaiting("feed")], [[[3, 5], null], 1], "and it waits");
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  check([drawn, feed()], [["renderFeed"], [[5], null]], "on Resume it draws, and the item goes");
+  sandbox.live().paused = true;
+  check(await page("c5", [item(5)]), [], "paused, a cursor draws");
+  check(feed(), [[5], null], "and it waits");
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  check([drawn, feed()], [["renderFeed"], [[5], "c5"]], "on Resume the feed has it");
+  // Paused, items that came and went in one state all count, but for the earlier ones before its page.
+  const waiting = async (had, next, items) => {
+    has(null, had.map((id) => item(id)));
+    sandbox.live().paused = true;
+    await page(next, items.map((id) => item(id)));
+    const count = sandbox.liveWaiting("feed");
+    sandbox.live().paused = false;
+    sandbox.liveRelease();
+    return [count, ids(sandbox.state.feed)];
+  };
+  check(await waiting([4, 5], null, [5, 6]), [2, [5, 6]], "an item gone from the whole feed and a new one wait as");
+  check(await waiting([3, 4, 5, 6], "c4", [4, 6, 7]), [2, [4, 6, 7]], "with an earlier item read, one gone from the newest page and a new one wait as");
+  check(await waiting([3, 4], "c7", [7, 8]), [2, [7, 8]], "a newest page past all the page has waits as");
+  check(await waiting([4, 5, 6], "c3", [3, 6, 7]), [4, [3, 6, 7]], "two items gone, a new one and an earlier one in their place wait as");
+  check(await waiting([3, 5, 4], "c4", [4, 6]), [1, [4, 6]], "with an earlier item read whose id is higher than the newest page's first, a new one waits as");
+  // Two notices at once, each with its own part: one draw of the tasks that changed, the latest of both.
+  drawn.length = 0;
+  Object.assign(states.own, { releases: [{ folder: "web" }] });
+  const one = { ...states.set([t(1, "b"), t(3, "a")]), parts: ["releases"] };
+  Object.assign(states.own, { me: { name: "boss", standby: true } });
+  const two = { ...states.set([t(1, "b"), t(3, "c")]), parts: ["me"] };
+  sandbox.applyEvent(one);
+  sandbox.applyEvent(two);
+  await settle();
+  check([...drawn].sort(), ["needs-you", ...meDraws, "tasks 1,3"].sort(), "two notices at once draw");
+  check(plain(sandbox.state.tasks.map((x) => x.progress.text)), ["b", "c"], "and the page has the latest of both");
+  // Paused, the run lists wait for Resume, which reads them.
+  sandbox.live().paused = true;
+  check(await event(["saved_runs"], { saved_runs: ["r2"] }), [], "paused, a notice that names the runs draws");
+  check([asked, sandbox.live().held.map((h) => h.part)], [[], ["runs"]], "and it waits");
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  check(asked, ["liveRuns"], "on Resume the runs are read");
+  // Paused, the peers' cards keep the steps they say until Resume brings the tasks.
+  sandbox.live().paused = true;
+  check(await event([], {}, [t(1, "b")]), [], "paused, a task that went draws");
+  drawn.length = 0;
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  check([...drawn].sort(), ["peers", "tasks ?"], "on Resume the tasks and the peers' cards draw");
+  // Get started, while it shows, says whether a linked repository has CI and whether there is a project.
+  const feedList = document.createElement("div");
+  feedList.setAttribute("id", "feed");
+  const start = document.createElement("section");
+  start.setAttribute("class", "get-started");
+  feedList.append(start);
+  body.append(feedList);
+  const noCi = (more = {}) => ({ me: { name: "boss", shares: [{ name: "app", no_ci: true, pull_requests: true, ...more }] } });
+  const drawsStart = async (...args) => (await event(...args)).includes("renderFeed");
+  check(await drawsStart(["me"], noCi()), true, "a linked repository without CI draws Get started");
+  check(await drawsStart(["me"], { me: { ...states.own.me, paused: true } }), false, "what it doesn't say of this agent draws it");
+  check(await drawsStart(["projects"], { projects: [{ name: "shop", repos: [] }] }), true, "the first project draws it");
+  sandbox.live().paused = true;
+  check(await drawsStart(["me"], noCi({ merge_without_ci: true })), true, "paused, merging on checks draws it");
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  drawn.length = 0;
+  sandbox.applyEvent({ type: "me", me: noCi().me });
+  check([...drawn].sort(), [...meDraws, "renderFeed"].sort(), "this agent's own event, the composer's choices only with the peers, draws");
+  await event(["me"], noCi());
+  feedList.remove();
+  check(await drawsStart(["me"], { me: { name: "boss" } }), false, "once it doesn't show, it draws the feed");
+  // A read of everything still under way when a notice names its parts: the rest is read all the same.
+  const whole = sandbox.loadState();
+  await event(["me"],   { me: { name: "boss" } });
+  await whole;
+  check(asked.includes("liveRuns"), true, "a named read in place of a whole one reads the rest");
+  assert.equal(problems.join("\n"), "", "what a state notice draws");
+}
 
 (async () => {
   // The first read is whole: no since, no If-None-Match. The page keeps the endpoint's own
@@ -285,6 +468,7 @@ const sent = (from) => requests.slice(from).map((r) => `${r.path}${r.match ? ` I
   assert.deepEqual(ids((await d).items), ["k1", "k2"], "the item added and removed is gone");
   assert.deepEqual([keptNow().version, ids(keptNow().answer.items)], [kept.version, ["k1", "k2"]]);
 
+  await stateCases();
   console.log("ok: the stand-in's collections update on their events, with since, If-None-Match and 304s");
 })().catch((err) => {
   console.error(err);

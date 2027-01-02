@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "UI-STATE-PARTS-5173",
+      "area": "web UI",
+      "claim": "When the page state changes without a live event, the boss's notice names exactly the parts beside the tasks whose shown content changed, lists only the tasks that changed, and isn't sent when nothing shown changed.",
+      "tests": [
+        "lib::ui::live::the_state_notice_names_each_changed_part_and_only_shown_changes_send_one",
+        "lib::ui::live::a_change_without_an_event_sends_its_part_to_the_open_pages"
+      ]
+    }
+  ]
+}

@@ -60,6 +60,7 @@ async function page({ message = "", composer = "", fields = [], dialogOpen = fal
     },
     renderMe: () => seen.renders++,
     renderPlanDraftModels: noop, renderPeers: noop, renderFeed: noop, renderTasks: noop,
+    renderTaskOptions: noop, redrawChats: noop,
     // The chat's Ask conversation and kept conversations (tests/chat_conversations.test.cjs and
     // tests/chat_workiq.test.cjs), the private chat and the skills aren't on this page.
     syncAskTurns: noop, loadChats: noop, loadChatSettings: noop, catchUpPrivateChat: noop, loadSkills: async () => {},
@@ -132,7 +133,8 @@ async function sameVersion() {
     await tab.reopen(loaded);
     assert.equal(tab.seen.reloads, 0);
     assert.equal(tab.banner.hidden, true);
-    assert.equal(tab.seen.renders, 2, "a same-version restart still refreshes the state");
+    assert.deepEqual(tab.seen.calls, ["no-store", "no-store"], "a same-version restart still reads the state");
+    assert.equal(tab.seen.renders, 1, "what it says the same isn't drawn again (#5173)");
     assert.equal(tab.chatInput.value, message);
   }
 
