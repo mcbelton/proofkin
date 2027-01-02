@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-CONDITIONAL-OWNERS-5003",
+      "area": "pull-requests",
+      "claim": "The changed check gives an integration test file only to targets whose declarations load it. A cfg added by cfg_attr that is off disables a declaration, and one inside an inline module disables all of that module. When only cfgs it can't evaluate decide which targets load the file, it tries each of those targets until one's test harness lists the test, so a failing test behind a disabled feature in one target still runs in another.",
+      "tests": [
+        "lib::pulls::ci::unrelated::an_unknown_cfg_keeps_each_way_to_load_a_file_unless_one_is_certain",
+        "lib::changed_tests::a_cfg_that_cfg_attr_adds_disables_an_owner",
+        "lib::changed_tests::an_inner_cfg_disables_its_whole_inline_module_and_not_the_next",
+        "lib::changed_tests::a_failing_test_behind_a_disabled_feature_in_one_target_runs_in_another",
+        "lib::changed_tests::the_changed_check_picks_the_tests_a_change_adds_or_edits_and_a_source_files_units"
+      ]
+    },
+    {
+      "id": "CHANGED-LEFT-TO-CI-WARNING-5003",
+      "area": "pull-requests",
+      "claim": "When changed leaves its tests to the pull request's CI, the step's signed record and its card still name the changed files whose tests no Cargo target is known to hold, beside the left to CI status and never as a pass.",
+      "tests": [
+        "lib::changed_tests::a_selection_left_to_ci_still_names_the_orphan_file_beside_it",
+        "lib::agent::tasks::a_changed_check_left_to_ci_keeps_its_unmapped_warning_in_the_signed_record",
+        "lib::ui::plan_view::the_signed_changed_result_keeps_unmapped_tests_on_the_card",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round",
+        "ui::a_plan_graph_card_shows_checks_not_affected_apart_and_forced_checks_as_passed_or_failed"
+      ]
+    }
+  ]
+}

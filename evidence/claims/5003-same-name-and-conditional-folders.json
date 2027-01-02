@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "CHANGED-SAME-NAME-5003",
+      "area": "pull-requests",
+      "claim": "When only cfgs the changed check can't evaluate decide which targets load a changed integration test file, a target whose harness lists the test's name doesn't end the search if another file that target may load has a test of that name: the check also runs the test in the next target that may hold it, so a failing changed test isn't hidden by another file's passing one. A failure by such a name that the starting commit has too isn't counted.",
+      "tests": [
+        "lib::changed_tests::a_test_of_the_same_name_from_another_file_does_not_stop_the_search_for_the_changed_one"
+      ]
+    },
+    {
+      "id": "CHANGED-CONDITIONAL-FOLDERS-5003",
+      "area": "pull-requests",
+      "claim": "Where a cfg the changed check can't evaluate decides the path attribute of an inline module, the check looks for the files of the modules in it in both the folder that attribute gives and the default one, so a failing test in the folder Cargo uses fails the check instead of being reported as in no known target.",
+      "tests": [
+        "lib::pulls::ci::unrelated::a_conditional_path_of_an_inline_module_keeps_its_folder_and_the_default_one",
+        "lib::changed_tests::a_failing_test_in_the_folder_a_feature_gives_an_inline_module_fails_changed"
+      ]
+    },
+    {
+      "id": "TOOL-CONDITIONAL-FILE-5003",
+      "area": "pull-requests",
+      "claim": "When only cfgs the worker's checks tool can't evaluate decide which targets load a test file a model names, the tool runs the target whose harness lists the file's tests, also in a loop and where another target has a test of the same name from another file, and refuses the file if no harness lists any, so it never passes on a run of none of its tests.",
+      "tests": [
+        "lib::checks_mcp::a_named_file_runs_as_the_target_whose_harness_has_its_tests"
+      ]
+    },
+    {
+      "id": "CHANGED-MACRO-BODIES-5003",
+      "area": "pull-requests",
+      "claim": "Choosing local tests, what a macro_rules! body declares or includes loads no file, and the attributes on the macro don't apply to what follows it, so a macro nothing calls doesn't hide a shared file's failing test in the target that loads it. CI's dependency scan still follows such bodies.",
+      "tests": [
+        "lib::pulls::ci::unrelated::local_tests_skip_what_a_macros_body_declares_but_ci_dependencies_keep_it",
+        "lib::changed_tests::an_uncalled_macro_does_not_hide_a_shared_files_failing_test"
+      ]
+    }
+  ]
+}

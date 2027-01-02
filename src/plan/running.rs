@@ -3239,6 +3239,7 @@ pub(crate) async fn run_plan_reporting(
                     if task.for_pull_request {
                         // A check changed that times out may be left to that CI too (#2790).
                         task.timeouts_to_ci = true;
+                        task.left_to_ci_warnings = true;
                         let mode = checks_mode(step.share.as_deref());
                         let left = left_to_ci(mode, &peer, step, &history);
                         if !left.is_empty() {

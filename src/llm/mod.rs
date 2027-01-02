@@ -186,6 +186,11 @@ pub struct LlmTask {
     /// ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timeouts_to_ci: bool,
+    /// The requester knows [`crate::evidence::Evidence::left_to_ci_warning`], and verifies a
+    /// record that has it. Older requesters don't send this, and would fail to verify the
+    /// record, so their workers leave the warning to the step's output; older workers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_to_ci_warnings: bool,
     /// The requester verifies a record that signs a check as not affected, unrun because the
     /// step's change touches none of the files it checks (#2884, see [`crate::check_scope`]
     /// and [`crate::evidence::Evidence::not_affected`]). Older requesters don't send it, and
@@ -472,6 +477,7 @@ impl LlmTask {
             patch_changes: None,
             left_to_ci: Vec::new(),
             timeouts_to_ci: false,
+            left_to_ci_warnings: false,
             skips_unaffected: false,
             forced: Vec::new(),
             patch: None,

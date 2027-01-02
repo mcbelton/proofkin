@@ -249,6 +249,20 @@ the change adds or edits no Rust test, and changes no source file with unit test
 needs full access in the folder and a worker on v0.56.0 or later, which the plan check
 says; it isn't run on demand, nor by a merge round. Its output names the tests it ran.
 
+For integration tests, `changed` follows `mod` declarations (including `#[path]`) and
+`include!` from `tests/NAME.rs` or `tests/NAME/main.rs` into files under `tests/`. For
+example, if `tests/ui.rs` declares `#[path = "ui/pages.rs"] mod pages;`, an edit to
+`loads` there runs `pages::loads` in `ui`. If several targets load a shared module, the
+check runs its edited tests just once, in the first target by name. A declaration whose
+`cfg` is off, also one a `cfg_attr` adds, loads nothing, and neither does one in the body of
+a `macro_rules!`. Where a `cfg` the check can't
+evaluate, such as a feature, decides in every target whether it loads the file, the check
+tries those targets in turn until one's test harness lists the test. It goes on to the next
+target if the listed name can also come from another file that target may load. If it can't find a
+target for a changed file with tests, such as one no `mod` declares, the step card names
+the file and says why its tests didn't run, also when `changed` leaves its other tests to
+CI. The result still reflects the tests that ran.
+
 A change to core files can select most of the suite, more than a worker runs in the checks'
 time limit (issue #2790). Where the step's work goes to a pull request whose CI runs the
 folder's tests (its plan conventions say `checks: ci`, the plan left checks to that CI, or

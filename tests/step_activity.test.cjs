@@ -211,6 +211,22 @@ const results = sandbox.taskNode(step({
 }));
 assert.match(results.textContent, /check fmt failed · rustc 1\.99\.0/);
 assert.equal(results.textContent.match(/check clippy passed/g).length, 1);
+const warning = "Not run: the tests in `tests/x/y.rs`, which no Cargo target is known to hold.";
+for (const passed of [true, false]) {
+  const checks = [{ name: "changed", passed, warning }];
+  const node = sandbox.taskNode(step({ status: passed ? "done" : "failed", card: { checks } }));
+  assert.ok(node.textContent.includes(`check changed ${passed ? "passed" : "failed"}; ${warning}`));
+}
+const partial = line(10, `check changed passed; ${warning}`, { kind: "check", ok: true });
+// Left to CI, with its activity line gone and then still there.
+const unrunCard = { left_to_ci: ["changed", "test"], left_to_ci_warning: warning };
+const unrun = sandbox.taskNode(step({ status: "done", card: unrunCard }));
+assert.ok(unrun.textContent.includes(`check changed left to CI; ${warning}`), unrun.textContent);
+assert.match(unrun.textContent, /Checks left to CI: test/);
+assert.doesNotMatch(unrun.textContent, /passed|✓/);
+const unrunLogged = sandbox.taskNode(step({ status: "done", card: { ...unrunCard, activity: { latest: [partial], rounds: [] } } }));
+assert.equal(unrunLogged.textContent.split(warning).length, 2);
+assert.equal(sandbox.activityCheckResult(partial, ["changed"]).text, `check changed left to CI; ${warning}`);
 sandbox.state.peers = [];
 
 // ---------- the dialog ----------
