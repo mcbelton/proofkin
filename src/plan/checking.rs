@@ -1,6 +1,7 @@
 //! The plan check ([`preflight`]): what would keep a plan from running, or make it run
 //! otherwise than meant, found before anything runs, with the fixes the web UI offers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iroh::EndpointId;
@@ -1538,6 +1539,71 @@ fn preflight_when(
         {
             report(Some(step), true, format!("base={base}: {e:#}"));
         }
+        let via_workiq = !step.workiq.is_empty()
+            || ancestors(plan, &step.id)
+                .iter()
+                .any(|a| workiq_steps.contains(a));
+        let holds_m365 = step.m365.is_some() || via_workiq;
+        let labels = if !holds_m365 {
+            Vec::new()
+        } else if step.workiq.is_empty() {
+            seeded
+                .steps
+                .iter()
+                .find(|s| s.id == step.id)
+                .and_then(|s| s.m365.clone())
+                .unwrap_or_default()
+        } else {
+            // Its own results can't be outside its receiver's grant: only what it
+            // gets from the steps before it counts.
+            let mut labels = step.m365.clone().unwrap_or_default();
+            for before in ancestors(plan, &step.id) {
+                if let Some(found) = seeded
+                    .steps
+                    .iter()
+                    .find(|s| s.id == before)
+                    .and_then(|s| s.m365.as_ref())
+                {
+                    labels = union_labels(&labels, found);
+                }
+            }
+            labels
+        };
+        // Why a member may not have the Microsoft 365 content the step holds.
+        let m365_refusal = |name: &str, id: &EndpointId| {
+            if via_workiq {
+                recipients.m365_refusal_for_labels(step, &labels, name, id)
+            } else if holds_m365 {
+                recipients.m365_refusal(step, name, id)
+            } else {
+                None
+            }
+        };
+        let kept_own = super::own_peer::kept(plan, step);
+        let carries = super::managed::Carries {
+            own: kept_own,
+            m365: holds_m365 || kept_own,
+            work: super::managed::work_given(plan, step, peers, recipients, |id| {
+                work_issues.get(id).cloned().or_else(|| in_words.clone())
+            }),
+        };
+        // The browser tests no member of `members` that may take the step (its target, or its
+        // fallback squad) would run for it (#5195).
+        let browser_tests = |step: &Step, members: &[&PeerInfo]| {
+            let eligible: Vec<&PeerInfo> = members
+                .iter()
+                .copied()
+                .filter(|peer| {
+                    unable(step, peer).is_none()
+                        && routes.refusal(step, peer, None).is_none()
+                        && (!step.runs_model() || offers_step(peer, step))
+                        && super::own_peer::refusal(step, peer, recipients, squads).is_none()
+                        && super::managed::refusal(step, peer, recipients, &carries).is_none()
+                        && m365_refusal(&peer.name, &peer.id).is_none()
+                })
+                .collect();
+            browser_tests_warning(step, &eligible)
+        };
         // Whether a scheduled step only waits for an offline peer. What the allowlist says of
         // that peer still counts below; its folders and offers aren't known until it connects.
         let mut waits = false;
@@ -1590,6 +1656,15 @@ fn preflight_when(
                             step, kb, skills, &receivers, recipients, squads,
                         ) {
                             report(Some(step), false, message);
+                        }
+                        let moved = Step {
+                            target: Target::Squad(fallback.squad.clone()),
+                            fallback: None,
+                            ..step.clone()
+                        };
+                        let members = squads.online(&fallback.squad, peers).unwrap_or_default();
+                        if let Some(why) = browser_tests(&moved, &members) {
+                            report(Some(step), false, why);
                         }
                     }
                     continue;
@@ -1682,46 +1757,6 @@ fn preflight_when(
                 }
             },
         };
-        let via_workiq = !step.workiq.is_empty()
-            || ancestors(plan, &step.id)
-                .iter()
-                .any(|a| workiq_steps.contains(a));
-        let holds_m365 = step.m365.is_some() || via_workiq;
-        let labels = if !holds_m365 {
-            Vec::new()
-        } else if step.workiq.is_empty() {
-            seeded
-                .steps
-                .iter()
-                .find(|s| s.id == step.id)
-                .and_then(|s| s.m365.clone())
-                .unwrap_or_default()
-        } else {
-            // Its own results can't be outside its receiver's grant: only what it
-            // gets from the steps before it counts.
-            let mut labels = step.m365.clone().unwrap_or_default();
-            for before in ancestors(plan, &step.id) {
-                if let Some(found) = seeded
-                    .steps
-                    .iter()
-                    .find(|s| s.id == before)
-                    .and_then(|s| s.m365.as_ref())
-                {
-                    labels = union_labels(&labels, found);
-                }
-            }
-            labels
-        };
-        // Why a member may not have the Microsoft 365 content the step holds.
-        let m365_refusal = |name: &str, id: &EndpointId| {
-            if via_workiq {
-                recipients.m365_refusal_for_labels(step, &labels, name, id)
-            } else if holds_m365 {
-                recipients.m365_refusal(step, name, id)
-            } else {
-                None
-            }
-        };
         if holds_m365 {
             let receivers = goes_to(step);
             let mut warned = false;
@@ -1754,14 +1789,6 @@ fn preflight_when(
         // Work stays on company-managed machines (#2311): never pinned to a member whose
         // machine isn't, for Microsoft 365 content, a work repository's folder there, the
         // results of a step in one or the text of its issue, with a fallback squad or not.
-        let kept_own = super::own_peer::kept(plan, step);
-        let carries = super::managed::Carries {
-            own: kept_own,
-            m365: holds_m365 || kept_own,
-            work: super::managed::work_given(plan, step, peers, recipients, |id| {
-                work_issues.get(id).cloned().or_else(|| in_words.clone())
-            }),
-        };
         if matches!(step.target, Target::Peer(_)) {
             for peer in &candidates {
                 let not_own =
@@ -1912,6 +1939,9 @@ fn preflight_when(
             report(Some(step), false, why);
         }
         if let Some(why) = toolchain_warning(step, &able) {
+            report(Some(step), false, why);
+        }
+        if let Some(why) = browser_tests(step, &able) {
             report(Some(step), false, why);
         }
         if let Some(why) = repository_skills_warning(&repository_only, &able) {
@@ -2381,6 +2411,80 @@ fn toolchain_warning(step: &Step, able: &[&PeerInfo]) -> Option<String> {
          names the fix",
         step.checks.join(","),
         failing.join("; ")
+    ))
+}
+
+/// Stands for the files of a folder a step names, as the reader of the files a step changes
+/// counts no folder.
+const ANY_FILE: &str = "any-file.js";
+
+/// The file or folder in `ui/` or `e2e/` that the text of model step `step` says it changes (see
+/// [`super::waits::files_changed`]), when the step doesn't ask for check `e2e` yet (#5195). None
+/// for a step that only reads one, or changes nothing. The plan's draft adds the check to these
+/// steps, and the plan check warns of them where no worker has it.
+pub(crate) fn browser_files_changed(step: &Step) -> Option<String> {
+    if !step.runs_model()
+        || step.read_only
+        || step.checks.iter().any(|check| check == crate::e2e::CHECK)
+        || super::review_fixes::changes_nothing(step)
+    {
+        return None;
+    }
+    let words = step.own_text().split_inclusive(char::is_whitespace);
+    let text: String = words.map(folder_as_file).collect();
+    let file = super::waits::files_changed(&text)
+        .into_iter()
+        .find(|file| in_browser_folder(file))?;
+    Some(file.strip_suffix(ANY_FILE).unwrap_or(&file).to_owned())
+}
+
+fn in_browser_folder(path: &str) -> bool {
+    path.starts_with("ui/") || path.starts_with("e2e/")
+}
+
+/// `word`, with [`ANY_FILE`] of its folder in place of a folder or a pattern in `ui/` or `e2e/`
+/// (`ui/app/`, `e2e/**`).
+fn folder_as_file(word: &str) -> Cow<'_, str> {
+    let path = word
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '.')
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '/' | '\\' | '*'));
+    let plain = path.replace('\\', "/");
+    let plain = plain.trim_start_matches("./");
+    let named = plain.split('*').next().unwrap_or_default();
+    match named.rsplit_once('/') {
+        Some((folder, _))
+            if in_browser_folder(plain) && (plain.ends_with('/') || plain.contains('*')) =>
+        {
+            Cow::Owned(word.replacen(path, &format!("{folder}/{ANY_FILE}"), 1))
+        }
+        _ => Cow::Borrowed(word),
+    }
+}
+
+/// The plan check's warning for a step that changes `ui/` or `e2e/` ([`browser_files_changed`])
+/// when none of the members that may take it (`eligible`) can run its folder's `e2e` check, so
+/// no worker runs its browser tests (#5195). None for a step that asks for the check itself:
+/// one no member has is an error ([`unable`]). None too without an eligible member, as what
+/// keeps them off is said already.
+fn browser_tests_warning(step: &Step, eligible: &[&PeerInfo]) -> Option<String> {
+    use crate::e2e::CHECK;
+    let folder = step.share.as_deref()?;
+    if eligible.is_empty() {
+        return None;
+    }
+    let file = browser_files_changed(step)?;
+    let mut checked = step.clone();
+    checked.checks.push(CHECK.to_owned());
+    if eligible.iter().any(|peer| unable(&checked, peer).is_none()) {
+        return None;
+    }
+    let names: Vec<String> = eligible.iter().map(|peer| peer.name.clone()).collect();
+    Some(format!(
+        "it changes {file}, but no worker it can go to can run check {CHECK} in folder \
+         '{folder}' ({}), so none runs its browser tests. The step runs without them; to have \
+         them run, the folder's owner gives it full access and the check (share add --check \
+         {CHECK}=COMMAND), then add {CHECK} to the step's verify=",
+        names_in_words(&names)
     ))
 }
 
@@ -4119,6 +4223,167 @@ ship after build pr #any:app",
                  engines.node >=20: its lint and test checks will fail; on their machines, \
                  proofkin doctor --profile <its profile> names the fix"
             ]
+        );
+    }
+
+    /// What the plan check says of check e2e in plan `text`, as `E step: message` for an error
+    /// and `W` for a warning, with squad #dev of w1 and w2.
+    fn said_of_e2e(peers: &[PeerInfo], recipients: &Recipients, text: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let kb = KnowledgeBase::new(dir.path().join("kb"));
+        let skills = Skills::new(dir.path().join("skills"));
+        let mut squads = SquadStore::default();
+        squads.set("dev", vec!["w1".into(), "w2".into()]).unwrap();
+        let plan = Plan::parse(text).unwrap();
+        preflight(&plan, peers, &squads, &kb, &skills, recipients)
+            .into_iter()
+            .filter(|p| p.message.contains("check e2e"))
+            .map(|p| {
+                let kind = if p.error { "E" } else { "W" };
+                format!("{kind} {}: {}", p.step.unwrap_or_default(), p.message)
+            })
+            .collect()
+    }
+
+    /// Peers `names` as this repository's workers are today: folders "app" and "web" with
+    /// checks claims, clippy, fmt and test, full access and no check e2e.
+    fn peers_without_e2e(names: &[&str]) -> Vec<PeerInfo> {
+        let mut peers = checked_peers(names);
+        for share in peers.iter_mut().flat_map(|p| &mut p.shares) {
+            share.checks = ["claims", "clippy", "fmt", "test"]
+                .map(String::from)
+                .to_vec();
+        }
+        peers
+    }
+
+    fn no_e2e(file: &str, folder: &str, members: &str) -> String {
+        format!(
+            "W work: it changes {file}, but no worker it can go to can run check e2e in folder \
+             '{folder}' ({members}), so none runs its browser tests. The step runs without them; \
+             to have them run, the folder's owner gives it full access and the check (share add \
+             --check e2e=COMMAND), then add e2e to the step's verify="
+        )
+    }
+
+    /// Issue #5195: a step pinned to a worker as they are today is warned that none runs its
+    /// browser tests when it changes a file of ui/ or e2e/, though another peer has the check;
+    /// not once its own worker can run it, in the folder the step is in. A folder's check runs
+    /// only with full access there.
+    #[test]
+    fn the_plan_check_warns_when_a_pinned_ui_steps_folder_has_no_e2e_check() {
+        let mut peers = peers_without_e2e(&["w1", "w2"]);
+        let said = |peers: &[PeerInfo], text: &str| said_of_e2e(peers, &Default::default(), text);
+        peers[1].shares[0].checks.push("e2e".into());
+        let app = "work @w1:app verify=clippy,test Change ui/app.css: a wider pane";
+        assert_eq!(said(&peers, app), [no_e2e("ui/app.css", "app", "w1")]);
+        assert_eq!(
+            said(&peers, "work @w1:app Fix e2e/tests/page-scroll.spec.mjs"),
+            [no_e2e("e2e/tests/page-scroll.spec.mjs", "app", "w1")]
+        );
+        // A folder or a pattern counts, as it does for a plan's draft.
+        for (text, folder) in [
+            ("work @w1:app Change the scripts in `ui/app/`.", "ui/app/"),
+            ("work @w1:app Change ui/app/*.js", "ui/app/"),
+            ("work @w1:app Fix the specs in e2e/**", "e2e/"),
+        ] {
+            assert_eq!(said(&peers, text), [no_e2e(folder, "app", "w1")], "{text}");
+        }
+
+        // Its other folder's check is no help in this one.
+        peers[0].shares[1].checks.push("e2e".into());
+        assert_eq!(said(&peers, app), [no_e2e("ui/app.css", "app", "w1")]);
+        let web = "work @w1:web Change ui/app.css: a wider pane";
+        assert!(said(&peers, web).is_empty());
+        peers[0].shares[1].access = Access::WorkspaceWrite;
+        assert_eq!(said(&peers, web), [no_e2e("ui/app.css", "web", "w1")]);
+    }
+
+    /// Issue #5195: a squad step that changes ui/ is warned only when no member that may take it
+    /// can run the check: one that can is enough, but not a peer outside the squad, a member
+    /// that doesn't serve the step's provider or model, nor one on a personal machine for a work
+    /// repository.
+    #[test]
+    fn the_plan_check_warns_of_a_squads_ui_step_only_when_no_eligible_member_has_the_e2e_check() {
+        let none = Recipients::default();
+        let step = "work #dev:app Change ui/app.css: a wider pane";
+        let mut peers = peers_without_e2e(&["w1", "w2", "w3"]);
+        peers[2].shares[0].checks.push("e2e".into());
+        let neither = [no_e2e("ui/app.css", "app", "w1 and w2")];
+        assert_eq!(said_of_e2e(&peers, &none, step), neither);
+        let any = "work #any:app Change ui/app.css: a wider pane";
+        assert!(said_of_e2e(&peers, &none, any).is_empty(), "w3 has it");
+
+        peers[1].shares[0].checks.push("e2e".into());
+        assert!(said_of_e2e(&peers, &none, step).is_empty(), "w2 has it");
+
+        let only_w1 = [no_e2e("ui/app.css", "app", "w1")];
+        let mut other = peers.clone();
+        other[1].capabilities = vec![Provider::Claude];
+        assert_eq!(said_of_e2e(&other, &none, step), only_w1);
+        let mut other = peers.clone();
+        other[1].models.insert(
+            Provider::Copilot,
+            crate::models::ModelChoice {
+                allowed: vec!["gpt-5".into()],
+                ..Default::default()
+            },
+        );
+        let model = "work #dev:app model=claude-opus-5.5 Change ui/app.css: a wider pane";
+        assert_eq!(said_of_e2e(&other, &none, model), only_w1);
+
+        let mut trust = TrustStore::default();
+        for (peer, management) in peers
+            .iter_mut()
+            .zip([Management::Managed, Management::Personal])
+        {
+            peer.shares[0].repo = Some("contoso.ghe.com/acme/app".into());
+            let entry = serde_json::json!({ "name": peer.name, "id": peer.id });
+            trust.peers.push(serde_json::from_value(entry).unwrap());
+            told_machine(&mut trust, &peer.id, management);
+        }
+        let work = Recipients::new(trust, Vec::new());
+        assert_eq!(said_of_e2e(&peers, &work, step), only_w1);
+    }
+
+    /// Issue #5195: a pinned step with a fallback squad is judged by its own peer while that is
+    /// connected, as it goes there, and by the squad's members once it isn't.
+    #[test]
+    fn the_plan_check_looks_for_the_e2e_check_in_the_fallback_squad_only_while_the_peer_is_away() {
+        let said = |peers: &[PeerInfo]| {
+            let text = "work @w1:app or #dev Change ui/app.css: a wider pane";
+            said_of_e2e(peers, &Default::default(), text)
+        };
+        let mut peers = peers_without_e2e(&["w1", "w2"]);
+        assert_eq!(said(&peers[1..]), [no_e2e("ui/app.css", "app", "w2")]);
+        peers[1].shares[0].checks.push("e2e".into());
+        assert!(said(&peers[1..]).is_empty(), "it goes to w2, which has it");
+        assert_eq!(said(&peers), [no_e2e("ui/app.css", "app", "w1")]);
+    }
+
+    /// Issue #5195: only a step that changes ui/ or e2e/ is warned: not one that reads a file
+    /// there, changes others or changes nothing. One that asks for the check itself gets the
+    /// error of a check its folder doesn't have, and no warning.
+    #[test]
+    fn the_plan_check_warns_of_no_e2e_check_only_for_a_step_that_changes_the_ui() {
+        let peers = peers_without_e2e(&["w1", "w2"]);
+        let said = |text: &str| said_of_e2e(&peers, &Default::default(), text);
+        for quiet in [
+            "work @w1:app Change src/ui.rs: a new route. Read first: ui/app.css.",
+            "work @w1:app Change src/ui.rs: a new route. Read first: ui/app/ and e2e/**.",
+            "work @w1:app Change docs/web-ui.md as ui/app.css does",
+            "work @w1:app Change src/ui.rs, but don't change ui/app.css",
+            "work @w1:app Change crates/x/ui/app.css: a wider pane",
+            "work @w1:app access=read Say how to change ui/app.css, then fix ui/app.css",
+            "review @w1:app Review the work, change nothing. Then say how to fix ui/app.css",
+        ] {
+            assert!(said(quiet).is_empty(), "{quiet}: {:?}", said(quiet));
+        }
+        let asked = said("work @w1:app verify=test,e2e Change ui/app.css: a wider pane");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(
+            asked[0].starts_with("E work: folder 'app' on w1 has no check e2e (it has: claims,"),
+            "{asked:?}"
         );
     }
 

@@ -13,6 +13,8 @@
 //   {"omits": ["a"]}               npm: packages it leaves out, though it passes
 //   {"buildTarget": "a"}           cargo: the build.target of its configuration
 //   {"noReport": true}             test: it writes no report
+//   {"saves": true}                test: it saves the files of tests/fixtures/e2e/test-results, and
+//                                  its report has their whole paths, as Playwright's has
 //   {"inNoProject": ["a"]}         test: specs the report leaves out
 // PLAYWRIGHT_BROWSERS_PATH is the machine's browser cache: one folder for each version.
 const childProcess = require("node:child_process");
@@ -115,7 +117,9 @@ function playwright(version, args) {
     .sort();
   fs.writeFileSync(path.join(process.env.E2E_TOOLS, "ran.json"), JSON.stringify(ran));
   if (!plan.noReport && !plan.hang) {
-    const report = JSON.parse(fs.readFileSync(path.join(__dirname, "e2e", "report.json"), "utf8"));
+    const report = JSON.parse(fs.readFileSync(path.join(__dirname, "e2e", "report.json"), "utf8"), (key, value) => (
+      plan.saves && key === "path" && value.startsWith("test-results/") ? path.resolve(value) : value));
+    if (plan.saves) fs.cpSync(path.join(__dirname, "e2e", "test-results"), "test-results", { recursive: true });
     const [suite] = report.suites;
     report.suites = ran.filter((file) => !plan.inNoProject?.includes(file)).map((file) => ({ ...suite, title: file, file }));
     const asked = args.some((arg) => /^--reporter=.*\bjson\b/.test(arg));

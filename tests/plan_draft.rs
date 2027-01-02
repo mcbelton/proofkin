@@ -370,9 +370,42 @@ async fn worker(
     config
         .trust
         .allow(trusted("planner", ui.agent.id(), &[folder]));
+    connected(ui, config).await
+}
+
+/// Connects agent `name` to `ui`, sharing folder site with full access and `checks`, which are
+/// never run.
+async fn checking_worker(
+    ui: &DraftUi,
+    home: &Path,
+    name: &str,
+    checks: &[&str],
+) -> (Agent, impl Sized + use<>) {
+    let path = home.join("folders").join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    let mut config = AgentConfig::new(name, SecretKey::generate());
+    config.network = Network::Local;
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
+    config.shares = ShareStore::default();
+    let checks = checks.iter().map(|&check| (check.into(), "exit 1".into()));
+    config
+        .shares
+        .add_with("site", &path, Access::Full, checks.collect(), false)
+        .unwrap();
+    config.trust.allow(TrustedPeer {
+        access: Access::Full,
+        ..trusted("planner", ui.agent.id(), &["site"])
+    });
+    connected(ui, config).await
+}
+
+/// Starts the agent of `config`, with a [`FakeModel`], and connects it to `ui`, which then
+/// knows its folders. Returns it with its events.
+async fn connected(ui: &DraftUi, mut config: AgentConfig) -> (Agent, impl Sized + use<>) {
+    let name = config.name.clone();
     config.executor = Some(Arc::new(FakeModel::default()));
     let (agent, events) = Agent::bind(config).await.unwrap();
-    ui.agent.allow(trusted(name, agent.id(), &[]));
+    ui.agent.allow(trusted(&name, agent.id(), &[]));
     ui.agent.connect(agent.addr()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), async {
         let shared = || {
@@ -453,6 +486,52 @@ fn assert_opens_on(drafted: &Value, name: &str) {
     let problems = drafted["problems"].as_array().unwrap();
     let errors: Vec<_> = problems.iter().filter(|p| p["error"] == true).collect();
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Issue #5195: a draft asked for through the web UI checks a step that changes the page with
+/// `e2e` when one of the connected workers it can go to offers that check, and leaves the step
+/// on `#any` and its other checks as they were. A step that only reads the page gets none.
+#[tokio::test]
+async fn a_draft_on_any_gets_e2e_when_one_connected_worker_offers_it() {
+    const WRITTEN: &str = "```plan\n\
+        claim: C-1 The page is readable\n\
+        page #any:site verify=test Change ui/app.css so the page is readable\n\
+        docs after page #any:site verify=test Change docs/page.md, see ui/app.css\n\
+        ok after docs approve @me claims=C-1 Is the page readable?\n\
+        ```\n";
+    let home = tempfile::tempdir().unwrap();
+    drafting_profile(home.path(), json!({ "default": "tasks" }));
+    let ui = DraftUi::start(home.path()).await;
+    let _plain = checking_worker(&ui, home.path(), "plain", &["test"]).await;
+    let draft = async || {
+        ui.model.goes(&[Goes::Writes(WRITTEN); 4]);
+        let (status, drafted) = ui
+            .ask_for(json!({ "goal": "Make the page readable" }))
+            .await;
+        assert_eq!(status, 200, "{drafted}");
+        ui.model.next.lock().unwrap().clear();
+        let prompt = ui.model.prompts.lock().unwrap().last().unwrap().clone();
+        (drafted["plan"].as_str().unwrap().to_owned(), prompt)
+    };
+
+    let (plan, prompt) = draft().await;
+    assert!(plan.contains("page #any:site verify=test Change"), "{plan}");
+    assert!(!prompt.contains("## Browser tests"), "{prompt}");
+
+    let _browser = checking_worker(&ui, home.path(), "browser", &["test", "e2e"]).await;
+    let (plan, prompt) = draft().await;
+    assert!(
+        plan.contains("page #any:site verify=test,e2e Change"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("docs after page #any:site verify=test Change"),
+        "{plan}"
+    );
+    assert!(
+        prompt.contains("These offer it: `@browser:site`."),
+        "{prompt}"
+    );
 }
 
 /// #4488: the prompt names the agent's own digital workers, each listed once with its folder

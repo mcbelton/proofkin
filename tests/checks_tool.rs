@@ -160,8 +160,18 @@ impl Tool {
         let folder = BTreeMap::from([("test".to_owned(), "cargo test".to_owned())]);
         let offers = Offers::full_access(None, dir, dir, &folder);
         assert!(offers.named_tests);
+        Self::start_offering(fixture, checks, &offers, more)
+    }
+
+    /// Starts it as a worker does for a step checked with `checks` that is offered `offers`.
+    fn start_offering(
+        fixture: &Fixture,
+        checks: &[(String, String)],
+        offers: &Offers,
+        more: &[&str],
+    ) -> Self {
         let program = Path::new(env!("CARGO_BIN_EXE_proofkin"));
-        let server = checks_mcp::server(program, dir, checks, None, &offers).unwrap();
+        let server = checks_mcp::server(program, fixture.path(), checks, None, offers).unwrap();
         let mut child = Command::new(server.command.as_deref().unwrap())
             .args(&server.args)
             .args(more)
@@ -613,4 +623,396 @@ async fn the_tools_limits_stop_a_run_and_a_loop() {
         text.starts_with("you ran checks 10 times already, the most a task may"),
         "{text}"
     );
+}
+
+/// Stands for scripts/e2e-changed.mjs: it notes what it was given, and ends as the spec's name
+/// says, with the report and files of tests/fixtures/e2e, and no browser.
+const FAKE_E2E: &str = r#"import fs from "node:fs";
+const only = process.env.E2E_ONLY;
+fs.appendFileSync("ran.jsonl", `${JSON.stringify({ only, args: process.argv.slice(2) })}\n`);
+const end = (code, line) => {
+  process.exitCode = code;
+  console.error(line);
+};
+const tested = () => {
+  fs.cpSync(`${FIXTURE}/test-results`, "e2e/test-results", { recursive: true });
+  const text = fs.readFileSync(`${FIXTURE}/report.json`, "utf8");
+  const report = JSON.parse(text.replaceAll('"test-results/', '"e2e/test-results/'));
+  const groups = report.suites[0].suites;
+  if (only === "passes.spec.mjs") {
+    for (const group of groups) {
+      group.specs = group.specs.filter((spec) => spec.tests[0].status === "expected");
+    }
+  } else if (only === "broken.spec.mjs") {
+    report.suites = [];
+    report.errors = [{ message: "SyntaxError: Unexpected token" }];
+  } else {
+    const body = Buffer.from("inline").toString("base64");
+    const shot = { name: "bad name", contentType: "image/png", body };
+    groups[0].specs[0].tests[0].results.at(-1).attachments.push(shot);
+  }
+  fs.writeFileSync(process.env.PLAYWRIGHT_JSON_OUTPUT_FILE, JSON.stringify(report));
+};
+if (only === "offline.spec.mjs") end(75, "Missing on this worker: Chromium (ENOTFOUND).");
+else if (only === "unbuilt.spec.mjs") end(101, "The test agent didn't build.");
+else if (only === "hangs.spec.mjs") setTimeout(() => {}, 60_000);
+else if (only === "silent.spec.mjs") end(0, "It says it passed.");
+else {
+  tested();
+  end(only === "passes.spec.mjs" ? 0 : 1, "Playwright ended.");
+}
+"#;
+
+const E2E_COMMAND: &str = "node scripts/e2e-changed.mjs";
+
+/// A fixture whose check `e2e` is [`FAKE_E2E`], with the specs it knows.
+fn e2e_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    let dir = fixture.path();
+    let report = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/e2e");
+    let script = FAKE_E2E.replace("${FIXTURE}", &report.to_str().unwrap().replace('\\', "/"));
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(dir.join("scripts/e2e-changed.mjs"), script).unwrap();
+    std::fs::create_dir_all(dir.join("e2e/tests")).unwrap();
+    for name in [
+        "passes", "fails", "broken", "offline", "unbuilt", "hangs", "silent",
+    ] {
+        let spec = dir.join("e2e/tests").join(format!("{name}.spec.mjs"));
+        std::fs::write(spec, "").unwrap();
+    }
+    fixture
+}
+
+fn e2e_checks(command: &str) -> Vec<(String, String)> {
+    vec![("e2e".to_owned(), command.to_owned())]
+}
+
+/// Issue #5195: a model at work runs one browser spec by name with check e2e, and learns each
+/// failed assertion and where in its workspace the screenshots and the trace are, also of a
+/// screenshot a test attached without a file. Only E2E_ONLY says which spec: the command gets no
+/// argument.
+#[tokio::test]
+async fn a_named_browser_spec_returns_its_failed_assertions_and_where_its_screenshots_are() {
+    let fixture = e2e_fixture();
+    let dir = fixture.path();
+    let mut tool = Tool::start_with(&fixture, &e2e_checks(E2E_COMMAND), &[]);
+    let listed = tool.ask("tools/list", json!({})).await;
+    let listed = &listed["tools"][0];
+    let spec = &listed["inputSchema"]["properties"]["spec"];
+    assert_eq!(spec["type"], "string", "{listed}");
+    let described = listed["description"].as_str().unwrap();
+    assert_has(
+        described,
+        &["With name e2e and spec, a file's name in e2e/tests"],
+    );
+
+    let (text, error) = tool
+        .call(json!({ "name": "e2e", "spec": "fails.spec.mjs" }))
+        .await;
+    assert!(error, "{text}");
+    assert!(
+        text.starts_with("check e2e on fails.spec.mjs failed (exit code 1, "),
+        "{text}"
+    );
+    let attached = "  screenshot: e2e/test-results/attached/bad-name-";
+    assert_has(
+        &text,
+        &[
+            "; 9 of 10 runs left\n\nTests failed: 2 passed, 1 failed, 1 flaky, 1 skipped; ",
+            "\n- failed: sign in › rejects a wrong password [chromium-dark], in app.spec.ts\n  \
+             Error: expect(locator).toBeVisible() failed\n",
+            "  Locator: getByRole('alert')\n  screenshot: e2e/test-results/sign-in-failed.png\n",
+            attached,
+            "  trace: e2e/test-results/trace.zip\n  video: e2e/test-results/video.webm\n",
+            "\n- flaky, it passed on a retry: sign in › signs in with the keyboard",
+            "\nScreenshots of the tests that passed:\n- e2e/test-results/home-light.png\n",
+        ],
+    );
+    assert!(!text.contains("Setup failed"), "{text}");
+    // A file outside the workspace that the report names isn't given.
+    assert!(!text.contains("args_mcp"), "{text}");
+    let places: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once("e2e/test-results/"))
+        .map(|(_, place)| place)
+        .collect();
+    assert_eq!(places.len(), 6, "{text}");
+    for place in places {
+        assert!(
+            dir.join("e2e/test-results").join(place).is_file(),
+            "{place}"
+        );
+    }
+    let (_, rest) = text.split_once(attached).unwrap();
+    let name = format!("bad-name-{}", rest.lines().next().unwrap());
+    let saved = std::fs::read(dir.join("e2e/test-results/attached").join(name)).unwrap();
+    assert_eq!(saved, b"inline");
+
+    let (text, error) = tool
+        .call(json!({ "name": "e2e", "spec": "passes.spec.mjs" }))
+        .await;
+    assert!(!error, "{text}");
+    assert!(
+        text.starts_with("check e2e on passes.spec.mjs passed (exit code 0, "),
+        "{text}"
+    );
+    assert_has(
+        &text,
+        &[
+            "; 8 of 10 runs left\n\nTests passed: 2 passed; ",
+            "\n- e2e/test-results/home-light.png\n",
+        ],
+    );
+    let ran = std::fs::read_to_string(dir.join("ran.jsonl")).unwrap();
+    let ran: Vec<Value> = ran
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            json!({ "only": "fails.spec.mjs", "args": [] }),
+            json!({ "only": "passes.spec.mjs", "args": [] }),
+        ]
+    );
+}
+
+/// Loads tests/fixtures/e2e_tools.cjs, the stand-ins for npm, Cargo and Playwright, into the
+/// runner, on a machine whose npm, browsers and plan are in the folder machine.
+const STAND_INS: &str = r#"const path = require("node:path");
+const machine = path.join(__dirname, "machine");
+process.env.E2E_TOOLS = machine;
+process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(machine, "browsers");
+process.env.PATH = `${path.join(machine, "npm")}${path.delimiter}${process.env.PATH}`;
+require(TOOLS).guard();
+"#;
+
+/// Issue #5195: this repository's own scripts/e2e-changed.mjs takes the spec the model names and
+/// gives the tool its report: the model learns the failed assertion and where the screenshot and
+/// trace are, by the whole paths Playwright gives. What the machine lacks is told as that. npm,
+/// Cargo and Playwright are stand-ins.
+#[tokio::test]
+async fn a_named_spec_runs_through_the_real_runner_to_its_assertions_and_screenshots() {
+    let fixture = Fixture::new();
+    let dir = fixture.path();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let write = |path: &str, text: &str| {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let runner = std::fs::read_to_string(source.join("scripts/e2e-changed.mjs")).unwrap();
+    write("scripts/e2e-changed.mjs", &runner);
+    let tools = json!(source.join("tests/fixtures/e2e_tools.cjs")).to_string();
+    write(
+        "stand-ins.cjs",
+        &STAND_INS.replace("TOOLS)", &format!("{tools})")),
+    );
+    for npm in ["npm", "npm.cmd", "node_modules/npm/bin/npm-cli.js"] {
+        write(&format!("machine/npm/{npm}"), "");
+    }
+    write("e2e/package.json", "{}");
+    let locked = json!({ "version": "1.0.0" });
+    let packages = json!({ "node_modules/@playwright/test": locked });
+    let lockfile = json!({ "version": "1.0.0", "packages": packages });
+    write("e2e/package-lock.json", &lockfile.to_string());
+    for spec in ["page-scroll", "plan-card"] {
+        write(&format!("e2e/tests/{spec}.spec.mjs"), "");
+    }
+    let plan = |plan: Value| write("machine/plan.json", &plan.to_string());
+    let checks = e2e_checks("node --require ./stand-ins.cjs scripts/e2e-changed.mjs");
+    let mut tool = Tool::start_with(&fixture, &checks, &[]);
+    let asked = json!({ "name": "e2e", "spec": "page-scroll.spec.mjs" });
+
+    plan(json!({ "test": { "exit": 1, "saves": true } }));
+    let (text, error) = tool.call(asked.clone()).await;
+    assert!(error, "{text}");
+    assert!(
+        text.starts_with("check e2e on page-scroll.spec.mjs failed (exit code 1, "),
+        "{text}"
+    );
+    let shot = "e2e/test-results/sign-in-failed.png";
+    assert_has(
+        &text,
+        &[
+            "; 9 of 10 runs left\n\nTests failed: ",
+            "\n- failed: sign in › rejects a wrong password [chromium-dark]",
+            "Error: expect(locator).toBeVisible() failed\n",
+            &format!("  screenshot: {shot}\n"),
+            "  trace: e2e/test-results/trace.zip\n",
+        ],
+    );
+    assert!(dir.join(shot).is_file());
+    let ran = dir.join("machine/ran.json");
+    let specs = std::fs::read_to_string(&ran).unwrap();
+    assert_eq!(specs, r#"["page-scroll.spec.mjs"]"#);
+
+    std::fs::remove_file(&ran).unwrap();
+    plan(json!({
+        "launch": { "stderr": "the browser is gone" },
+        "install": { "exit": 1, "stderr": "getaddrinfo ENOTFOUND cdn.playwright.dev" },
+    }));
+    let (text, error) = tool.call(asked).await;
+    assert!(error, "{text}");
+    assert_has(
+        &text,
+        &[
+            "check e2e on page-scroll.spec.mjs failed (exit code 75, ",
+            "; 8 of 10 runs left\n\nSetup failed on this machine, so no test ran.",
+            "Missing on this worker: Playwright's Chromium, as the network or proxy failed",
+        ],
+    );
+    // The files of the run before aren't this one's.
+    assert!(!text.contains("sign-in-failed"), "{text}");
+    assert!(!ran.exists());
+}
+
+/// Issue #5195: a spec that no test of ran says so, and why, never that tests failed: what the
+/// machine lacks, a test agent that doesn't build, a spec that doesn't load, a pass without a
+/// report, and the tool's own time limit.
+#[tokio::test]
+async fn a_browser_spec_that_couldnt_run_is_told_apart_from_failed_tests() {
+    let fixture = e2e_fixture();
+    let checks = e2e_checks(E2E_COMMAND);
+    let mut tool = Tool::start_with(&fixture, &checks, &[]);
+    let mut short = Tool::start_with(&fixture, &checks, &["--run-timeout", "3"]);
+    for (name, parts) in [
+        (
+            "offline",
+            [
+                "failed (exit code 75, ",
+                "\n\nSetup failed on this machine, so no test ran.",
+                "\nMissing on this worker: Chromium (ENOTFOUND).",
+            ],
+        ),
+        (
+            "unbuilt",
+            [
+                "failed (exit code 101, ",
+                "\n\nSetup failed, so no test ran, as when the test agent doesn't build.",
+                "\nThe test agent didn't build.",
+            ],
+        ),
+        (
+            "broken",
+            [
+                "failed (exit code 1, ",
+                "\n\nNo test failed, but Playwright did, outside the tests",
+                "\n- outside the tests: SyntaxError: Unexpected token\n",
+            ],
+        ),
+        (
+            "silent",
+            [
+                "failed (exit code 0, ",
+                "\n\nNo test's result: the check ended without a report of its tests",
+                "\nIt says it passed.",
+            ],
+        ),
+        (
+            "hangs",
+            [
+                "failed (it timed out or couldn't start, ",
+                "\n\nNo test's result: the check didn't finish or couldn't start.",
+                "\ntimed out after 3s",
+            ],
+        ),
+    ] {
+        let tool = if name == "hangs" {
+            &mut short
+        } else {
+            &mut tool
+        };
+        let spec = format!("{name}.spec.mjs");
+        let (text, error) = tool.call(json!({ "name": "e2e", "spec": spec })).await;
+        assert!(error, "{text}");
+        assert_has(&text, &parts);
+        assert!(!text.contains("Tests failed"), "{text}");
+    }
+}
+
+/// Issue #5195: only the name of a spec in the workspace reaches the check. A path, an option, a
+/// shell character, another case, no file, an argument or environment of the model's own, and a
+/// spec with anything but check e2e are refused before anything runs, and no run is counted. So
+/// is a spec where the step has no e2e check, where that check can't run one alone, and where the
+/// task lacks full access, whose tool doesn't offer it either.
+#[tokio::test]
+async fn a_spec_that_isnt_a_name_in_the_workspace_or_has_no_check_is_refused() {
+    let fixture = e2e_fixture();
+    let checks = e2e_checks(E2E_COMMAND);
+    let mut tool = Tool::start_with(&fixture, &checks, &[]);
+    let not_a_name = "isn't a spec's file name";
+    for (spec, why) in [
+        (json!("../tests/fails.spec.mjs"), not_a_name),
+        (json!("e2e/tests/fails.spec.mjs"), not_a_name),
+        (json!("fails.spec.mjs --headed"), not_a_name),
+        (json!("fails.spec.mjs;echo.spec.mjs"), not_a_name),
+        (json!("--config=fails.spec.mjs"), not_a_name),
+        (json!("fails.spec.mjs\n"), not_a_name),
+        (json!("fails"), not_a_name),
+        (json!(""), not_a_name),
+        (json!("FAILS.spec.mjs"), "isn't a file of e2e/tests"),
+        (json!("missing.spec.mjs"), "which has broken.spec.mjs, "),
+        (json!(["fails.spec.mjs"]), "one file's name, as text"),
+    ] {
+        let (text, error) = tool.call(json!({ "name": "e2e", "spec": spec })).await;
+        assert!(error, "{spec}: {text}");
+        assert!(text.starts_with("refused, nothing ran: "), "{text}");
+        assert!(text.contains(why), "{spec}: {text}");
+    }
+    let alone = "spec goes with name \"e2e\" alone";
+    for (arguments, why) in [
+        (json!({ "spec": "fails.spec.mjs" }), alone),
+        (json!({ "name": "test", "spec": "fails.spec.mjs" }), alone),
+        (
+            json!({ "name": "e2e", "spec": "fails.spec.mjs", "repeat": 2 }),
+            alone,
+        ),
+        (
+            json!({ "name": "e2e", "spec": "fails.spec.mjs", "tests": ["lib::answers"] }),
+            alone,
+        ),
+        (
+            json!({ "name": "e2e", "spec": "fails.spec.mjs", "env": { "CI": "" } }),
+            "the tool takes no argument \"env\"",
+        ),
+    ] {
+        let (text, error) = tool.call(arguments.clone()).await;
+        assert!(error, "{arguments}: {text}");
+        assert!(text.starts_with("refused, nothing ran: "), "{text}");
+        assert!(text.contains(why), "{arguments}: {text}");
+    }
+
+    let test = [("test".to_owned(), "cargo test".to_owned())];
+    let whole = e2e_checks("npx playwright test");
+    let full = Offers {
+        named_tests: true,
+        ..Offers::default()
+    };
+    for (checks, offers, why) in [
+        (
+            test.as_slice(),
+            &full,
+            "there is no check \"e2e\"; this step's checks are: test",
+        ),
+        (&whole, &full, "can't run one spec alone"),
+        (&checks, &Offers::default(), "only a task with full access"),
+    ] {
+        let mut other = Tool::start_offering(&fixture, checks, offers, &[]);
+        let listed = other.ask("tools/list", json!({})).await;
+        let properties = &listed["tools"][0]["inputSchema"]["properties"];
+        assert!(properties.get("spec").is_none(), "{why}: {listed}");
+        let (text, error) = other
+            .call(json!({ "name": "e2e", "spec": "passes.spec.mjs" }))
+            .await;
+        assert!(error, "{text}");
+        assert!(text.contains(why), "{text}");
+    }
+    assert!(!fixture.path().join("ran.jsonl").exists());
+
+    let (text, error) = tool
+        .call(json!({ "name": "e2e", "spec": "passes.spec.mjs" }))
+        .await;
+    assert!(!error, "{text}");
+    assert!(text.contains("; 9 of 10 runs left\n"), "{text}");
 }

@@ -8,7 +8,8 @@
 //! tests that need what the sandbox blocks (loopback above all, and on Windows Git's sh.exe,
 //! which a clone, fetch or push over a local path starts) run too. A test named as
 //! `TARGET::NAME` runs only once its target's own list of tests has it, and one test may run
-//! again and again in one call, to show how often it fails (issue #1940). Only the server's
+//! again and again in one call, to show how often it fails (issue #1940). One browser spec of
+//! check `e2e` runs alone by its file's name (issue #5195). Only the server's
 //! own record of a passing check on the identical tree can stand in for a step's check,
 //! never the model's report or a list of tests it picked.
 
@@ -31,6 +32,7 @@ use crate::changed_tests::{
     Builds, MayLoad, Outcome, Start, Target, TestTargets, may_load, target_of,
 };
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
+use crate::e2e::Spec;
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
 use crate::pulls::claims::CLAIMS_GATE;
@@ -47,7 +49,7 @@ pub const MAX_TESTS: usize = 20;
 /// The most times one call may run a test in a row (`repeat`).
 pub const MAX_REPEAT: u64 = 100;
 /// What a call's arguments may have.
-const ARGUMENTS: [&str; 3] = ["name", "tests", "repeat"];
+const ARGUMENTS: [&str; 4] = ["name", "tests", "repeat", "spec"];
 /// The longest a test's name or path may be.
 const MAX_NAME: usize = 256;
 /// What the runs of the tests a model names go by, in the answer and the check slots' history.
@@ -1617,6 +1619,8 @@ fn shown(item: &str) -> String {
 enum Asked {
     /// One of the step's checks, by name.
     Check(String),
+    /// One browser spec, with check `e2e`.
+    Spec(Spec),
     /// Check `changed`.
     Changed,
     /// Check `claims gate`, of a CI fix of the claims.
@@ -1632,6 +1636,7 @@ impl Asked {
     fn what(&self) -> String {
         match self {
             Self::Check(name) => format!("check {name}"),
+            Self::Spec(spec) => format!("check {}", on_spec(spec)),
             Self::Changed => format!("check {CHANGED}"),
             Self::ClaimsGate => format!("check {CLAIMS_GATE}"),
             Self::Tests(_) => "the tests".to_owned(),
@@ -1770,6 +1775,12 @@ impl Checks {
         names
     }
 
+    /// Whether it runs one browser spec by name: in a step checked with an `e2e` check that can,
+    /// and, as a test the model names, only for a task with full access.
+    fn runs_spec(&self) -> bool {
+        self.offers.named_tests && crate::e2e::takes_spec(&self.checks)
+    }
+
     fn tools(&self) -> Value {
         let names = self.names();
         let deps = if self.deps.is_some() {
@@ -1794,6 +1805,12 @@ impl Checks {
         if self.offers.claims_tests.is_some() {
             description += &format!(
                 " Check {CLAIMS_GATE} runs the claims gate on the claims files of your workspace as it is now, against the tests CI ran, without running any test, as the runtime runs it after you."
+            );
+        }
+        if self.runs_spec() {
+            description += &format!(
+                " With name {0} and spec, a file's name in e2e/tests (page-scroll.spec.mjs), it runs that browser spec alone, outside your sandbox, and says whether tests failed or the setup did, each failed assertion, and where in your workspace the screenshots and traces are. It doesn't count as check {0}, which runs every spec of your change.",
+                crate::e2e::CHECK
             );
         }
         let rust = self
@@ -1844,6 +1861,17 @@ impl Checks {
             properties.insert(
                 "name".to_owned(),
                 json!({ "type": "string", "enum": names, "description": "The check to run" }),
+            );
+        }
+        if self.runs_spec() {
+            properties.insert(
+                "spec".to_owned(),
+                json!({
+                    "type": "string",
+                    "pattern": r"^[A-Za-z0-9][A-Za-z0-9._-]*\.spec\.mjs$",
+                    "maxLength": crate::e2e::MAX_SPEC_NAME,
+                    "description": format!("With name {}: the one browser spec to run, by its file's name in e2e/tests", crate::e2e::CHECK),
+                }),
             );
         }
         let mut schema = json!({ "type": "object", "additionalProperties": false });
@@ -1905,6 +1933,9 @@ impl Checks {
             &arguments["tests"],
             &arguments["repeat"],
         );
+        if !arguments["spec"].is_null() {
+            return self.spec_asked(arguments);
+        }
         if !tests.is_null() {
             if !name.is_null() {
                 return Err("refused, nothing ran: give a check's name or tests, not both".into());
@@ -1950,14 +1981,52 @@ impl Checks {
         } else if name == CLAIMS_GATE && self.offers.claims_tests.is_some() {
             Ok(Asked::ClaimsGate)
         } else {
-            let mut why = format!(
-                "there is no check {name:?}; this step's checks are: {}",
-                self.names().join(", ")
-            );
-            if !self.left_out.is_empty() {
-                why += &format!("; it left out {}", self.left_out.join("; "));
-            }
-            Err(why)
+            Err(self.no_check(name))
+        }
+    }
+
+    /// What it says of a check `name` it doesn't run.
+    fn no_check(&self, name: &str) -> String {
+        let mut why = format!(
+            "there is no check {name:?}; this step's checks are: {}",
+            self.names().join(", ")
+        );
+        if !self.left_out.is_empty() {
+            why += &format!("; it left out {}", self.left_out.join("; "));
+        }
+        why
+    }
+
+    /// The browser spec a call's `arguments` name, with check `e2e` and nothing else, or why it
+    /// runs none, before anything runs.
+    fn spec_asked(&self, arguments: &Value) -> Result<Asked, String> {
+        let check = crate::e2e::CHECK;
+        let refused = |why: String| Err(format!("refused, nothing ran: {why}"));
+        let alone = arguments["tests"].is_null() && arguments["repeat"].is_null();
+        if !alone || arguments["name"] != check {
+            return refused(format!(
+                "spec goes with name {check:?} alone, without tests or repeat"
+            ));
+        }
+        if !self.checks.contains_key(check) {
+            return Err(self.no_check(check));
+        }
+        if !self.offers.named_tests {
+            return refused(format!(
+                "only a task with full access names a spec; run check {check} without spec"
+            ));
+        }
+        if !self.runs_spec() {
+            return refused(format!(
+                "this folder's check {check} can't run one spec alone; run it without spec"
+            ));
+        }
+        let Some(name) = arguments["spec"].as_str() else {
+            return refused("spec is one file's name, as text".to_owned());
+        };
+        match Spec::find(&self.dir, name) {
+            Ok(spec) => Ok(Asked::Spec(spec)),
+            Err(why) => refused(format!("{} {why}", shown(name))),
         }
     }
 
@@ -2151,6 +2220,29 @@ impl Checks {
                     !ran.passed(),
                 );
             }
+            // Never recorded as check e2e's run: it may leave out specs of the change.
+            Asked::Spec(spec) => {
+                let ran = crate::e2e::run_spec(
+                    self.slots.as_ref(),
+                    spec,
+                    &self.checks[crate::e2e::CHECK],
+                    &self.dir,
+                    timeout,
+                    self.offers.step_base.as_deref(),
+                    &mut count,
+                )
+                .await;
+                builds.record_check(&self.dir, began, &ran.result, ran.waited);
+                return said(
+                    format!(
+                        "{first}{}; {} of {MAX_RUNS} runs left\n\n{}",
+                        how_it_went(&on_spec(spec), &ran.result, builds),
+                        MAX_RUNS - self.runs,
+                        ran.answer()
+                    ),
+                    !ran.result.passed,
+                );
+            }
             // As the runtime runs it after the model, from the commit the task started from, and
             // leaving to CI what it does: a pass on fewer tests than it selected says so (#2790).
             Asked::Changed => {
@@ -2265,6 +2357,11 @@ impl Checks {
             !r.passed,
         )
     }
+}
+
+/// What a run of `spec` alone goes by.
+fn on_spec(spec: &Spec) -> String {
+    format!("{} on {}", crate::e2e::CHECK, spec.name())
 }
 
 /// The time a call spent building and running, with waits outside those times.
@@ -4974,6 +5071,78 @@ pub(crate) mod tests {
         assert!(from(Some("abc123")).await.is_some());
         assert!(from(Some("def456")).await.is_none());
         assert!(from(None).await.is_none());
+    }
+
+    /// Issue #5195: one browser spec the model names waits for the machine's one check slot, as
+    /// the check does, and its pass never stands in for the check's: that one runs every spec of
+    /// the change. It is called with the arguments the step's instructions give.
+    #[tokio::test]
+    async fn a_named_spec_takes_a_check_slot_and_never_stands_in_for_the_check() {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let script = r#"import fs from "node:fs";
+fs.writeFileSync("started", "");
+const tests = [{ status: "expected", results: [{ status: "passed" }] }];
+const suites = [{ file: "one.spec.mjs", specs: [{ title: "opens", tests }] }];
+const report = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE;
+if (report) fs.writeFileSync(report, JSON.stringify({ suites }));
+console.log(`base ${process.env.E2E_BASE}, only ${process.env.E2E_ONLY}`);
+"#;
+        write_files(
+            dir,
+            &[
+                (".gitignore", "started\n"),
+                ("scripts/e2e-changed.mjs", script),
+                ("e2e/tests/one.spec.mjs", ""),
+            ],
+        );
+        let command = "node scripts/e2e-changed.mjs";
+        let commands = BTreeMap::from([("e2e".to_owned(), command.to_owned())]);
+        let (runs, mut tool) = step_tool(dir, home.path(), commands);
+        tool.offers.step_base = Some("abc123".into());
+        let slots = || CheckSlots {
+            home: home.path().to_path_buf(),
+            limit: std::num::NonZeroUsize::MIN,
+            quick_secs: 30,
+            gauge: None,
+        };
+        tool.slots = Ok(slots());
+        let held = slots().acquire(|_| panic!("the slot is free")).await;
+        let held = held.unwrap();
+        let file = phase_file(&runs.0);
+        let started = dir.join("started");
+        let waits = async {
+            while !phase(&file).is_some_and(|phase| phase.waiting) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let early = started.exists();
+            drop(held);
+            early
+        };
+        let note = crate::plan::checks_note(&["e2e".to_owned()]);
+        let said = note.split('`').find(|part| part.starts_with('{')).unwrap();
+        let arguments = serde_json::from_str(&said.replace("NAME", "one")).unwrap();
+        let (ran, early) = tokio::join!(call_with(&mut tool, arguments), waits);
+        assert!(!early, "it ran without the slot");
+        let text = text_of(&ran);
+        assert_eq!(ran["isError"], false, "{text}");
+        assert!(
+            text.starts_with("check e2e on one.spec.mjs passed (exit code 0, ")
+                && text.contains(" s for a check slot on this machine); 9 of 10 runs left\n\n")
+                && text.contains("Tests passed: 1 passed."),
+            "{text}"
+        );
+
+        let check = || ToolCheck::Command("e2e", command, Some("abc123"));
+        assert!(runs.reuse(dir, check()).await.is_none());
+        // Without spec the check runs as before, and its pass counts.
+        let whole = call(&mut tool, "e2e").await;
+        assert!(
+            text_of(&whole).ends_with("\n\nbase abc123, only undefined"),
+            "{whole}"
+        );
+        assert!(runs.reuse(dir, check()).await.is_some());
     }
 
     /// Cargo aliases outside the checkout stand in for two versions of the test runner, so

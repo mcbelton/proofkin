@@ -7,7 +7,11 @@
 //! (`PLAYWRIGHT_JSON_OUTPUT_FILE`), which [`parse`] reads. Attachments are read only from
 //! inside the folder the check ran in. A file's hash is in the signed record; its bytes travel
 //! with it unsigned and are saved apart with the run (see [`save_files`]).
+//!
+//! A model at work runs one spec of its change the same way ([`run_spec`], #5195), and is told
+//! what failed and where in its workspace the files are.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,6 +20,7 @@ use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::check_slots::CheckSlots;
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult, sha256_hex};
 
 /// The check's name: a folder check named so is run as Playwright tests.
@@ -33,6 +38,23 @@ pub(crate) const LOCKFILE: &str = "e2e/package-lock.json";
 const CHANGED_SCRIPT: &str = "e2e-changed.mjs";
 /// The environment variable that tells [`CHANGED_SCRIPT`] the commit a step started from.
 const BASE_ENV: &str = "E2E_BASE";
+/// The one that has it run a single spec, by its file's name.
+const ONLY_ENV: &str = "E2E_ONLY";
+/// Where the specs it runs are, in its folder.
+const SPECS_DIR: &str = "e2e/tests";
+/// Where Playwright leaves their screenshots and traces. It empties it as it starts.
+const RESULTS_DIR: &str = "e2e/test-results";
+/// How it exits without a test's result, as its `EXIT` has it: something in the repository to
+/// fix, what the machine lacks, and the time limit.
+const EXIT_INVALID: i32 = 2;
+const EXIT_MACHINE: i32 = 75;
+const EXIT_STOPPED: i32 = 124;
+/// The longest a spec's name may be.
+pub(crate) const MAX_SPEC_NAME: usize = 200;
+/// Characters a spec's answer gives its failed tests, after the first.
+const FAILURES_KEPT: usize = 8_000;
+/// The most screenshots of tests that passed it lists.
+const PASSED_SHOTS: usize = 20;
 
 const MAX_LOCKFILE: u64 = 8 << 20;
 const MAX_SCREENSHOT: u64 = 2 << 20;
@@ -287,22 +309,59 @@ pub(crate) async fn run(
     live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<E2eReport>) {
-    let mut options = CheckOptions {
+    let slots = CheckSlots::for_user();
+    let options = CheckOptions {
         live,
         ..Default::default()
     };
-    let scratch = (name == CHECK).then(|| {
-        std::env::temp_dir().join(format!("proofkin-e2e-{}", uuid::Uuid::new_v4().simple()))
-    });
-    let report_file = scratch.as_ref().and_then(|scratch| {
-        std::fs::create_dir_all(scratch).ok()?;
-        Some(scratch.join("report.json"))
-    });
-    if let Some(file) = &report_file {
-        options.env = environment(file);
+    let slots = slots.as_ref();
+    let (result, _, found) = run_in(slots, name, command, dir, timeout, options, progress).await;
+    (result, found.map(|(report, _)| report))
+}
+
+/// A folder of the worker's for one report, removed with this, also when the run is dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Option<Self> {
+        let name = format!("proofkin-e2e-{}", uuid::Uuid::new_v4().simple());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Self(dir))
     }
-    let mut result =
-        crate::evidence::run_check_live(name, command, dir, timeout, &options, progress).await;
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// [`run`] in a slot of `slots`, with `options`: also how long it waited for the slot, and where
+/// the report's files are.
+async fn run_in(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    name: &str,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    mut options: CheckOptions,
+    progress: impl FnMut(CheckProgress),
+) -> (
+    CheckResult,
+    Option<Duration>,
+    Option<(E2eReport, Locations)>,
+) {
+    let scratch = (name == CHECK).then(Scratch::new).flatten();
+    let report_file = scratch
+        .as_ref()
+        .map(|scratch| scratch.0.join("report.json"));
+    if let Some(file) = &report_file {
+        options.env.extend(environment(file));
+    }
+    let (mut result, waited) =
+        crate::evidence::run_check_options(slots, name, command, dir, timeout, &options, progress)
+            .await;
     let report = match &report_file {
         Some(file) => match read_report(name, file, dir) {
             Ok(report) => report,
@@ -316,10 +375,267 @@ pub(crate) async fn run(
         },
         None => None,
     };
-    if let Some(scratch) = scratch {
-        let _ = std::fs::remove_dir_all(scratch);
+    (result, waited, report)
+}
+
+/// Whether the check [`CHECK`] among `checks` can run one spec by name: only [`CHANGED_SCRIPT`]
+/// reads [`ONLY_ENV`], and any other command would run all its tests.
+pub(crate) fn takes_spec(checks: &BTreeMap<String, String>) -> bool {
+    checks
+        .get(CHECK)
+        .is_some_and(|command| changed_script(command).is_some())
+}
+
+/// The name of a spec file that is in a folder's [`SPECS_DIR`]: nothing else goes to
+/// [`ONLY_ENV`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Spec(String);
+
+impl Spec {
+    /// The spec `name` of the folder `dir`, or why it is none. It takes what the script's own
+    /// `onlySpec` takes, before a slot, a run or a build is spent on it.
+    pub(crate) fn find(dir: &Path, name: &str) -> Result<Self, String> {
+        let plain = name.len() <= MAX_SPEC_NAME
+            && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && name.ends_with(".spec.mjs")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if !plain {
+            return Err(format!(
+                "isn't a spec's file name: give one file of {SPECS_DIR} by its name alone, such \
+                 as page-scroll.spec.mjs"
+            ));
+        }
+        // By the names in the folder, as a path finds a file in another case on Windows.
+        let specs: BTreeSet<String> = std::fs::read_dir(dir.join(SPECS_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".spec.mjs"))
+            .collect();
+        if specs.contains(name) {
+            return Ok(Self(name.to_owned()));
+        }
+        let has = match specs.len() {
+            0 => "no spec".to_owned(),
+            _ => specs.into_iter().collect::<Vec<_>>().join(", "),
+        };
+        Err(format!(
+            "isn't a file of {SPECS_DIR} in your workspace, which has {has}"
+        ))
     }
-    (result, report)
+
+    pub(crate) fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// How a run of one spec went.
+pub(crate) struct SpecRun {
+    /// It passed only if the report has its tests.
+    pub(crate) result: CheckResult,
+    pub(crate) waited: Option<Duration>,
+    report: Option<E2eReport>,
+    locations: Locations,
+}
+
+/// Runs `spec` alone with `command`, the check [`CHECK`] of the folder `dir` ([`takes_spec`]), in
+/// a slot of `slots`, as the check itself runs there for a step that started from `start`.
+pub(crate) async fn run_spec(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    spec: &Spec,
+    command: &str,
+    dir: &Path,
+    timeout: Duration,
+    start: Option<&str>,
+    progress: impl FnMut(CheckProgress),
+) -> SpecRun {
+    let mut options = CheckOptions {
+        env: step_environment(command, start),
+        ..Default::default()
+    };
+    options.env.push((ONLY_ENV.to_owned(), spec.0.clone()));
+    let (mut result, waited, found) =
+        run_in(slots, CHECK, command, dir, timeout, options, progress).await;
+    let (report, mut locations) = found.map_or((None, Locations::new()), |(report, locations)| {
+        (Some(report), locations)
+    });
+    if let Some(report) = &report {
+        save_attached(report, dir, &mut locations);
+    }
+    result.passed &= report.as_ref().is_some_and(|r| !r.tests.is_empty());
+    SpecRun {
+        result,
+        waited,
+        report,
+        locations,
+    }
+}
+
+impl SpecRun {
+    /// What the model is told of it: whether tests failed or none ran, each failed test's error
+    /// and files, and the end of the check's output when the report doesn't say what was wrong.
+    pub(crate) fn answer(&self) -> String {
+        let empty = E2eReport::default();
+        let report = self.report.as_ref().unwrap_or(&empty);
+        let failed = report.count(Status::Failed) > 0;
+        let tally = report.tally();
+        let mut text = match self.result.exit_code {
+            _ if self.result.passed => format!("Tests passed: {tally}."),
+            _ if failed => format!("Tests failed: {tally}."),
+            _ if !report.errors.is_empty() || !report.tests.is_empty() => format!(
+                "No test failed, but Playwright did, outside the tests, as when a spec doesn't \
+                 load: {tally}."
+            ),
+            None => "No test's result: the check didn't finish or couldn't start.".to_owned(),
+            Some(EXIT_MACHINE) => "Setup failed on this machine, so no test ran. It isn't a \
+                                   failed test: don't change the code for it."
+                .to_owned(),
+            Some(EXIT_STOPPED) => {
+                "No test's result: the specs were stopped at the check's time limit.".to_owned()
+            }
+            Some(EXIT_INVALID) => "No test's result: the check's last line says what to fix in \
+                                   the repository. It isn't a failed test."
+                .to_owned(),
+            Some(0) => "No test's result: the check ended without a report of its tests, so what \
+                        ran isn't known."
+                .to_owned(),
+            Some(_) => "Setup failed, so no test ran, as when the test agent doesn't build. It \
+                        isn't a failed test."
+                .to_owned(),
+        };
+        text.push('\n');
+        for error in &report.errors {
+            text += &format!("\n- outside the tests: {}\n", indented(error));
+        }
+        self.add_failures(report, &mut text);
+        self.add_passed_screenshots(report, &mut text);
+        if report.omitted > 0 {
+            text += &format!(
+                "\n{} more attachments are too large to list: look in {RESULTS_DIR}.\n",
+                report.omitted
+            );
+        }
+        if !self.locations.is_empty() {
+            text += "\nThese files are in your workspace until its browser tests run again.\n";
+        }
+        if !self.result.passed && !failed {
+            text += &format!("\n{}", self.result.output.trim_end());
+        }
+        crate::redact::redact(text.trim_end()).0
+    }
+
+    /// Each failed and flaky test, with its error and files.
+    fn add_failures(&self, report: &E2eReport, text: &mut String) {
+        let failures: Vec<&E2eTest> = report
+            .sorted()
+            .into_iter()
+            .take_while(|test| matches!(test.status, Status::Failed | Status::Flaky))
+            .collect();
+        let mut left = FAILURES_KEPT;
+        for (i, test) in failures.iter().enumerate() {
+            let mut entry = format!(
+                "\n- {}: {}",
+                match test.status {
+                    Status::Flaky => "flaky, it passed on a retry",
+                    _ => "failed",
+                },
+                crate::runs::one_line(&test.title)
+            );
+            if let Some(project) = &test.project {
+                entry += &format!(" [{}]", crate::runs::one_line(project));
+            }
+            entry += &format!(", in {}\n", crate::runs::one_line(&test.file));
+            if let Some(error) = &test.error {
+                entry += &format!("  {}\n", indented(error));
+            }
+            let shots = test.screenshots.iter().map(|hash| ("screenshot", hash));
+            let recordings = [("trace", &test.trace), ("video", &test.video)];
+            let recordings = recordings
+                .into_iter()
+                .filter_map(|(what, hash)| Some((what, hash.as_ref()?)));
+            for (what, hash) in shots.chain(recordings) {
+                let place = self.locations.get(hash).map_or("not saved", String::as_str);
+                entry += &format!("  {what}: {place}\n");
+            }
+            let size = entry.chars().count();
+            if i > 0 && size > left {
+                *text += &format!(
+                    "\n…and {} more; their files are in {RESULTS_DIR}.\n",
+                    failures.len() - i
+                );
+                return;
+            }
+            left = left.saturating_sub(size);
+            *text += &entry;
+        }
+    }
+
+    /// Where the screenshots of the tests that passed are.
+    fn add_passed_screenshots(&self, report: &E2eReport, text: &mut String) {
+        let shots: BTreeSet<&str> = report
+            .tests
+            .iter()
+            .filter(|test| test.status == Status::Passed)
+            .flat_map(|test| &test.screenshots)
+            .filter_map(|hash| self.locations.get(hash).map(String::as_str))
+            .collect();
+        if shots.is_empty() {
+            return;
+        }
+        *text += "\nScreenshots of the tests that passed:\n";
+        for shot in shots.iter().take(PASSED_SHOTS) {
+            *text += &format!("- {shot}\n");
+        }
+        if shots.len() > PASSED_SHOTS {
+            *text += &format!("- …and {} more\n", shots.len() - PASSED_SHOTS);
+        }
+    }
+}
+
+/// `text` as the rest of a list's item.
+fn indented(text: &str) -> String {
+    text.trim_end().replace('\n', "\n  ")
+}
+
+/// Saves the screenshots a test attached without a file, which only the report has, beside those
+/// Playwright saved in the folder `dir`, and adds where they are.
+fn save_attached(report: &E2eReport, dir: &Path, locations: &mut Locations) {
+    for file in &report.files {
+        let extension = match file.content_type.as_str() {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => continue,
+        };
+        if locations.contains_key(&file.sha256) {
+            continue;
+        }
+        let name: String = file
+            .name
+            .chars()
+            .take(60)
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let name = format!("{name}-{}.{extension}", &file.sha256[..12]);
+        let save = || -> Option<String> {
+            let bytes = BASE64.decode(file.data.as_deref()?.as_bytes()).ok()?;
+            let place = dir.join(RESULTS_DIR).join("attached");
+            std::fs::create_dir_all(&place).ok()?;
+            let place = place.canonicalize().ok()?;
+            if !place.starts_with(dir.canonicalize().ok()?) {
+                return None;
+            }
+            std::fs::write(place.join(&name), bytes).ok()?;
+            Some(format!("{RESULTS_DIR}/attached/{name}"))
+        };
+        if let Some(location) = save() {
+            locations.insert(file.sha256.clone(), location);
+        }
+    }
 }
 
 /// What the check runs with: the JSON report to `file`, headless as on CI, no HTML report
@@ -335,7 +651,7 @@ fn environment(file: &Path) -> Vec<(String, String)> {
 }
 
 /// The report at `file`, if the check wrote one.
-fn read_report(check: &str, file: &Path, dir: &Path) -> Result<Option<E2eReport>> {
+fn read_report(check: &str, file: &Path, dir: &Path) -> Result<Option<(E2eReport, Locations)>> {
     let Ok(meta) = std::fs::metadata(file) else {
         return Ok(None);
     };
@@ -343,12 +659,21 @@ fn read_report(check: &str, file: &Path, dir: &Path) -> Result<Option<E2eReport>
         bail!("it is over {} MiB", MAX_REPORT >> 20);
     }
     let bytes = std::fs::read(file)?;
-    parse(check, &bytes, dir).map(Some)
+    parse_located(check, &bytes, dir).map(Some)
 }
 
 /// Reads Playwright's JSON report `json` of check `check`, which ran in `dir`: its tests,
 /// screenshots, failure recordings and axe results. Attachments outside `dir` are skipped.
 pub fn parse(check: &str, json: &[u8], dir: &Path) -> Result<E2eReport> {
+    parse_located(check, json, dir).map(|(report, _)| report)
+}
+
+/// Where each of a report's files that Playwright saved is, by hash: its path from the folder
+/// the check ran in, with `/`. It isn't in the signed report.
+type Locations = BTreeMap<String, String>;
+
+/// [`parse`], with where its files are.
+fn parse_located(check: &str, json: &[u8], dir: &Path) -> Result<(E2eReport, Locations)> {
     let report: Value =
         serde_json::from_slice(json).context("it isn't Playwright's JSON report")?;
     if !report.is_object() {
@@ -358,6 +683,7 @@ pub fn parse(check: &str, json: &[u8], dir: &Path) -> Result<E2eReport> {
         dir: dir.to_path_buf(),
         root: dir.canonicalize().ok(),
         left: MAX_FILES_TOTAL,
+        locations: Locations::new(),
         report: E2eReport {
             check: check.to_owned(),
             ..Default::default()
@@ -371,7 +697,7 @@ pub fn parse(check: &str, json: &[u8], dir: &Path) -> Result<E2eReport> {
             parser.report.errors.push(message);
         }
     }
-    Ok(parser.report)
+    Ok((parser.report, parser.locations))
 }
 
 fn list(value: &Value) -> &[Value] {
@@ -399,6 +725,7 @@ struct Parser {
     dir: PathBuf,
     root: Option<PathBuf>,
     left: u64,
+    locations: Locations,
     report: E2eReport,
 }
 
@@ -504,7 +831,7 @@ impl Parser {
 
     /// The axe results a test attached: an array of violations, or axe's whole result.
     fn violations(&mut self, attachment: &Value, test: &str) {
-        let Some((bytes, _)) = self.read(attachment, MAX_SCREENSHOT, false) else {
+        let Some((bytes, ..)) = self.read(attachment, MAX_SCREENSHOT, false) else {
             return;
         };
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -539,8 +866,11 @@ impl Parser {
 
     /// Keeps an attachment of at most `max` bytes as a file of the report; its hash.
     fn attach(&mut self, attachment: &Value, max: u64) -> Option<String> {
-        let (bytes, name) = self.read(attachment, max, true)?;
+        let (bytes, name, location) = self.read(attachment, max, true)?;
         let sha256 = sha256_hex(&bytes);
+        if let Some(location) = location {
+            self.locations.entry(sha256.clone()).or_insert(location);
+        }
         if self.report.file(&sha256).is_none() {
             self.left -= bytes.len() as u64;
             self.report.files.push(E2eFile {
@@ -557,15 +887,20 @@ impl Parser {
         Some(sha256)
     }
 
-    /// An attachment's bytes and file name: its body, or its file if that is inside the
-    /// folder the check ran in. One over `max` (or, when `counted`, over what the report has
+    /// An attachment's bytes, file name and, for a file, where it is ([`Locations`]): its body,
+    /// or its file if that is inside the folder the check ran in. One over `max` (or, when `counted`, over what the report has
     /// left) is left out.
-    fn read(&mut self, attachment: &Value, max: u64, counted: bool) -> Option<(Vec<u8>, String)> {
+    fn read(
+        &mut self,
+        attachment: &Value,
+        max: u64,
+        counted: bool,
+    ) -> Option<(Vec<u8>, String, Option<String>)> {
         let label = attachment["name"].as_str().unwrap_or("attachment");
         let limit = if counted { max.min(self.left) } else { max };
-        let (bytes, name) = if let Some(body) = attachment["body"].as_str() {
+        let (bytes, name, location) = if let Some(body) = attachment["body"].as_str() {
             let bytes = BASE64.decode(body.as_bytes()).ok()?;
-            (bytes, label.to_owned())
+            (bytes, label.to_owned(), None)
         } else {
             let path = Path::new(attachment["path"].as_str()?);
             let path = if path.is_absolute() {
@@ -574,13 +909,9 @@ impl Parser {
                 self.dir.join(path)
             };
             let path = path.canonicalize().ok()?;
-            if !self
-                .root
-                .as_ref()
-                .is_some_and(|root| path.starts_with(root))
-            {
-                return None;
-            }
+            let within = path.strip_prefix(self.root.as_ref()?).ok()?;
+            let parts: Vec<_> = within.iter().map(|part| part.to_string_lossy()).collect();
+            let location = parts.join("/");
             let meta = std::fs::metadata(&path).ok()?;
             if !meta.is_file() {
                 return None;
@@ -593,13 +924,13 @@ impl Parser {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| label.to_owned());
-            (std::fs::read(&path).ok()?, name)
+            (std::fs::read(&path).ok()?, name, Some(location))
         };
         if bytes.len() as u64 > limit {
             self.report.omitted += 1;
             return None;
         }
-        Some((bytes, name))
+        Some((bytes, name, location))
     }
 }
 

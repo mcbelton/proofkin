@@ -135,9 +135,9 @@ pub(crate) use answers::not_done_line;
 pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{
-    WAITS_FOR_HOLDER, admits_step, awaits_offline_peer, preflight_for, preflight_resumed,
-    preflight_resumed_untimed, preflight_untimed, unjudged_schedule, work_folders, work_repo,
-    work_repos,
+    WAITS_FOR_HOLDER, admits_step, awaits_offline_peer, browser_files_changed, preflight_for,
+    preflight_resumed, preflight_resumed_untimed, preflight_untimed, unjudged_schedule,
+    work_folders, work_repo, work_repos,
 };
 pub(crate) use controls::cancellation_text;
 pub use controls::{
@@ -169,6 +169,8 @@ pub use priority::{
     Line, Move, Order, Place, Priority, RunOrder, move_queued_step, move_waiting_plan,
     with_priority,
 };
+#[cfg(test)]
+pub(crate) use prompts::checks_note;
 pub(crate) use prompts::cut_text;
 pub use prompts::{
     Earlier, IssueText, NOT_DONE_NOTE, issue_section, step_prompt, step_prompt_with,

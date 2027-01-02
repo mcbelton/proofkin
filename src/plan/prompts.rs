@@ -21,6 +21,24 @@ pub struct Earlier<'a> {
 pub const NOT_DONE_NOTE: &str = "\n\nIf you couldn't do the work this task asks for, end your \
 answer with the line `NOT DONE: <why>` (as plain text, without the backticks), and only then.";
 
+/// What the task of a step checked with `e2e` says of it (#5195). Whether `run_check` takes one
+/// spec is the worker's to say, in the tool's arguments: its release may not.
+const E2E_NOTE: &str = "\n\nThis task is checked with `e2e`, which runs browser tests on the \
+worker, outside your sandbox. If you have the `run_check` tool, run check `e2e` with it once you \
+have changed the web UI or its browser tests, and fix what your change broke. To run a single \
+spec of `e2e/tests`, call that tool with `{\"name\": \"e2e\", \"spec\": \"NAME.spec.mjs\"}`, the \
+file's name without its folder, but only if the tool has the argument `spec`. Don't run \
+Playwright in your shell: the sandbox blocks the local server its tests open.";
+
+/// What a model step's task says of `checks`, those its worker runs on it: of `e2e`, or nothing.
+pub(crate) fn checks_note(checks: &[String]) -> &'static str {
+    if checks.iter().any(|check| check == crate::e2e::CHECK) {
+        E2E_NOTE
+    } else {
+        ""
+    }
+}
+
 /// `text` cut to `max` characters, saying so.
 pub(crate) fn cut_text(text: &str, max: usize) -> String {
     let mut cut: String = text.chars().take(max).collect();
@@ -157,6 +175,21 @@ mod tests {
 
     use super::*;
     use crate::plan::{Plan, StepState};
+
+    /// Issue #5195: only a task its worker checks with `e2e` is told of that check, and that a
+    /// single spec goes to `run_check` where the tool takes one.
+    #[test]
+    fn only_a_task_checked_with_e2e_is_told_how_to_run_browser_tests() {
+        let note = checks_note(&["test".into(), "e2e".into()]);
+        for said in [
+            "run check `e2e`",
+            "only if the tool has the argument `spec`",
+        ] {
+            assert!(note.contains(said), "{said:?} in {note}");
+        }
+        assert_eq!(checks_note(&["test".into(), "e2e-smoke".into()]), "");
+        assert_eq!(checks_note(&[]), "");
+    }
 
     #[test]
     fn an_approvals_text_has_no_external_content_wrappers() {

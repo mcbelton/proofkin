@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "E2E-RUN-CHECK-SPEC",
+      "area": "checks",
+      "claim": "In a step checked with an e2e check that runs e2e-changed.mjs, a model with full access runs one browser spec with run_check by its file's name in e2e/tests (#5195). The name reaches the check only in E2E_ONLY, and only once the workspace has that file: a path, an option, a shell character, another case, an argument or environment of the model's own, or a spec without such a check or full access is refused before anything runs, and isn't counted. The answer gives each failed test's error and the paths of its screenshots, trace and video in the workspace, where a screenshot attached without a file is saved too, and tells tests that failed from a setup that did, a spec that doesn't load, a run without a report and       one that timed out. The run waits for a check slot as the check does, and its pass never stands in for the check's own. Proved with a stand-in for the script and a saved report, and through this repository's own script with stand-ins for npm, Cargo and Playwright, without a browser.",
+      "tests": [
+              "checks_tool::a_named_spec_runs_through_the_real_runner_to_its_assertions_and_screenshots",
+        "checks_tool::a_named_browser_spec_returns_its_failed_assertions_and_where_its_screenshots_are",
+        "checks_tool::a_browser_spec_that_couldnt_run_is_told_apart_from_failed_tests",
+        "checks_tool::a_spec_that_isnt_a_name_in_the_workspace_or_has_no_check_is_refused",
+        "lib::checks_mcp::a_named_spec_takes_a_check_slot_and_never_stands_in_for_the_check"
+      ]
+    }
+  ]
+}

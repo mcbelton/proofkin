@@ -39,7 +39,9 @@ use super::placement::{
     waits_for_member,
 };
 use super::priority::RunLine;
-use super::prompts::{Earlier, NOT_DONE_NOTE, approval_text, issue_section, step_prompt_with};
+use super::prompts::{
+    Earlier, NOT_DONE_NOTE, approval_text, checks_note, issue_section, step_prompt_with,
+};
 use super::pull_requests::{
     ApprovalNews, PullRequestRoutes, branch_holder, changes_wait, delegated_review, left_to_ci,
     note_finished, plan_checks, pr_ask, pr_branch, pr_branch_sources, pr_commit, pr_description,
@@ -3590,6 +3592,8 @@ pub(crate) async fn run_plan_reporting(
                         task.prompt = guarded;
                     }
                     if step.runs_model() {
+                        // Of the checks its worker runs, not those left to CI above.
+                        task.prompt += checks_note(&task.checks);
                         task.prompt += NOT_DONE_NOTE;
                     }
                     if let Some(levels) = step.team {

@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-E2E-5195",
+      "area": "plans",
+      "claim": "A drafted model step whose text says it changes files in ui/ or e2e/ gets e2e once, after its own checks in their order, when a connected peer it can go to shares the step's folder with that check and full access and can run the step's other checks too: its peer, or a member of its squad or of #any. A step that only reads those files, has access=read, is told to change nothing or changes other files gets none, and neither does one whose eligible peers lack the check in its folder, or whose fallback squad could then no longer take it. The drafting model is told of the check, and of the folders that offer it, only when a connected peer's folder does.",
+      "tests": [
+        "lib::plan_draft::a_draft_checks_steps_that_change_the_web_ui_or_its_browser_tests_with_e2e",
+        "lib::plan_draft::a_draft_adds_e2e_after_a_steps_own_checks_and_never_twice",
+        "lib::plan_draft::a_draft_adds_no_e2e_to_a_step_that_only_reads_the_web_ui_or_changes_other_files",
+        "lib::plan_draft::a_draft_adds_e2e_to_a_squad_step_when_one_of_its_members_offers_it",
+        "lib::plan_draft::a_draft_without_an_eligible_worker_neither_adds_nor_advertises_e2e",
+        "lib::plan_draft::a_draft_adds_e2e_to_a_step_with_a_fallback_only_where_the_squad_can_take_it_too",
+        "plan_draft::a_draft_on_any_gets_e2e_when_one_connected_worker_offers_it"
+      ]
+    },
+    {
+      "id": "STEP-E2E-NOTE-5195",
+      "area": "plans",
+      "claim": "The instructions of a model step its worker checks with e2e, and of no other,       say to run that check with run_check, to name a single spec there only if the tool has the argument spec, with arguments that tool takes, and not to run Playwright in the shell.",
+      "tests": [
+              "lib::checks_mcp::a_named_spec_takes_a_check_slot_and_never_stands_in_for_the_check",
+        "lib::plan::prompts::only_a_task_checked_with_e2e_is_told_how_to_run_browser_tests",
+        "agents::only_a_step_checked_with_e2e_is_told_how_to_run_browser_tests"
+      ]
+    }
+  ]
+}

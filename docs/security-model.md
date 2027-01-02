@@ -1204,7 +1204,12 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
     an argument the tool doesn't take, no names at all, or more than 20;
   - one named test again and again (`repeat`, at most 100), to show how flaky it is: it
     stops at the call's time limit and says how many runs it made, passed and failed, the
-    slowest, and what the first failure printed.
+    slowest, and what the first failure printed;
+  - one browser spec (`spec`), where the step's `e2e` check runs `e2e-changed.mjs`: by its
+    file's name in `e2e/tests/`, which the check gets in `E2E_ONLY` and nowhere else. A name
+    with a path, a space or any character but letters, digits, `.`, `_` and `-`, or of no
+    file there, is refused before anything runs
+    ([one spec](web-ui.md#giving-a-worker-the-ux-check)).
 
   These run as the checks after the model do: outside the sandbox, with your rights, in the
   workers' check slots, each call one run of at most 30 minutes, at most 10 calls a task:
