@@ -3217,10 +3217,12 @@ Your task:
         // CI is the step's gate, as for the checks its plan left to it (#2790). Only for
         // requesters that know it, which verify such a record.
         let mut left_to_ci = left_to_ci;
+        let mut left_to_ci_warning = None;
         if task.timeouts_to_ci
-            && let Some(why) = changed_left_to_ci(&mut results, &mut left_to_ci)
+            && let Some(left) = changed_left_to_ci(&mut results, &mut left_to_ci)
         {
-            updates.push(why);
+            updates.push(left.why);
+            left_to_ci_warning = left.unmapped.filter(|_| task.left_to_ci_warnings);
         }
         output = with_task_notes(output, &updates);
         for r in &mut results {
@@ -3254,6 +3256,7 @@ Your task:
         evidence.context.extend(labeled);
         evidence.attempts = used;
         evidence.record_step_checks(results, left_to_ci);
+        evidence.left_to_ci_warning = left_to_ci_warning;
         evidence.perf = perf_reports;
         evidence.not_affected = not_affected;
         evidence.fallback = fallback.clone();
@@ -3550,23 +3553,36 @@ fn changed_timeout(result: &mut CheckResult, pull_request_ci: bool, timeouts_to_
     }
 }
 
+/// A check changed left to the pull request's CI ([`changed_left_to_ci`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ChangedLeftToCi {
+    /// Why it left its tests to that CI, with `unmapped` if there is one, for the step's result.
+    pub(super) why: String,
+    /// Its warning of tests no Cargo target is known to hold
+    /// ([`crate::changed_tests::unmapped_note`]).
+    unmapped: Option<String>,
+}
+
 /// Moves the check changed of `results` that left its selection to the pull request's CI
 /// ([`crate::changed_tests::choose`], #2790) to the checks left to that CI, `left`: it ran no
-/// test, so it is no pass, and that CI is the step's gate. Returns why it left them, for the
-/// step's result; none if no such check is there.
+/// test, so it is no pass, and that CI is the step's gate. None if no such check is there.
 pub(super) fn changed_left_to_ci(
     results: &mut Vec<CheckResult>,
     left: &mut Vec<String>,
-) -> Option<String> {
+) -> Option<ChangedLeftToCi> {
     let at = results
         .iter()
         .position(|r| changed_ran_no_test(r).is_some())?;
     let result = results.remove(at);
-    let why = changed_ran_no_test(&result)?;
+    let mut why = format!("Check changed: {}", changed_ran_no_test(&result)?);
+    let unmapped = crate::changed_tests::unmapped_note(&result).map(str::to_owned);
+    if let Some(note) = &unmapped {
+        why += &format!(" {note}");
+    }
     if !left.contains(&result.name) {
         left.push(result.name);
     }
-    Some(format!("Check changed: {why}"))
+    Some(ChangedLeftToCi { why, unmapped })
 }
 
 /// Why check changed `r` passed without running a test: the line saying it left its selection
@@ -4638,8 +4654,11 @@ mod tests {
         ];
         let mut left = Vec::new();
         assert_eq!(
-            changed_left_to_ci(&mut results, &mut left).as_deref(),
-            Some(format!("Check changed: {why}").as_str())
+            changed_left_to_ci(&mut results, &mut left),
+            Some(ChangedLeftToCi {
+                why: format!("Check changed: {why}"),
+                unmapped: None,
+            })
         );
         assert_eq!(left, ["changed"]);
         assert_eq!(results.len(), 1);
@@ -4661,6 +4680,32 @@ mod tests {
         let mut left = Vec::new();
         assert_eq!(changed_left_to_ci(&mut results, &mut left), None);
         assert_eq!((results.len(), left.len()), (1, 0));
+    }
+
+    /// A `changed` left to the pull request's CI gives up its result, not its warning of tests
+    /// no Cargo target holds: the step's output and its signed record keep it.
+    #[test]
+    fn a_changed_check_left_to_ci_keeps_its_unmapped_warning_in_the_signed_record() {
+        let why = "left to CI: changed selects 1 of 4 tests (an estimated 30 min).";
+        let note = "Not run: the tests in `tests/x/y.rs`, which no Cargo target is known to hold.";
+        let output = format!("{why}\n{note}");
+        let mut results = vec![check(crate::spec::CHANGED, Some(0), &output)];
+        let mut names = Vec::new();
+        let left = changed_left_to_ci(&mut results, &mut names).unwrap();
+        assert_eq!(left.why, format!("Check changed: {why} {note}"));
+        assert_eq!(left.unmapped.as_deref(), Some(note));
+        assert!(results.is_empty());
+
+        let key = iroh::SecretKey::generate();
+        let mut e = Evidence::new(EvidenceKind::Task, "w1", key.public(), key.public(), 1);
+        e.record_step_checks(results, names);
+        let without = serde_json::to_value(&e).unwrap();
+        assert!(without.get("left_to_ci_warning").is_none());
+        e.left_to_ci_warning = left.unmapped;
+        let mut signed = e.sign("ok", &key);
+        signed.verify_record().unwrap();
+        signed.left_to_ci_warning = None;
+        assert!(signed.verify_record().is_err());
     }
 
     /// Issue #2790: the same timeout still fails the step where the pull request's CI doesn't
