@@ -11,8 +11,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub(super) use shell_places::sets_temp;
+use serde_json::Value;
+
 use shell_places::{Places, Wildcards};
+pub(super) use shell_places::{SESSION_REFUSAL, sets_temp};
 use tools::{FoundTool, NODE, POWERSHELL, PYTHON, Search, Tool};
 
 /// Why a shell command that names the home folder is refused, and one that names a URL.
@@ -1342,6 +1344,72 @@ impl WriteRefusal {
     }
 }
 
+/// The permission request `asked` with its shell command as [`shell_places::with_temp_for`] gives
+/// it, and each other text as [`shell_places::path_with_temp_for`] does, names of fields too: the
+/// Copilot CLI lists some paths as those. `None` if they give none for one.
+fn with_temp_for(folder: &Path, asked: &Value) -> Option<Value> {
+    Some(match asked {
+        Value::String(text) => Value::String(shell_places::path_with_temp_for(folder, text)?),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| with_temp_for(folder, item))
+            .collect::<Option<_>>()?,
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| {
+                    let value = match value {
+                        Value::String(text) if name == "fullCommandText" => {
+                            Value::String(shell_places::with_temp_for(folder, text)?)
+                        }
+                        other => with_temp_for(folder, other)?,
+                    };
+                    Some((shell_places::path_with_temp_for(folder, name)?, value))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
+/// A patch of the files that `patch` names, with each path in `folder` as
+/// [`shell_places::path_with_temp_for`] gives it. `None` if it gives none for one, or if no path is
+/// in `folder`.
+fn patch_with_temp_for(folder: &Path, patch: &str) -> Option<Value> {
+    let named = patch_paths(patch).ok()?;
+    let named: Vec<&str> = named.iter().map(|path| unwrapped_target(path)).collect();
+    let instead = named
+        .iter()
+        .map(|path| {
+            // [`Workspace::check_patch`] also reads it without any quote at its ends.
+            shell_places::path_with_temp_for(folder, unquoted_target(path))?;
+            shell_places::path_with_temp_for(folder, path)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let headers = instead
+        .iter()
+        .map(|path| format!("*** Update File: {path}\n"));
+    (instead != named).then(|| Value::String(headers.collect()))
+}
+
+/// The path `path` of a patch's header without quotes around it.
+fn unquoted_target(path: &str) -> &str {
+    path.trim_matches(|c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace())
+}
+
+/// The path `path` of a patch's header without the pairs of quotes around it: a quote at one end
+/// only is part of the file's name.
+fn unwrapped_target(mut path: &str) -> &str {
+    let inner = |path| {
+        let mut quotes = ['"', '\'', '`'].into_iter();
+        quotes.find_map(|quote| str::strip_suffix(str::strip_prefix(path, quote)?, quote))
+    };
+    while let Some(text) = inner(path) {
+        path = text;
+    }
+    path
+}
+
 /// A task's workspace, canonicalized once so symlinks and `..` can't escape it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -1367,6 +1435,8 @@ pub struct Workspace {
     /// Whether the sandbox its shell commands run in surely denies paths and the network
     /// ([`Self::with_sandbox`]).
     sandboxed: bool,
+    /// The folder that holds its Copilot sessions' own folders ([`Self::with_sessions`]).
+    sessions: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -1377,7 +1447,7 @@ impl Workspace {
 
     /// The workspace `dir`, where nothing in the folders `profile` (absolute paths) is read or
     /// written, wherever a path leads ([`Self::in_profile`]).
-    fn with_profile(dir: &Path, profile: &[PathBuf]) -> std::io::Result<Self> {
+    pub(super) fn with_profile(dir: &Path, profile: &[PathBuf]) -> std::io::Result<Self> {
         let root = std::fs::canonicalize(dir)?;
         let profile = profile
             .iter()
@@ -1393,7 +1463,61 @@ impl Workspace {
             changes: Vec::new(),
             refusals: None,
             sandboxed: false,
+            sessions: None,
         })
+    }
+
+    /// This workspace, whose Copilot CLI has its home in `home`. It allows nothing more: a
+    /// refusal only says it when it is for a session's own folder there ([`Self::refused_in`]).
+    pub(crate) fn with_sessions(mut self, home: Option<&Path>) -> Self {
+        self.sessions = home.map(|home| home.join(crate::housekeeping::SESSION_STATE));
+        self
+    }
+
+    /// What the model of the Copilot session `id` is told of what it `asked`, which `judge`
+    /// refused for `reason`: [`SESSION_REFUSAL`] if that session's own folder is all it is
+    /// refused for, so that `judge` would take it with the workspace's temp folder in its place,
+    /// else `reason`. It stays refused either way (#5151). `asked` is a permission request, or the
+    /// text of a patch.
+    pub(crate) fn refused_in(
+        &self,
+        id: &str,
+        asked: &Value,
+        reason: String,
+        judge: &dyn Fn(&Self, &Value) -> Option<String>,
+    ) -> String {
+        let one_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let Some(sessions) = &self.sessions else {
+            return reason;
+        };
+        if id.is_empty() || !id.chars().all(one_name) {
+            return reason;
+        }
+        let folder = sessions.join(id);
+        let instead = match asked {
+            Value::String(patch) => patch_with_temp_for(&folder, patch),
+            request => with_temp_for(&folder, request),
+        };
+        let Some(instead) = instead else {
+            return reason;
+        };
+        let command = instead["fullCommandText"].as_str();
+        if command.is_some_and(shell_places::may_leave_temp) {
+            return reason;
+        }
+        // What it would be refused for then is no refusal of the model's own request.
+        let unrecorded = Self {
+            refusals: None,
+            ..self.clone()
+        };
+        if instead != *asked
+            && judge(&unrecorded, &instead).is_none()
+            && !(command.is_some() && shell_places::links_out(&folder))
+        {
+            SESSION_REFUSAL.to_owned()
+        } else {
+            reason
+        }
     }
 
     /// This workspace, whose shell commands run in a sandbox that denies paths and the network
@@ -1654,13 +1778,12 @@ impl Workspace {
     /// refused path refuses the whole patch, and so does a patch whose paths can't be read
     /// ([`patch_paths`]). Every path is checked, so that each refused one is recorded.
     pub fn check_patch(&self, patch: &str) -> Option<String> {
-        let quote = |c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace();
         match patch_paths(patch) {
             Ok(paths) => paths
                 .iter()
                 .filter_map(|path| {
                     self.check_write(path)
-                        .or_else(|| self.check_write(path.trim_matches(quote)))
+                        .or_else(|| self.check_write(unquoted_target(path)))
                 })
                 .fold(None, |first, reason| first.or(Some(reason))),
             Err(reason) => Some(reason),
@@ -1829,7 +1952,7 @@ impl Workspace {
             let names = |word: &str| self.is_program(word) || self.in_outputs(word);
             let is_path = match (plain && !doubled, literal) {
                 (true, _) => names(word),
-                (false, true) => unquoted(word).is_some_and(|word| self.is_program(&word)),
+                (false, true) => unquoted(word).is_some_and(|word| names(&word)),
                 (false, false) => false,
             };
             if alone && is_path {
@@ -4216,6 +4339,21 @@ pub(crate) mod tests {
         assert_eq!(command(&own), None);
         let why = command(&other).unwrap_or_default();
         assert!(why.contains("may contain credentials"), "{why}");
+        // Also where PowerShell reads two apostrophes in single quotes as the one in the path.
+        if cfg!(windows) {
+            let home = machine.path().join("Zoe O'Brien");
+            let all = home.join(PRIVATE_OUTPUTS).join("desk");
+            let (own, other) = (all.join("outputs-1"), all.join("outputs-2"));
+            write_files(&own, &["saved.txt"]);
+            write_files(&other, &["saved.txt"]);
+            let session = ws(review.path()).with_outputs(&own);
+            let refused = |folder: &Path| {
+                let saved = folder.join("saved.txt").display().to_string();
+                session.check_command(&format!("Get-Content '{}'", saved.replace('\'', "''")))
+            };
+            assert_eq!(refused(&own), None);
+            assert!(refused(&other).is_some());
+        }
         // The other files of a workspace that holds them stay its own.
         std::fs::write(home.join("notes.txt"), "its own").unwrap();
         assert_eq!(read(&ws(&home), &home.join("notes.txt")), None);

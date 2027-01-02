@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::llm::policy::SESSION_REFUSAL;
 
 /// A task's session hooks. An `apply_patch` call is refused before it runs if a path its
 /// patch touches is refused ([`patch_refusal`]), so no part of it is applied, and an MCP
@@ -67,10 +68,27 @@ impl SessionHooks for TaskHooks {
     async fn on_pre_tool_use(
         &self,
         input: PreToolUseInput,
-        _ctx: HookContext,
+        ctx: HookContext,
     ) -> Option<PreToolUseOutput> {
         let args = serde_json::to_value(&input.tool_args).unwrap_or_default();
-        self.before_tool(&input.tool_name, &args)
+        let mut output = self.before_tool(&input.tool_name, &args)?;
+        if input.tool_name == PATCH_TOOL
+            && let Some(reason) = output.permission_decision_reason.take()
+        {
+            let judge = |workspace: &Workspace, args: &Value| {
+                patch_refusal(self.access, workspace, args)
+                    .map(|reason| format!("denied by proofkin: {reason}"))
+            };
+            let id = ctx.session_id.as_str();
+            let patch = Value::String(patch_text(&args));
+            let said = self.workspace.refused_in(id, &patch, reason, &judge);
+            output.permission_decision_reason = Some(if said == SESSION_REFUSAL {
+                format!("denied by proofkin: {said}")
+            } else {
+                said
+            });
+        }
+        Some(output)
     }
 
     async fn on_post_tool_use(
@@ -275,12 +293,23 @@ impl AccessPolicy {
         req: &Value,
         env: &dyn Fn(&str) -> Option<PathBuf>,
     ) -> Option<String> {
+        self.judge(&self.workspace, kind, req, env)
+    }
+
+    /// [`Self::request_refusal`] with the rules of `workspace`.
+    fn judge(
+        &self,
+        workspace: &Workspace,
+        kind: Option<&PermissionRequestKind>,
+        req: &Value,
+        env: &dyn Fn(&str) -> Option<PathBuf>,
+    ) -> Option<String> {
         let sent = match (kind, &self.temp) {
             (Some(PermissionRequestKind::Shell), Some(temp)) => as_sent(req, temp, env),
             _ => None,
         };
         let req = sent.as_ref().unwrap_or(req);
-        refusal(self.access, &self.workspace, kind, req)
+        refusal(self.access, workspace, kind, req)
     }
 }
 
@@ -750,7 +779,7 @@ fn cli_env(name: &str) -> Option<PathBuf> {
 impl PermissionHandler for AccessPolicy {
     async fn handle(
         &self,
-        _sid: SessionId,
+        sid: SessionId,
         _rid: RequestId,
         data: PermissionRequestData,
     ) -> PermissionResult {
@@ -773,7 +802,13 @@ impl PermissionHandler for AccessPolicy {
         } else if data.kind == Some(PermissionRequestKind::Mcp) {
             mcp_refusal(&self.mcp, &req)
         } else {
-            self.request_refusal(data.kind.as_ref(), &req, &cli_env)
+            let kind = data.kind.as_ref();
+            self.request_refusal(kind, &req, &cli_env).map(|reason| {
+                self.workspace
+                    .refused_in(sid.as_str(), &req, reason, &|workspace, req| {
+                        self.judge(workspace, kind, req, &cli_env)
+                    })
+            })
         };
         match reason {
             None => PermissionResult::approve_once(),
@@ -1052,6 +1087,351 @@ mod tests {
             closed: AtomicBool::new(false),
         };
         (hooks, policy)
+    }
+
+    /// A made-up machine: a workspace, and beside it a profile folder with a secret and the
+    /// folders of two Copilot sessions, `own` and `other`. Nothing of a real profile.
+    struct Machine {
+        dir: tempfile::TempDir,
+        /// The workspace as it was before it knew where sessions have their folders.
+        before: Workspace,
+        hooks: TaskHooks,
+        policy: AccessPolicy,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path().join("work");
+            let profile = dir.path().join("home/.proofkin/profiles/me");
+            std::fs::create_dir_all(&work).unwrap();
+            for id in ["own", "own-2", "other"] {
+                let folder = profile.join("copilot/session-state").join(id);
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("plan.md"), "made up").unwrap();
+            }
+            std::fs::write(profile.join("token.json"), "made up").unwrap();
+            let before = Workspace::with_profile(&work, std::slice::from_ref(&profile)).unwrap();
+            let after = before.clone().with_sessions(Some(&profile.join("copilot")));
+            let (hooks, policy) = shell_session(&after, &temp_folder(&work));
+            Self {
+                dir,
+                before,
+                hooks,
+                policy,
+            }
+        }
+
+        /// The path of `rel` in the profile folder, with `/` or `\\` all through.
+        fn path(&self, rel: &str, slash: &str) -> String {
+            let path = self.dir.path().join("home/.proofkin/profiles/me").join(rel);
+            path.to_str().unwrap().replace(['/', '\\'], slash)
+        }
+
+        /// What the model of the session `id` is told of its request `req`, which must be refused.
+        async fn told(&self, id: &str, req: &Value) -> String {
+            let data = serde_json::from_value(req.clone()).unwrap();
+            let answer = self.policy.handle(id.into(), "1".into(), data).await;
+            let PermissionResult::Decision { decision, .. } = &answer else {
+                panic!("{req}: {answer:?}");
+            };
+            let answer = serde_json::to_value(decision).unwrap();
+            assert_eq!(answer["kind"], "reject", "{req}");
+            answer["feedback"].as_str().unwrap().to_owned()
+        }
+
+        /// The request for the shell command `command`, for which the CLI lists `paths`.
+        fn shell(&self, command: &str, paths: &[&str]) -> Value {
+            cli_request(&self.hooks, "powershell", command, &[], paths)
+        }
+
+        /// What `req`, of kind `kind`, was refused with before there was a reason for the
+        /// session's own folder.
+        fn said_before(&self, kind: PermissionRequestKind, req: &Value) -> String {
+            let policy = AccessPolicy {
+                workspace: self.before.clone(),
+                ..shell_session(&self.before, &temp_folder(self.before.root())).1
+            };
+            let reason = policy.request_refusal(Some(&kind), req, &cli_env);
+            format!("denied by proofkin: {}", reason.expect("refused before"))
+        }
+    }
+
+    const OWN_SESSION: &str = "denied by proofkin: your session folder isn't reachable here: \
+                               keep files in `.proofkin-tmp`";
+
+    /// What separates the names of a path: elsewhere than on Windows, `\` is part of a name.
+    const SLASHES: &[&str] = if cfg!(windows) { &["/", "\\"] } else { &["/"] };
+
+    /// #5151: a shell command that is refused only for its own session's folder says just that,
+    /// however it names the folder.
+    #[tokio::test]
+    async fn a_command_refused_for_its_own_session_folder_says_so_in_one_line() {
+        let machine = Machine::new();
+        let variable = if cfg!(windows) { "$d" } else { "d" };
+        for &slash in SLASHES {
+            let own = machine.path("copilot/session-state/own", slash);
+            let plan = format!("{own}{slash}plan.md");
+            let mut commands = vec![
+                format!("cat {own}"),
+                format!("cat '{own}'"),
+                format!("cat \"{own}\""),
+                format!("cat {plan}"),
+                format!("cat '{plan}'"),
+                format!("{variable}='{own}'; ls $d"),
+                format!("{variable}=\"{own}\"; ls $d"),
+                format!("{variable}='{own}'; cat \"$d{slash}plan.md\""),
+                format!("cat '{own}{slash}files{slash}dirname.txt'"),
+                format!("cat {own}{slash}files{slash}find-replace.md"),
+                format!("cat '{own}{slash}my files{slash}dirname.txt'"),
+                format!("{variable}='{own}'; cat \"$d{slash}files{slash}dirname.txt\""),
+            ];
+            if cfg!(windows) {
+                commands.push(format!("ls '{own}' | % {{ $_.Name }}"));
+                commands.push(format!(
+                    "if (Test-Path '{own}') {{ ls \"{own}{slash}files\" }}"
+                ));
+                commands.push(format!(
+                    "Get-Content ('{own}{slash}files{slash}dirname.txt')"
+                ));
+                commands.push(format!("$d='{own}'; $n=$($d).Length; ls $d"));
+            }
+            for command in commands {
+                let named = [own.as_str()];
+                for listed in [&named[..], &[]] {
+                    let req = machine.shell(&command, listed);
+                    assert_eq!(machine.told("own", &req).await, OWN_SESSION, "{command}");
+                }
+            }
+        }
+    }
+
+    /// #5151: another session's folder, the profile folder and its secrets keep the reason they
+    /// had, also in a command that names the session's own folder too or goes on from it, and so
+    /// does the folder itself for any other session.
+    #[tokio::test]
+    async fn another_session_and_the_profile_keep_their_refusals() {
+        let machine = Machine::new();
+        for &slash in SLASHES {
+            let own = machine.path("copilot/session-state/own", slash);
+            let mut commands = vec![
+                format!("Get-Content '{own}{slash}..{slash}other{slash}plan.md'"),
+                format!("cd '{own}'; Get-Content ..{slash}other{slash}plan.md"),
+                format!("$d='.'; Get-Content \"{own}{slash}.$d{slash}other{slash}plan.md\""),
+                format!("$d='.'; cd '{own}'; Get-Content \".$d{slash}other{slash}plan.md\""),
+                format!("Get-Content {own}{slash}'.'.{slash}other{slash}plan.md"),
+                format!("Get-Content {own}{slash}.`.{slash}other{slash}plan.md"),
+                format!("Get-Content {own}{slash}.?{slash}other{slash}plan.md"),
+                format!("Get-Content ('{own}' + '-2{slash}plan.md')"),
+                format!("$d='{own}'; Get-Content \"$d-2{slash}plan.md\""),
+                format!("$d='{own}'; Get-Content \"${{d}}-2{slash}plan.md\""),
+                format!("$d='{own}'; Get-Content $d'-2{slash}plan.md'"),
+                format!("$d='{own}'; $d += '-2'; Get-Content $d"),
+                format!("$d='{own}'; Get-Content \"$d.bak{slash}plan.md\""),
+                format!("$d='{own}'; Get-Content \"$($d).bak{slash}plan.md\""),
+                format!("$d='{own}'; tool --in=$d.bak{slash}plan.md"),
+                format!("$d='{own}'; tool --in=$($d).bak{slash}plan.md"),
+                format!("$d='{own}'; tool --in=$(($d)).bak{slash}plan.md"),
+                format!("$d='{own}'; tool --in=\"$d\".bak{slash}plan.md"),
+                format!("$d='{own}'; $x=''; tool $x$($d).bak{slash}plan.md"),
+                format!("d='{own}'; ls \"${{d/own/other}}\""),
+                format!("ls ({own}{slash}dirname '{own}')"),
+                format!("ls (& '{own}{slash}dirname' '{own}')"),
+                format!("d='{own}'; cat \"$d.Name{slash}plan.md\""),
+                format!("$d='{own}'; Get-Content \"$d notes.txt\""),
+                format!("$d='{own}'; Get-Content \"$($d) notes.txt\""),
+                format!("$d='{own}'; Get-Content \"$d\"' notes.txt'"),
+                format!("Get-Content '{own} notes.txt'"),
+                format!("Get-Content \"{own};notes.txt\""),
+                format!("Get-Content {own}' notes.txt'"),
+                format!("ls (Split-Path '{own}{slash}files{slash}dirname.txt')"),
+                format!("ls \"$(dirname '{own}')\""),
+                format!("d='{own}'\ncat \"${{d%/*}}{slash}other{slash}plan.md\""),
+                format!("$d='{own}'; ls (Join-Path (Split-Path $d) other)"),
+                format!("ls (Get-Item '{own}').Parent.FullName"),
+                format!("Get-ChildItem (Get-Item '{own}').PSParentPath"),
+                format!("Get-Item '{own}' | % PSParentPath | Get-ChildItem"),
+            ];
+            if !cfg!(windows) {
+                commands.push(format!("cat {own}\\ notes.txt"));
+                commands.push(format!("cat {own}\\plan.md"));
+                commands.push(format!("cat {own},notes.txt"));
+                commands.push(format!("cat '{own}',notes.txt"));
+                commands.push(format!("d='{own}'; cat $d,notes.txt"));
+                commands.push(format!("cat {own}}}"));
+            }
+            for rel in [
+                "copilot/session-state/other/plan.md",
+                "copilot/session-state/own-2/plan.md",
+                "copilot/session-state",
+                "token.json",
+                "",
+            ] {
+                let path = machine.path(rel, slash);
+                commands.push(format!("Get-Content '{path}'"));
+                commands.push(format!("Get-Content '{own}'; Get-Content '{path}'"));
+                commands.push(format!("Get-Content '{path}'; Get-Content '{own}'"));
+            }
+            for command in commands {
+                let req = machine.shell(&command, &[]);
+                let told = machine.told("own", &req).await;
+                assert_eq!(told, machine.said_before(Shell, &req), "{command}");
+                assert_ne!(told, OWN_SESSION, "{command}");
+            }
+            let req = machine.shell(&format!("Get-Content '{own}'"), &[]);
+            for id in ["other", "", ".."] {
+                let told = machine.told(id, &req).await;
+                assert_eq!(told, machine.said_before(Shell, &req), "{id:?}");
+            }
+        }
+    }
+
+    /// #5151: a command keeps the reason it had where a link in the session's own folder, or that
+    /// folder itself, leads out of it, however the command gets there.
+    #[tokio::test]
+    async fn a_command_keeps_its_refusal_where_a_link_leads_out_of_the_session_folder() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = Machine::new();
+        let slash = std::path::MAIN_SEPARATOR_STR;
+        let path = |rel: &str| machine.path(&format!("copilot/session-state/{rel}"), slash);
+        let link = |target: &str, at: &str| {
+            link_dir(Path::new(&path(target)), Path::new(&path(at)));
+        };
+        let (own, linked) = (path("own"), path("linked"));
+        std::fs::create_dir_all(path("own/files")).unwrap();
+        link("own/files", "own/inside");
+        let plan = machine.shell(&format!("cat '{own}{slash}plan.md'"), &[]);
+        assert_eq!(machine.told("own", &plan).await, OWN_SESSION);
+
+        link("other", "own/files/link");
+        link("other", "linked");
+        for (id, command) in [
+            (
+                "own",
+                format!("cat '{own}{slash}files{slash}link{slash}plan.md'"),
+            ),
+            (
+                "own",
+                format!("cat {own}{slash}files{slash}l*{slash}plan.md"),
+            ),
+            (
+                "own",
+                format!("cd '{own}'; cat files{slash}link{slash}plan.md"),
+            ),
+            ("linked", format!("cat '{linked}{slash}plan.md'")),
+        ] {
+            let req = machine.shell(&command, &[]);
+            let told = machine.told(id, &req).await;
+            assert_eq!(told, machine.said_before(Shell, &req), "{command}");
+            assert_ne!(told, OWN_SESSION, "{command}");
+        }
+    }
+
+    /// #5151: a session's folder that is a link is another folder, also where that one isn't there
+    /// or has its name but for the case, and so is what a link to nothing in the folder names: a
+    /// command and the file tools keep the reason they had.
+    #[tokio::test]
+    async fn a_session_folder_that_is_a_link_is_another_folder() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = Machine::new();
+        let slash = std::path::MAIN_SEPARATOR_STR;
+        let path = |rel: &str| machine.path(&format!("copilot/session-state/{rel}"), slash);
+        let link = |target: &str, at: &str| {
+            link_dir(Path::new(&path(target)), Path::new(&path(at)));
+        };
+        std::fs::create_dir(path("gone")).unwrap();
+        link("other", "linked");
+        link("gone", "dangling");
+        link("gone", "own-2/out");
+        std::fs::remove_dir(path("gone")).unwrap();
+        let mut named = vec![
+            ("linked", "linked/plan.md"),
+            ("dangling", "dangling/plan.md"),
+            ("own-2", "own-2/out"),
+            ("own-2", "own-2/out/plan.md"),
+        ];
+        // Names that differ by case alone are two there, and `link_dir` links to a file too.
+        if cfg!(target_os = "linux") {
+            std::fs::create_dir(path("CASE")).unwrap();
+            link("CASE", "case");
+            link("other/new.txt", "own/new.txt");
+            named.extend([("case", "case/plan.md"), ("own", "own/new.txt")]);
+        }
+        for (id, rel) in named {
+            let path = path(rel);
+            for (kind, req) in [
+                (Read, json!({ "kind": "read", "path": path })),
+                (Write, json!({ "kind": "write", "fileName": path })),
+                (Shell, machine.shell(&format!("cat '{path}'"), &[])),
+            ] {
+                let told = machine.told(id, &req).await;
+                assert_eq!(told, machine.said_before(kind, &req), "{req}");
+                assert_ne!(told, OWN_SESSION, "{req}");
+            }
+        }
+    }
+
+    /// #5151: the file tools reach no more than before: the session's own folder is refused with
+    /// its reason, and everything else of the profile with the reason it had, also where a link
+    /// in the session's folder leads there.
+    #[tokio::test]
+    async fn file_tools_stay_out_of_the_session_folder_and_the_profile() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = Machine::new();
+        let patched = async |path: &str| {
+            let patch = format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch");
+            let input = json!({
+                "sessionId": "own", "timestamp": 1, "cwd": "x",
+                "toolName": PATCH_TOOL, "toolArgs": { "input": patch },
+            });
+            let ctx = HookContext {
+                session_id: "own".into(),
+            };
+            let input = serde_json::from_value(input).unwrap();
+            let output = machine.hooks.on_pre_tool_use(input, ctx).await.unwrap();
+            assert_eq!(output.permission_decision.as_deref(), Some("deny"));
+            output.permission_decision_reason.unwrap()
+        };
+        let slash = std::path::MAIN_SEPARATOR_STR;
+        let folder = |rel: &str| PathBuf::from(machine.path(rel, slash));
+        let own = folder("copilot/session-state/own");
+        link_dir(&own, &own.join("in"));
+        link_dir(&folder("copilot/session-state/other"), &own.join("out"));
+        let mut paths = [
+            ("copilot/session-state/own/plan.md", true),
+            ("copilot/session-state/own/files/new.txt", true),
+            ("copilot/session-state/own/in/plan.md", true),
+            ("copilot/session-state/own/out/plan.md", false),
+            ("copilot/session-state/own/out/new.txt", false),
+            ("copilot/session-state/other/plan.md", false),
+            ("copilot/session-state/own-2/plan.md", false),
+            ("copilot/session-state/own notes.txt", false),
+            ("copilot/session-state/own'", false),
+            ("copilot/session-state/own, notes/plan.md", false),
+            ("token.json", false),
+        ]
+        .map(|(rel, own)| (machine.path(rel, slash), own))
+        .to_vec();
+        if !cfg!(windows) {
+            let sessions = machine.path("copilot/session-state", slash);
+            paths.push((format!("{sessions}/own\\plan.md"), false));
+            paths.push((format!("{sessions}\\own/plan.md"), false));
+        }
+        for (path, own) in paths {
+            let read = json!({ "kind": "read", "path": path });
+            let write = json!({ "kind": "write", "fileName": path });
+            for (kind, req) in [(Read, read), (Write, write)] {
+                let before = machine.said_before(kind, &req);
+                let expected = if own { OWN_SESSION } else { &before };
+                assert_eq!(machine.told("own", &req).await, expected, "{req}");
+            }
+            let before = machine.before.check_write(&path).unwrap();
+            let before = format!("denied by proofkin: {before}");
+            let expected = if own { OWN_SESSION } else { &before };
+            assert_eq!(patched(&path).await, expected, "{path}");
+        }
+        let quoted = format!("'{}'", own.join("plan.md").display());
+        assert_eq!(patched(&quoted).await, OWN_SESSION);
     }
 
     /// #4360: a frozen session whose run was dropped may wake up while the next attempt works

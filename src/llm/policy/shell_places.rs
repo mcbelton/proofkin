@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-use super::{TEMP_DIR, Workspace, patterns, wildcard_matches};
+use super::{TEMP_DIR, Workspace, patterns, resolve, wildcard_matches};
 use crate::work_folders::plain;
 
 /// The commands that change the shell's folder.
@@ -94,6 +94,10 @@ const MOST_VARIABLES: usize = 50;
 const TOO_MANY: &str = "this command names too many places for Proofkin to look each one up: \
      write a long text with your file tools, or split the command";
 
+/// What a model is told of a request that is refused only for its own session's folder (#5151).
+pub(crate) const SESSION_REFUSAL: &str =
+    "your session folder isn't reachable here: keep files in `.proofkin-tmp`";
+
 /// The variables that a shell sets itself, or lets no command set, in lowercase.
 const AUTOMATIC: &[&str] = &[
     "_",
@@ -127,6 +131,374 @@ const AUTOMATIC: &[&str] = &[
     "uid",
     "euid",
 ];
+
+/// The pattern that finds the path `folder`, an absolute one, with any [`slash`].
+fn path_of(folder: &Path) -> Option<String> {
+    let folder = plain(folder);
+    let folder = folder.to_str()?;
+    let names: Vec<String> = folder
+        .split(slash)
+        .filter(|name| !name.is_empty())
+        .map(regex::escape)
+        .collect();
+    let case = if cfg!(windows) { "(?i)" } else { "" };
+    let between = if cfg!(windows) { r"[\\/]+" } else { "/+" };
+    let root = if folder.starts_with(slash) {
+        between
+    } else {
+        ""
+    };
+    Some(format!("{case}{root}{}", names.join(between)))
+}
+
+/// The real path of `folder`, a session's own, unless it is a link, also one that leads nowhere.
+fn unlinked(folder: &Path) -> Option<PathBuf> {
+    if folder.is_symlink() {
+        return None;
+    }
+    resolve(folder.parent()?, folder)
+}
+
+/// Whether `path`, names from the folder `from`, leads to a place in `own`, a real folder, or to
+/// one that isn't there yet. [`step`] follows its links, so that none contacts another machine. One
+/// that leads nowhere doesn't stay: what it names may be made later.
+fn stays_in(own: &Path, from: &Path, path: &str) -> bool {
+    let (mut at, mut links) = (plain(from), 0);
+    for name in path.split(slash).filter(|name| !["", "."].contains(name)) {
+        match step(&at, name, &mut links) {
+            Ok(Some(next)) => at = next,
+            Ok(None) if at.join(name).is_symlink() => return false,
+            Ok(None) => break,
+            Err(_) => return false,
+        }
+    }
+    resolve(own, &at).is_some_and(|real| real.starts_with(own))
+}
+
+/// Whether a command that names `folder`, a session's own, may get out of it by a link: if it is
+/// one, or holds one that leads elsewhere or nowhere, or if that can't be told. Any link counts,
+/// as the command may reach it by a wildcard, a variable or a `cd`.
+pub(super) fn links_out(folder: &Path) -> bool {
+    let Some(own) = unlinked(folder) else {
+        return true;
+    };
+    if !own.exists() {
+        return false;
+    }
+    let (mut folders, mut seen) = (vec![own.clone()], 0);
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            return true;
+        };
+        for entry in entries {
+            seen += 1;
+            let Ok((name, kind)) =
+                entry.and_then(|entry| Ok((entry.file_name(), entry.file_type()?)))
+            else {
+                return true;
+            };
+            let stays = |name: &str| stays_in(&own, &folder, name);
+            let out = kind.is_symlink() && !name.to_str().is_some_and(stays);
+            if out || seen > MOST_NAMES {
+                return true;
+            }
+            if kind.is_dir() {
+                folders.push(folder.join(name));
+            }
+        }
+    }
+    false
+}
+
+/// The path `path` with [`TEMP_DIR`] in place of `folder`, if it is that folder or in it; else as
+/// it is, also if a name only starts with the folder's (`<folder> notes.txt`). The Copilot CLI may
+/// list one with the variable it is given to (`$d=<folder>`). `None` if it goes on by a `..`, or if
+/// a link leads it out of the folder. Like [`with_temp_for`], only to choose what a refusal says.
+pub(super) fn path_with_temp_for(folder: &Path, path: &str) -> Option<String> {
+    let start = Regex::new(&format!(r"^([$\w:{{}}]+=)?(?:{})", path_of(folder)?)).ok()?;
+    let Some(found) = start.captures(path) else {
+        return Some(path.to_owned());
+    };
+    let rest = &path[found[0].len()..];
+    if !(rest.is_empty() || rest.starts_with(slash)) {
+        return Some(path.to_owned());
+    }
+    let given = found.get(1).map_or("", |given| given.as_str());
+    if rest.split(slash).any(|name| name.trim() == "..") {
+        return None;
+    }
+    let own = unlinked(folder)?;
+    stays_in(&own, &own, rest).then(|| format!("{given}{TEMP_DIR}{rest}"))
+}
+
+/// The shell command `text` with [`TEMP_DIR`] in place of each path of `folder`, an absolute one,
+/// with any [`slash`]: as it is if it names none. `None` if it may lead elsewhere from there: to a
+/// folder whose name only starts with the same text, or by a `..`. What its quotes add to the name
+/// is for [`may_leave_temp`], and where links lead for [`links_out`]. Only to choose what a refusal
+/// says, never to allow anything.
+pub(super) fn with_temp_for(folder: &Path, text: &str) -> Option<String> {
+    let path = Regex::new(&path_of(folder)?).ok()?;
+    let (mut renamed, mut from) = (String::new(), 0);
+    for found in path.find_iter(text) {
+        let before = text[..found.start()].chars().next_back();
+        let after = text[found.end()..].chars().next();
+        let starts = before.is_none_or(|c| !c.is_alphanumeric() && !r"_-.~$%}/\:".contains(c));
+        let ends = after.is_none_or(|c| slash(c) || delimits(c));
+        if !starts || !ends {
+            return None;
+        }
+        renamed += &text[from..found.start()];
+        renamed += TEMP_DIR;
+        from = found.end();
+    }
+    let splits = |c: char| c.is_whitespace() || r#"/\'"`;,|&<>(){}="#.contains(c);
+    if from > 0 && text.split(splits).any(|name| name == "..") {
+        return None;
+    }
+    Some(renamed + &text[from..])
+}
+
+/// What makes another path of one in a command: text added to it, its parent or another name.
+static COMPUTES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)\+=|[\w'")}][ \t]*\+[ \t]*['"$(]|\b(?:split-path|dirname|getdirectoryname)\b"#,
+        r"|[.-](?:ps)?parent\b|\bpsparentpath\b|[.-][ci]?replace\b|\.(?:substring|insert|remove)\b",
+        r#"|['")][ \t]*-f\s|\s-[ci]?(?:join|split)\b"#,
+    ))
+    .expect("valid regex")
+});
+
+/// A variable of a shell, with the character before it in the first group.
+static ANY_VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)(^|.)(?:\$\{(?:env:)?\w+\}?|\$(?:env:)?\w+)").expect("valid regex")
+});
+
+/// Whether the shell command `text`, in which [`with_temp_for`] put [`TEMP_DIR`] for a folder, may
+/// make a path beside that folder of it: `"$d-2/x"`, `.proofkin-tmp/.$d/x`, `Split-Path $d`. It
+/// reads any variable as one that may hold the folder. Like that, only for what a refusal says.
+pub(super) fn may_leave_temp(text: &str) -> bool {
+    let named = named_folders(text);
+    substitutes(text)
+        || COMPUTES.is_match(&without_names(text, &named))
+        || named.iter().any(|folder| {
+            let joined = folder.variable
+                && folder
+                    .before
+                    .ends_with(|c: char| c.is_alphanumeric() || "_-.".contains(c));
+            // The value an assignment gives it is a word of its own.
+            let given = folder.variable && folder.rest.starts_with('=');
+            joined || !(given || folder.ends_plainly())
+        })
+}
+
+/// Whether the command `text` may change a variable's value as it reads it, as a POSIX shell does:
+/// `${d/own/other}`, `${d%/*}`, `${!d}`.
+fn substitutes(text: &str) -> bool {
+    text.split("${").skip(1).any(|rest| {
+        let name = rest.split('}').next().unwrap_or_default();
+        let name = name.strip_prefix("env:").unwrap_or(name);
+        !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// Reads a command on to each of its words in turn, for the quotes around them.
+struct Quotes<'a> {
+    text: &'a str,
+    at: usize,
+    /// The quotes and parentheses still open, each with where it is, the innermost last: `"$(` runs
+    /// a command in a text.
+    open: Vec<(char, usize)>,
+}
+
+impl Quotes<'_> {
+    /// What is open at `to`, which is no earlier than the last one.
+    fn open_at(&mut self, to: usize) -> Vec<(char, usize)> {
+        let escape = if cfg!(windows) { '`' } else { '\\' };
+        while self.at < to {
+            let rest = &self.text[self.at..];
+            let mut chars = rest.chars();
+            let Some(c) = chars.next() else { break };
+            let mut read = c.len_utf8();
+            match (self.open.last().map(|open| open.0), c) {
+                (Some('\''), '\'') | (Some('"'), '"') => {
+                    self.open.pop();
+                }
+                (Some('\''), _) => {}
+                _ if c == escape => read += chars.next().map_or(0, char::len_utf8),
+                (Some('"'), '$') if rest.starts_with("$(") => {
+                    self.open.push(('(', self.at + 1));
+                    read += 1;
+                }
+                (Some('"'), _) => {}
+                (_, '\'' | '"' | '(') => self.open.push((c, self.at)),
+                (_, ')') => {
+                    self.open.pop();
+                }
+                // An apostrophe in a comment is no quote.
+                (_, '#') if !self.text[..self.at].ends_with(|c: char| !c.is_whitespace()) => {
+                    read = rest.find('\n').unwrap_or(rest.len());
+                }
+                _ => {}
+            }
+            self.at += read;
+        }
+        self.open.clone()
+    }
+}
+
+/// Where a command names a folder: as [`TEMP_DIR`], or by a variable that may hold it.
+struct Named<'a> {
+    before: &'a str,
+    rest: &'a str,
+    variable: bool,
+    /// What [`Quotes`] has open there.
+    open: Vec<(char, usize)>,
+}
+
+fn is_quote(c: char) -> bool {
+    matches!(c, '\'' | '"')
+}
+
+/// What ends a word that has no quotes. A comma does in PowerShell only, which makes a list of it:
+/// in a POSIX shell it is part of the name.
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || ";|&<>".contains(c) || (cfg!(windows) && c == ',')
+}
+
+/// What ends a name that has no quotes.
+fn delimits(c: char) -> bool {
+    ends_word(c) || "'\"`(){}".contains(c)
+}
+
+/// Each folder that the command `text` may name, in turn.
+fn named_folders(text: &str) -> Vec<Named<'_>> {
+    let temps = text
+        .match_indices(TEMP_DIR)
+        .map(|(at, name)| (at, at + name.len(), false));
+    let variables = ANY_VARIABLE.captures_iter(text).map(|found| {
+        let start = found.get(1).map_or(0, |before| before.end());
+        let end = found.get(0).map_or(start, |whole| whole.end());
+        (start, end, true)
+    });
+    let mut spans: Vec<_> = temps.chain(variables).collect();
+    spans.sort_unstable();
+    let mut quotes = Quotes {
+        text,
+        at: 0,
+        open: Vec::new(),
+    };
+    spans
+        .into_iter()
+        .map(|(start, end, variable)| Named {
+            before: &text[..start],
+            rest: &text[end..],
+            variable,
+            open: quotes.open_at(start),
+        })
+        .collect()
+}
+
+/// `text` without the names that follow the folders `named` in it, which only say what is in them:
+/// `dirname` in `.proofkin-tmp/dirname.txt` computes nothing. Not where a command's name is, which
+/// may be a program in a folder: `$bin/dirname`.
+fn without_names(text: &str, named: &[Named<'_>]) -> String {
+    let (mut kept, mut from) = (String::new(), 0);
+    for folder in named {
+        let at = text.len() - folder.rest.len();
+        let before = folder.before.trim_end_matches(is_quote);
+        let before = before.trim_end_matches([' ', '\t']);
+        // PowerShell runs what is in quotes only after a `&`: else it is a text, as in `('x')`.
+        let runs = if cfg!(windows) && folder.before.ends_with(is_quote) {
+            before.ends_with('&')
+        } else {
+            before.is_empty() || before.ends_with([';', '|', '&', '(', '{', '\r', '\n', '`'])
+        };
+        if at < from || runs || !folder.rest.starts_with(slash) {
+            continue;
+        }
+        // A quote that opens right before the folder holds one path, blanks and all.
+        let quote = folder.open.last().map(|open| open.0);
+        let quote = quote.filter(|&c| is_quote(c));
+        let whole = quote.filter(|&c| folder.before.ends_with(c));
+        let ends = |c: char| matches!(c, '$' | '`') || whole.map_or(delimits(c), |it| it == c);
+        kept += &text[from..at];
+        from = at + folder.rest.find(ends).unwrap_or(folder.rest.len());
+    }
+    kept + &text[from..]
+}
+
+impl Named<'_> {
+    /// Whether what follows the folder is only names in it up to the end of the word: no variable,
+    /// no text put after it, in quotes or not, and no name that may be `.` or `..`.
+    fn ends_plainly(&self) -> bool {
+        let quoted = |open: &[(char, usize)]| open.last().is_some_and(|open| is_quote(open.0));
+        let (names, after) = self
+            .rest
+            .split_at(self.rest.find(delimits).unwrap_or(self.rest.len()));
+        let steps = |name: &str| {
+            name == "."
+                || name.ends_with("..")
+                || (name.starts_with('.') && name.contains(['*', '?', '[']))
+        };
+        // A property of the value, in PowerShell: `$file.Name`.
+        let property = |text: &str| {
+            cfg!(windows)
+                && text
+                    .strip_prefix('.')
+                    .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+        };
+        let ends = |text: &str| text.is_empty() || text.starts_with(ends_word);
+        if names.contains(['$', '%']) || names.split(slash).any(steps) {
+            return false;
+        }
+        if names.starts_with(slash) {
+            let after = after.trim_start_matches(['\'', '"', ')', '}']);
+            return ends(after) || property(after);
+        }
+        // In quotes, or after other text in its word (`--in=$d.bak`), a `.` is more of the name.
+        let starts = |before: &str| {
+            let word = before.rsplit(delimits).next().unwrap_or_default();
+            (word.is_empty() || word.starts_with(['$', '[', '!']))
+                && !before.ends_with(|c: char| c.is_alphanumeric() || "_-.)}'\"".contains(c))
+        };
+        if !(names.is_empty() || (property(names) && starts(self.before) && !quoted(&self.open))) {
+            return false;
+        }
+        let (mut open, mut closed) = (self.open.clone(), None);
+        // A word with quotes of its own in a command that is in quotes: `bash -c "ls '$d'"`.
+        let own = self.before.chars().next_back().filter(|&c| is_quote(c));
+        let inner = own
+            .filter(|&c| quoted(&open) && open.last().is_some_and(|open| open.0 != c))
+            .and_then(|c| after.strip_prefix(c));
+        let mut after = inner.unwrap_or(after);
+        while let Some(c) = after.chars().next() {
+            match open.last() {
+                Some(&(quote, _)) if is_quote(quote) => {
+                    if c != quote {
+                        break;
+                    }
+                    closed = open.pop();
+                }
+                _ if c == ')' => closed = open.pop(),
+                // In a POSIX shell, one right after a name is part of it.
+                _ if c == '}' && cfg!(windows) => {}
+                _ => break,
+            }
+            after = &after[1..];
+        }
+        // A blank or a `;` in quotes is part of the name: `"$d notes.txt"`.
+        let free = !quoted(&open);
+        // `--in=$($d).bak` and `--in="$d".bak` go on with the word; `($d)` starts one of its own.
+        let value = closed.is_none_or(|(c, at)| {
+            let before = &self.before[..at];
+            let text = before.strip_suffix('$');
+            (c == '(' && text.is_none()) || starts(text.unwrap_or(before))
+        });
+        after.is_empty()
+            || (ends(after) && (free || inner.is_some()))
+            || (property(after) && free && value)
+    }
+}
 
 /// What uses a path in PowerShell's own process, whose folder `cd` doesn't change: a type's method
 /// (`[IO.File]::ReadAllText`, `$file::Exists`) or a new object. The name of a plain type is in the

@@ -155,9 +155,15 @@ const WORKIQ_RECALL_QUESTION_SYSTEM: &str = concat!(
 /// What a task's model is told when its shell commands get its temp folder ([`shell_temp`]).
 /// It sees each command with the setup that gives it the folder in front, as if it had written
 /// that setup itself, and so deleted the folder, sometimes while a build still used it (#1533).
+/// The CLI tells it to keep files in its session's folder, which is in the profile and so refused
+/// ([`super::policy::SESSION_REFUSAL`], #5151). SDK 2.0.7 has no setting for that alone: one turns
+/// off infinite sessions, and compaction with them, and one replaces whole sections of the system
+/// message. Whether either leaves the folder out is untested.
 const TEMP_FOLDER_NOTE: &str = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the \
 workspace before each shell command and removes the folder when the run ends; they are set for \
-you: don't set them. Don't delete the folder, and don't report it as your change. Shell commands \
+you: don't set them. Don't delete the folder, and don't report it as your change. Your Copilot \
+session folder, with its `plan.md` and `files`, can't be reached from your shell or file tools: \
+keep your files in the workspace's `.proofkin-tmp` instead. Shell commands \
 run without network access or your owner's \
 sign-ins, so don't try `gh`, downloads or `Get-CimInstance` in them. `read_powershell` waits \
 600 seconds at most.";
@@ -168,8 +174,8 @@ const POWERSHELL_NOTE: &str = "Your shell is PowerShell 7 (`pwsh`), not Windows 
 `&&` and `||` work.";
 
 /// What it is told too where no Python starts in its shell (#4894), once: it would look for one
-/// that does, command after command.
-const NO_PYTHON_NOTE: &str = "Python can't run in your shell here; use Node.js";
+/// that does, command after command. It names no Node.js, which may be missing too.
+const NO_PYTHON_NOTE: &str = "Python can't run in your shell here; use PowerShell 7";
 
 /// The instructions a task's model gets: its prompt, with [`TEMP_FOLDER_NOTE`] first when its
 /// shell commands get the temp folder (`shell_gets_temp`), [`POWERSHELL_NOTE`] on `windows`, with
@@ -819,6 +825,7 @@ impl CopilotBackend {
             )
             .with_context(|| format!("opening workspace {}", workspace.display()))?
             .with_sandbox(self.sandbox.surely_denies())
+            .with_sessions(self.home.as_deref())
             .for_task(task),
             mcp: with_env(mcp, &self.servers_env),
             // The shell's temp folder is the model's own, in its workspace.
@@ -2397,7 +2404,9 @@ mod tests {
         let note = "Proofkin points `TMP` and `TEMP` at `.proofkin-tmp` in the workspace before \
                     each shell command and removes the folder when the run ends; they are set for \
                     you: don't set them. Don't delete the folder, and don't report it as your \
-                    change. Shell commands run without network \
+                    change. Your Copilot session folder, with its `plan.md` and `files`, can't be \
+                    reached from your shell or file tools: keep your files in the workspace's \
+                    `.proofkin-tmp` instead. Shell commands run without network \
                     access or your owner's sign-ins, so don't try `gh`, downloads or \
                     `Get-CimInstance` in them. `read_powershell` waits 600 \
                     seconds at most.";
@@ -2437,6 +2446,43 @@ mod tests {
         assert_eq!(question, None, "a chat question's model has no shell");
     }
 
+    /// `prompt`, as a full-access task's model gets it, says before the task that the session
+    /// folder can't be reached and where files go instead (#5151).
+    fn says_where_files_go(prompt: &str, task: &str) {
+        let (dir, _) = workspace();
+        let temp = shell_temp(Access::Full, false, dir.path());
+        let told = task_instructions(prompt, temp.is_some(), cfg!(windows), true, true);
+        let says = "Your Copilot session folder, with its `plan.md` and `files`, can't be reached \
+                    from your shell or file tools: keep your files in the workspace's \
+                    `.proofkin-tmp` instead.";
+        let rule = crate::boundary::DIRECTIVE;
+        assert_eq!(told.starts_with(rule), prompt.starts_with(rule), "{told}");
+        assert_eq!(told.matches(says).count(), 1, "{told}");
+        assert!(told.find(says) < told.find(task), "{told}");
+        assert!(told.contains(task), "{told}");
+    }
+
+    #[test]
+    fn a_step_is_told_to_keep_its_files_out_of_the_session_folder() {
+        let plan = crate::plan::Plan::parse("a @w:app Fix the build.").unwrap();
+        let prompt = crate::plan::step_prompt(&plan.steps[0], &[]);
+        says_where_files_go(&prompt, "Fix the build.");
+    }
+
+    #[test]
+    fn a_review_round_is_told_to_keep_its_files_out_of_the_session_folder() {
+        let prompt = crate::pulls::reviews::prompt(&[], "Run the checks.", true, None);
+        says_where_files_go(&prompt, "## Pull request review comments");
+    }
+
+    #[test]
+    fn a_ci_fix_is_told_to_keep_its_files_out_of_the_session_folder() {
+        let log = crate::pulls::CiLog::read("test failed", "the failed job's log", 1);
+        let check = crate::pulls::FailedCheck::named("test");
+        let prompt = check.prompt(&log, &[], "Run the checks.");
+        says_where_files_go(&prompt, "## Fix a failing pull request check");
+    }
+
     /// Issue #4895: the CLI calls the shell `powershell` on Windows, whichever it starts.
     #[test]
     fn only_a_task_with_a_shell_on_windows_is_told_that_its_shell_is_powershell_7() {
@@ -2454,9 +2500,10 @@ mod tests {
     /// Issue #4894.
     #[test]
     fn a_task_whose_windows_shell_has_no_python_is_told_so_once_and_no_other_is() {
-        let says = "Python can't run in your shell here; use Node.js";
+        let says = "Python can't run in your shell here; use PowerShell 7";
         let told = |shell, windows, python| {
             let told = task_instructions("Fix the build.", shell, windows, python, true);
+            assert!(!told.contains("Node.js"), "it may be missing too: {told}");
             told.matches(says).count()
         };
         assert_eq!(told(true, true, false), 1);

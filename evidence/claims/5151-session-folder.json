@@ -1,0 +1,25 @@
+{
+  "claims": [
+    {
+      "id": "SESSION-FOLDER-NOTE-5151",
+      "area": "sandbox",
+      "claim": "A Copilot model at full access is told once, before its task, that its Copilot session folder, where the CLI tells it to keep files, can't be reached from its shell or file tools, and to keep its files in the workspace's .proofkin-tmp instead: in a plan's step, a review round and a CI fix (issue #5151).",
+      "tests": [
+        "lib::llm::copilot::a_step_is_told_to_keep_its_files_out_of_the_session_folder",
+        "lib::llm::copilot::a_review_round_is_told_to_keep_its_files_out_of_the_session_folder",
+        "lib::llm::copilot::a_ci_fix_is_told_to_keep_its_files_out_of_the_session_folder"
+      ]
+    },
+    {
+      "id": "SESSION-FOLDER-REFUSAL-5151",
+      "area": "security",
+      "claim": "A Copilot model's request that is refused only for its own current session's folder stays refused, and the reason is one line: your session folder isn't reachable here: keep files in `.proofkin-tmp`. A shell command gets it with either slash, quoted or not, and where the folder is a variable's value; so do a read, a write and a patch. Another session's folder, one whose name only starts the same, the rest of the profile and its secrets stay refused with the reason they had, also in a command that names the session's own folder too, goes on from it with a .., or adds to its name or takes its parent to make another path; so do a path that a link leads out of the folder and any command on a folder that holds such a link (issue #5151).",
+      "tests": [
+        "lib::llm::copilot::permissions::a_command_refused_for_its_own_session_folder_says_so_in_one_line",
+        "lib::llm::copilot::permissions::another_session_and_the_profile_keep_their_refusals",
+        "lib::llm::copilot::permissions::a_command_keeps_its_refusal_where_a_link_leads_out_of_the_session_folder",
+        "lib::llm::copilot::permissions::file_tools_stay_out_of_the_session_folder_and_the_profile"
+      ]
+    }
+  ]
+}
