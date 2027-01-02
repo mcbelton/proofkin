@@ -361,10 +361,11 @@ fn lists_worktrees(args: &[&str]) -> bool {
     args.starts_with(&["worktree", "list"])
 }
 
-/// Whether git, run in `dir`, failed to list the worktrees because a file of another worktree's
-/// metadata, such as `locked`, went between when git found it and read it (#5217).
+/// Whether git failed to list the worktrees because a file of another worktree's metadata, such
+/// as `locked`, went between when git found it and read it (#5217). `own` is the
+/// [`own_metadata`] of where git ran, read before it ran: a cleanup meanwhile may take that too.
 fn another_worktree_went(
-    dir: &Path,
+    own: Option<&str>,
     args: &[&str],
     out: &std::io::Result<std::process::Output>,
 ) -> bool {
@@ -385,7 +386,7 @@ fn another_worktree_went(
         };
         let mut parts = file.rsplit('/');
         let (_, id, folder) = (parts.next(), parts.next(), parts.next());
-        folder == Some("worktrees") && id.is_some() && id != own_metadata(dir).as_deref()
+        folder == Some("worktrees") && id.is_some() && id != own
     })
 }
 
@@ -410,6 +411,7 @@ use tests::stand_in;
 
 /// Runs git, again when [`another_worktree_went`] while it listed them.
 async fn git(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
+    let own = lists_worktrees(args).then(|| own_metadata(dir)).flatten();
     let mut waits = LISTING_WAITS_MS.into_iter().map(Duration::from_millis);
     loop {
         let out = match stand_in(args) {
@@ -420,7 +422,9 @@ async fn git(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
             }
         };
         match waits.next() {
-            Some(wait) if another_worktree_went(dir, args, &out) => tokio::time::sleep(wait).await,
+            Some(wait) if another_worktree_went(own.as_deref(), args, &out) => {
+                tokio::time::sleep(wait).await
+            }
             _ => return git_output(args, out),
         }
     }
@@ -428,11 +432,14 @@ async fn git(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
 
 /// [`git`], where nothing can be awaited (a worktree that is dropped, a housekeeping pass).
 pub(crate) fn git_blocking(dir: &Path, hooks: &Path, args: &[&str]) -> Result<String> {
+    let own = lists_worktrees(args).then(|| own_metadata(dir)).flatten();
     let mut waits = LISTING_WAITS_MS.into_iter().map(Duration::from_millis);
     loop {
         let out = stand_in(args).unwrap_or_else(|| git_command(dir, hooks, args).output());
         match waits.next() {
-            Some(wait) if another_worktree_went(dir, args, &out) => std::thread::sleep(wait),
+            Some(wait) if another_worktree_went(own.as_deref(), args, &out) => {
+                std::thread::sleep(wait)
+            }
             _ => return git_output(args, out),
         }
     }
@@ -4311,6 +4318,8 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_listing_runs_again_five_times_at_most_then_fails_with_gits_last_error() {
         let dir = tempfile::tempdir().unwrap();
+        // The temp folder may itself be in a linked worktree, whose metadata could be one of these.
+        fs::create_dir(dir.path().join(".git")).unwrap();
         let args = ["worktree", "list", "--porcelain"];
         let said = |run| Some(cant_read(&format!("C:/app/.git/worktrees/{run}/locked")));
         let last = "git worktree failed: fatal: failed to read \
@@ -4368,6 +4377,33 @@ pub(crate) mod tests {
                 let last = [said.trim(), "fatal: other"][runs - 1];
                 assert_eq!(error.to_string(), format!("git worktree failed: {last}"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_in_a_worktree_that_goes_meanwhile_fails_at_once_with_gits_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(".git");
+        let args = ["worktree", "list", "--porcelain"];
+        let said = cant_read("C:/app/.git/worktrees/7/locked");
+        for blocking in [false, true] {
+            fs::write(&marker, "gitdir: C:/app/.git/worktrees/7\n").unwrap();
+            let (goes, own) = (marker.clone(), said.clone());
+            let ran = stand_in_for_worktree(move |run| {
+                if run == 1 {
+                    fs::remove_file(&goes).unwrap();
+                    return Some(own.clone());
+                }
+                Some("fatal: other".into())
+            });
+            let error = match blocking {
+                true => git_blocking(dir.path(), dir.path(), &args),
+                false => git(dir.path(), dir.path(), &args).await,
+            }
+            .unwrap_err();
+            assert_eq!(ran.get(), 1, "blocking: {blocking}");
+            let expected = format!("git worktree failed: {}", said.trim());
+            assert_eq!(error.to_string(), expected);
         }
     }
 
