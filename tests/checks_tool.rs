@@ -639,10 +639,11 @@ const tested = () => {
   const text = fs.readFileSync(`${FIXTURE}/report.json`, "utf8");
   const report = JSON.parse(text.replaceAll('"test-results/', '"e2e/test-results/'));
   const groups = report.suites[0].suites;
-  if (only === "passes.spec.mjs") {
+  if (only === "passes.spec.mjs" || only === "zero-error.spec.mjs") {
     for (const group of groups) {
       group.specs = group.specs.filter((spec) => spec.tests[0].status === "expected");
     }
+    if (only === "zero-error.spec.mjs") report.errors = [{ message: "Error: teardown failed" }];
   } else if (only === "broken.spec.mjs") {
     report.suites = [];
     report.errors = [{ message: "SyntaxError: Unexpected token" }];
@@ -657,9 +658,10 @@ if (only === "offline.spec.mjs") end(75, "Missing on this worker: Chromium (ENOT
 else if (only === "unbuilt.spec.mjs") end(101, "The test agent didn't build.");
 else if (only === "hangs.spec.mjs") setTimeout(() => {}, 60_000);
 else if (only === "silent.spec.mjs") end(0, "It says it passed.");
+else if (only === "unreported.spec.mjs") end(1, "The report couldn't be written.");
 else {
   tested();
-  end(only === "passes.spec.mjs" ? 0 : 1, "Playwright ended.");
+  end(only === "passes.spec.mjs" || only.startsWith("zero-") ? 0 : 1, "Playwright ended.");
 }
 "#;
 
@@ -675,7 +677,16 @@ fn e2e_fixture() -> Fixture {
     std::fs::write(dir.join("scripts/e2e-changed.mjs"), script).unwrap();
     std::fs::create_dir_all(dir.join("e2e/tests")).unwrap();
     for name in [
-        "passes", "fails", "broken", "offline", "unbuilt", "hangs", "silent",
+        "passes",
+        "fails",
+        "broken",
+        "offline",
+        "unbuilt",
+        "hangs",
+        "silent",
+        "unreported",
+        "zero-failed",
+        "zero-error",
     ] {
         let spec = dir.join("e2e/tests").join(format!("{name}.spec.mjs"));
         std::fs::write(spec, "").unwrap();
@@ -869,7 +880,8 @@ async fn a_named_spec_runs_through_the_real_runner_to_its_assertions_and_screens
 
 /// Issue #5195: a spec that no test of ran says so, and why, never that tests failed: what the
 /// machine lacks, a test agent that doesn't build, a spec that doesn't load, a pass without a
-/// report, and the tool's own time limit.
+/// report, and the tool's own time limit. After any other failure without a report, tests may
+/// have run, so it doesn't say that the setup failed.
 #[tokio::test]
 async fn a_browser_spec_that_couldnt_run_is_told_apart_from_failed_tests() {
     let fixture = e2e_fixture();
@@ -889,7 +901,7 @@ async fn a_browser_spec_that_couldnt_run_is_told_apart_from_failed_tests() {
             "unbuilt",
             [
                 "failed (exit code 101, ",
-                "\n\nSetup failed, so no test ran, as when the test agent doesn't build.",
+                "\n\nSetup failed, so no test ran: the test agent didn't build.",
                 "\nThe test agent didn't build.",
             ],
         ),
@@ -907,6 +919,15 @@ async fn a_browser_spec_that_couldnt_run_is_told_apart_from_failed_tests() {
                 "failed (exit code 0, ",
                 "\n\nNo test's result: the check ended without a report of its tests",
                 "\nIt says it passed.",
+            ],
+        ),
+        (
+            "unreported",
+            [
+                "failed (exit code 1, ",
+                "\n\nNo test's result: the check failed without a report of its tests, so whether \
+                 any ran or failed isn't known.",
+                "\nThe report couldn't be written.",
             ],
         ),
         (
@@ -928,12 +949,46 @@ async fn a_browser_spec_that_couldnt_run_is_told_apart_from_failed_tests() {
         assert!(error, "{text}");
         assert_has(&text, &parts);
         assert!(!text.contains("Tests failed"), "{text}");
+        let setup = matches!(name, "offline" | "unbuilt");
+        assert_eq!(text.contains("Setup failed"), setup, "{text}");
+    }
+}
+
+/// Issue #5195: a spec whose report has a failed test, or an error outside the tests, failed,
+/// though its check ends with 0.
+#[tokio::test]
+async fn a_browser_spec_whose_report_has_a_failure_or_an_error_fails_though_it_exits_with_zero() {
+    let fixture = e2e_fixture();
+    let mut tool = Tool::start_with(&fixture, &e2e_checks(E2E_COMMAND), &[]);
+    for (name, parts) in [
+        (
+            "zero-failed",
+            [
+                "failed (exit code 0, ",
+                "\n\nTests failed: 2 passed, 1 failed, ",
+                "\n- failed: sign in › rejects a wrong password",
+            ],
+        ),
+        (
+            "zero-error",
+            [
+                "failed (exit code 0, ",
+                "\n\nNo test failed, but Playwright did, outside the tests",
+                "\n- outside the tests: Error: teardown failed\n",
+            ],
+        ),
+    ] {
+        let spec = format!("{name}.spec.mjs");
+        let (text, error) = tool.call(json!({ "name": "e2e", "spec": spec })).await;
+        assert!(error, "{text}");
+        assert_has(&text, &parts);
+        assert!(!text.contains("Tests passed"), "{text}");
     }
 }
 
 /// Issue #5195: only the name of a spec in the workspace reaches the check. A path, an option, a
-/// shell character, another case, no file, an argument or environment of the model's own, and a
-/// spec with anything but check e2e are refused before anything runs, and no run is counted. So
+/// shell character, another case, no file, null, an argument or environment of the model's own, and
+/// a spec with anything but check e2e are refused before anything runs, and no run is counted. So
 /// is a spec where the step has no e2e check, where that check can't run one alone, and where the
 /// task lacks full access, whose tool doesn't offer it either.
 #[tokio::test]
@@ -954,6 +1009,7 @@ async fn a_spec_that_isnt_a_name_in_the_workspace_or_has_no_check_is_refused() {
         (json!("FAILS.spec.mjs"), "isn't a file of e2e/tests"),
         (json!("missing.spec.mjs"), "which has broken.spec.mjs, "),
         (json!(["fails.spec.mjs"]), "one file's name, as text"),
+        (json!(null), "one file's name, as text"),
     ] {
         let (text, error) = tool.call(json!({ "name": "e2e", "spec": spec })).await;
         assert!(error, "{spec}: {text}");

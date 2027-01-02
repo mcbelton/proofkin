@@ -972,6 +972,20 @@ pub(crate) fn preflight_untimed(
     preflight_when(plan, peers, squads, kb, skills, recipients, When::Untimed)
 }
 
+/// [`preflight_untimed`], with the steps one connected peer can take alone: it passes all that
+/// the plan check and its squad's placement ask of a member, which a plan without errors may
+/// only find in several.
+pub(crate) fn preflight_placed(
+    plan: &Plan,
+    peers: &[PeerInfo],
+    squads: &SquadStore,
+    kb: &KnowledgeBase,
+    skills: &Skills,
+    recipients: &Recipients,
+) -> (Vec<Problem>, HashSet<String>) {
+    check_plan(plan, peers, squads, kb, skills, recipients, When::Untimed)
+}
+
 /// A schedule can wait for an allowlisted peer even when the step is strictly pinned.
 /// Decide that here, not by matching the words of a problem after the check.
 pub(crate) fn preflight_for(
@@ -1197,6 +1211,20 @@ fn preflight_when(
     recipients: &Recipients,
     when: When,
 ) -> Vec<Problem> {
+    check_plan(plan, peers, squads, kb, skills, recipients, when).0
+}
+
+/// The problems of `plan`, and the steps one connected peer can take (see [`preflight_placed`]).
+fn check_plan<'p>(
+    plan: &Plan,
+    peers: &'p [PeerInfo],
+    squads: &SquadStore,
+    kb: &KnowledgeBase,
+    skills: &Skills,
+    recipients: &Recipients,
+    when: When,
+) -> (Vec<Problem>, HashSet<String>) {
+    let mut placed: HashSet<String> = HashSet::new();
     let scheduling = matches!(when, When::Scheduled);
     // The member a resumed step waits for, as only it holds the branch the step opens.
     let away_holder = |step: &Step| {
@@ -1587,10 +1615,9 @@ fn preflight_when(
                 work_issues.get(id).cloned().or_else(|| in_words.clone())
             }),
         };
-        // The browser tests no member of `members` that may take the step (its target, or its
-        // fallback squad) would run for it (#5195).
-        let browser_tests = |step: &Step, members: &[&PeerInfo]| {
-            let eligible: Vec<&PeerInfo> = members
+        // The members of `members` (its target, or its fallback squad) that may take the step.
+        let eligible = |step: &Step, members: &[&'p PeerInfo]| -> Vec<&'p PeerInfo> {
+            members
                 .iter()
                 .copied()
                 .filter(|peer| {
@@ -1601,8 +1628,28 @@ fn preflight_when(
                         && super::managed::refusal(step, peer, recipients, &carries).is_none()
                         && m365_refusal(&peer.name, &peer.id).is_none()
                 })
-                .collect();
-            browser_tests_warning(step, &eligible)
+                .collect()
+        };
+        // Those of them it can be sent to: only a squad's placement skips a member for its model
+        // list or its shell.
+        let placeable = |step: &Step, eligible: &[&'p PeerInfo]| -> Vec<&'p PeerInfo> {
+            let squad = matches!(step.target, Target::Squad(_));
+            let found = eligible.iter().copied();
+            found
+                .filter(|peer| !squad || super::placement::equipped(step, peer))
+                .collect()
+        };
+        // The browser tests none of those would run for it (#5195). With none, it waits for any
+        // that may take it.
+        let browser_tests = |step: &Step, members: &[&'p PeerInfo]| {
+            let eligible = eligible(step, members);
+            let placeable = placeable(step, &eligible);
+            let may_run = if placeable.is_empty() {
+                &eligible
+            } else {
+                &placeable
+            };
+            browser_tests_warning(step, may_run)
         };
         // Whether a scheduled step only waits for an offline peer. What the allowlist says of
         // that peer still counts below; its folders and offers aren't known until it connects.
@@ -1944,6 +1991,9 @@ fn preflight_when(
         if let Some(why) = browser_tests(step, &able) {
             report(Some(step), false, why);
         }
+        if !placeable(step, &eligible(step, &able)).is_empty() {
+            placed.insert(step.id.clone());
+        }
         if let Some(why) = repository_skills_warning(&repository_only, &able) {
             report(Some(step), false, why);
         }
@@ -2089,7 +2139,7 @@ fn preflight_when(
     problems.extend(review_notes);
     problems.extend(releases_shown);
     problems.extend(holder_notes);
-    problems
+    (problems, placed)
 }
 
 /// The warning for `plan`, to run on a schedule, when nothing in it can fail a run whose model
@@ -4344,6 +4394,50 @@ ship after build pr #any:app",
         }
         let work = Recipients::new(trust, Vec::new());
         assert_eq!(said_of_e2e(&peers, &work, step), only_w1);
+    }
+
+    /// Issue #5195: a squad's placement skips a member whose model list is empty or lacks its
+    /// default model, for a step that names no model, and one without a shell for it: its check
+    /// is no help then. A step pinned to it still goes there, and one whose whole squad is
+    /// skipped waits for any of it.
+    #[test]
+    fn the_plan_check_doesnt_count_the_e2e_check_of_a_member_placement_skips() {
+        let said = |peers: &[PeerInfo], text: &str| said_of_e2e(peers, &Default::default(), text);
+        let step = "work #dev:app Change ui/app.css: a wider pane";
+        let only_w1 = [no_e2e("ui/app.css", "app", "w1")];
+        let mut peers = peers_without_e2e(&["w1", "w2"]);
+        peers[1].shares[0].checks.push("e2e".into());
+        assert!(said(&peers, step).is_empty(), "w2 can take it");
+
+        let mut empty = peers.clone();
+        empty[1].offers = copilot_lists(&[]);
+        assert_eq!(said(&empty, step), only_w1);
+        assert!(said(&empty, "work @w2:app Change ui/app.css").is_empty());
+        empty[0].offers = copilot_lists(&[]);
+        assert!(said(&empty, step).is_empty(), "it waits for either");
+        empty[1].shares[0].checks.pop();
+        let neither = [no_e2e("ui/app.css", "app", "w1 and w2")];
+        assert_eq!(said(&empty, step), neither);
+
+        let mut default = peers.clone();
+        default[1].offers = copilot_lists(&["gpt-5.5"]);
+        let choice = |model: &str| crate::models::ModelChoice {
+            default: Some(model.into()),
+            ..Default::default()
+        };
+        let models = &mut default[1].models;
+        models.insert(Provider::Copilot, choice("claude-opus-5.5"));
+        assert_eq!(said(&default, step), only_w1);
+        let models = &mut default[1].models;
+        models.insert(Provider::Copilot, choice("gpt-5.5"));
+        assert!(said(&default, step).is_empty(), "its list has its default");
+
+        let mut shell = peers.clone();
+        shell[1].load = Some(crate::agent::PeerLoad {
+            no_powershell: Some(crate::llm::policy::tools::NoPowershell::Missing),
+            ..Default::default()
+        });
+        assert_eq!(said(&shell, step), only_w1);
     }
 
     /// Issue #5195: a pinned step with a fallback squad is judged by its own peer while that is

@@ -239,7 +239,7 @@ pub(crate) fn why_not_shipped(run: &RunRecord) -> &str {
 
 /// Keeps in `trust` that the allowlisted peer `id`'s hello told it is on a machine that is
 /// `management` (#2311), as the boss keeps it.
-pub(super) fn told_machine(
+pub(crate) fn told_machine(
     trust: &mut crate::trust::TrustStore,
     id: &iroh::EndpointId,
     management: crate::device::Management,

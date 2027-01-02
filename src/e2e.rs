@@ -12,6 +12,7 @@
 //! what failed and where in its workspace the files are.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -49,6 +50,9 @@ const RESULTS_DIR: &str = "e2e/test-results";
 const EXIT_INVALID: i32 = 2;
 const EXIT_MACHINE: i32 = 75;
 const EXIT_STOPPED: i32 = 124;
+/// How its last line starts when the test agent doesn't compile: it then exits with Cargo's own
+/// status, which alone doesn't say so.
+const NOT_BUILT: &str = "The test agent didn't build";
 /// The longest a spec's name may be.
 pub(crate) const MAX_SPEC_NAME: usize = 200;
 /// Characters a spec's answer gives its failed tests, after the first.
@@ -435,7 +439,7 @@ impl Spec {
 
 /// How a run of one spec went.
 pub(crate) struct SpecRun {
-    /// It passed only if the report has its tests.
+    /// It passed only if the report has its tests, and no failed one and no error.
     pub(crate) result: CheckResult,
     pub(crate) waited: Option<Duration>,
     report: Option<E2eReport>,
@@ -460,13 +464,14 @@ pub(crate) async fn run_spec(
     options.env.push((ONLY_ENV.to_owned(), spec.0.clone()));
     let (mut result, waited, found) =
         run_in(slots, CHECK, command, dir, timeout, options, progress).await;
-    let (report, mut locations) = found.map_or((None, Locations::new()), |(report, locations)| {
-        (Some(report), locations)
-    });
+    let (report, locations) = found.unzip();
+    let mut locations = locations.unwrap_or_default();
     if let Some(report) = &report {
-        save_attached(report, dir, &mut locations);
+        save_attached(report, dir, &mut locations.tests);
     }
-    result.passed &= report.as_ref().is_some_and(|r| !r.tests.is_empty());
+    result.passed &= report.as_ref().is_some_and(|r| {
+        !r.tests.is_empty() && r.errors.is_empty() && r.count(Status::Failed) == 0
+    });
     SpecRun {
         result,
         waited,
@@ -503,8 +508,11 @@ impl SpecRun {
             Some(0) => "No test's result: the check ended without a report of its tests, so what \
                         ran isn't known."
                 .to_owned(),
-            Some(_) => "Setup failed, so no test ran, as when the test agent doesn't build. It \
-                        isn't a failed test."
+            Some(_) if self.not_built() => "Setup failed, so no test ran: the test agent didn't \
+                                            build. It isn't a failed test."
+                .to_owned(),
+            Some(_) => "No test's result: the check failed without a report of its tests, so \
+                        whether any ran or failed isn't known."
                 .to_owned(),
         };
         text.push('\n');
@@ -513,13 +521,15 @@ impl SpecRun {
         }
         self.add_failures(report, &mut text);
         self.add_passed_screenshots(report, &mut text);
-        if report.omitted > 0 {
+        if self.locations.unlisted > 0 {
             text += &format!(
-                "\n{} more attachments are too large to list: look in {RESULTS_DIR}.\n",
-                report.omitted
+                "\n{} more attachments are too large to give here: those saved as files are in \
+                 {RESULTS_DIR}.\n",
+                self.locations.unlisted
             );
         }
-        if !self.locations.is_empty() {
+        let mut places = self.locations.tests.iter().flatten();
+        if places.any(|place| place.path.is_some()) {
             text += "\nThese files are in your workspace until its browser tests run again.\n";
         }
         if !self.result.passed && !failed {
@@ -528,15 +538,23 @@ impl SpecRun {
         crate::redact::redact(text.trim_end()).0
     }
 
+    /// Whether the check's last line says that the test agent didn't compile.
+    fn not_built(&self) -> bool {
+        let mut lines = self.result.output.lines().rev();
+        lines
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|last| last.trim_start().starts_with(NOT_BUILT))
+    }
+
     /// Each failed and flaky test, with its error and files.
     fn add_failures(&self, report: &E2eReport, text: &mut String) {
-        let failures: Vec<&E2eTest> = report
-            .sorted()
-            .into_iter()
-            .take_while(|test| matches!(test.status, Status::Failed | Status::Flaky))
+        let tests = report.tests.iter().zip(&self.locations.tests);
+        let mut failures: Vec<(&E2eTest, &Vec<Place>)> = tests
+            .filter(|(test, _)| matches!(test.status, Status::Failed | Status::Flaky))
             .collect();
+        failures.sort_by_key(|(test, _)| test.status);
         let mut left = FAILURES_KEPT;
-        for (i, test) in failures.iter().enumerate() {
+        for (i, (test, places)) in failures.iter().enumerate() {
             let mut entry = format!(
                 "\n- {}: {}",
                 match test.status {
@@ -552,14 +570,9 @@ impl SpecRun {
             if let Some(error) = &test.error {
                 entry += &format!("  {}\n", indented(error));
             }
-            let shots = test.screenshots.iter().map(|hash| ("screenshot", hash));
-            let recordings = [("trace", &test.trace), ("video", &test.video)];
-            let recordings = recordings
-                .into_iter()
-                .filter_map(|(what, hash)| Some((what, hash.as_ref()?)));
-            for (what, hash) in shots.chain(recordings) {
-                let place = self.locations.get(hash).map_or("not saved", String::as_str);
-                entry += &format!("  {what}: {place}\n");
+            for place in *places {
+                let path = place.path.as_deref().unwrap_or("not saved");
+                entry += &format!("  {}: {path}\n", place.what);
             }
             let size = entry.chars().count();
             if i > 0 && size > left {
@@ -576,12 +589,11 @@ impl SpecRun {
 
     /// Where the screenshots of the tests that passed are.
     fn add_passed_screenshots(&self, report: &E2eReport, text: &mut String) {
-        let shots: BTreeSet<&str> = report
-            .tests
-            .iter()
-            .filter(|test| test.status == Status::Passed)
-            .flat_map(|test| &test.screenshots)
-            .filter_map(|hash| self.locations.get(hash).map(String::as_str))
+        let tests = report.tests.iter().zip(&self.locations.tests);
+        let shots: BTreeSet<&str> = tests
+            .filter(|(test, _)| test.status == Status::Passed)
+            .flat_map(|(_, places)| places)
+            .filter_map(|place| place.path.as_deref())
             .collect();
         if shots.is_empty() {
             return;
@@ -602,8 +614,10 @@ fn indented(text: &str) -> String {
 }
 
 /// Saves the screenshots a test attached without a file, which only the report has, beside those
-/// Playwright saved in the folder `dir`, and adds where they are.
-fn save_attached(report: &E2eReport, dir: &Path, locations: &mut Locations) {
+/// Playwright saved in the folder `dir`, and adds where they are to the `tests` of
+/// [`Locations`]. What has a file's name already is replaced, never written through: it can be a
+/// link to a file outside the folder.
+fn save_attached(report: &E2eReport, dir: &Path, tests: &mut [Vec<Place>]) {
     for file in &report.files {
         let extension = match file.content_type.as_str() {
             "image/png" => "png",
@@ -611,9 +625,12 @@ fn save_attached(report: &E2eReport, dir: &Path, locations: &mut Locations) {
             "image/webp" => "webp",
             _ => continue,
         };
-        if locations.contains_key(&file.sha256) {
+        let is_it = |place: &Place| place.hash.as_ref() == Some(&file.sha256);
+        let places: Vec<&Place> = tests.iter().flatten().filter(|p| is_it(p)).collect();
+        if places.iter().all(|place| place.path.is_some()) {
             continue;
         }
+        let saved = places.iter().find_map(|place| place.path.clone());
         let name: String = file
             .name
             .chars()
@@ -629,11 +646,18 @@ fn save_attached(report: &E2eReport, dir: &Path, locations: &mut Locations) {
             if !place.starts_with(dir.canonicalize().ok()?) {
                 return None;
             }
-            std::fs::write(place.join(&name), bytes).ok()?;
+            let place = place.join(&name);
+            // Of a link, this removes the link alone. `create_new` opens nothing that is there.
+            let _ = std::fs::remove_file(&place);
+            let mut saved = std::fs::File::create_new(&place).ok()?;
+            saved.write_all(&bytes).ok()?;
             Some(format!("{RESULTS_DIR}/attached/{name}"))
         };
-        if let Some(location) = save() {
-            locations.insert(file.sha256.clone(), location);
+        let Some(path) = saved.or_else(save) else {
+            continue;
+        };
+        for place in tests.iter_mut().flatten().filter(|p| is_it(p)) {
+            place.path.get_or_insert_with(|| path.clone());
         }
     }
 }
@@ -668,9 +692,24 @@ pub fn parse(check: &str, json: &[u8], dir: &Path) -> Result<E2eReport> {
     parse_located(check, json, dir).map(|(report, _)| report)
 }
 
-/// Where each of a report's files that Playwright saved is, by hash: its path from the folder
-/// the check ran in, with `/`. It isn't in the signed report.
-type Locations = BTreeMap<String, String>;
+/// Where the files of a report's tests are. It isn't in the signed report.
+#[derive(Debug, Default)]
+struct Locations {
+    /// Those of each test, in the order of the report's tests.
+    tests: Vec<Vec<Place>>,
+    /// Attachments too large to keep that `tests` doesn't have.
+    unlisted: u32,
+}
+
+/// Where a test's screenshot, trace or video is, also of one too large for the report.
+#[derive(Debug)]
+struct Place {
+    what: &'static str,
+    /// Its hash, if the report keeps it.
+    hash: Option<String>,
+    /// Its path from the folder the check ran in, with `/`. None for one without a file.
+    path: Option<String>,
+}
 
 /// [`parse`], with where its files are.
 fn parse_located(check: &str, json: &[u8], dir: &Path) -> Result<(E2eReport, Locations)> {
@@ -683,7 +722,7 @@ fn parse_located(check: &str, json: &[u8], dir: &Path) -> Result<(E2eReport, Loc
         dir: dir.to_path_buf(),
         root: dir.canonicalize().ok(),
         left: MAX_FILES_TOTAL,
-        locations: Locations::new(),
+        locations: Locations::default(),
         report: E2eReport {
             check: check.to_owned(),
             ..Default::default()
@@ -785,6 +824,7 @@ impl Parser {
         let error = failing.and_then(|r| {
             error_text(&r["error"]).or_else(|| list(&r["errors"]).first().and_then(error_text))
         });
+        self.locations.tests.push(Vec::new());
         let mut entry = E2eTest {
             title: title.to_owned(),
             file: file.to_owned(),
@@ -806,7 +846,7 @@ impl Parser {
                 if is_accessibility(name) {
                     self.violations(attachment, title);
                 } else if kind.starts_with("image/")
-                    && let Some(hash) = self.attach(attachment, MAX_SCREENSHOT)
+                    && let Some(hash) = self.attach("screenshot", attachment, MAX_SCREENSHOT)
                     && !entry.screenshots.contains(&hash)
                 {
                     entry.screenshots.push(hash);
@@ -820,9 +860,9 @@ impl Parser {
                 let name = attachment["name"].as_str().unwrap_or_default();
                 let kind = attachment["contentType"].as_str().unwrap_or_default();
                 if entry.trace.is_none() && (name == "trace" || kind == "application/zip") {
-                    entry.trace = self.attach(attachment, MAX_RECORDING);
+                    entry.trace = self.attach("trace", attachment, MAX_RECORDING);
                 } else if entry.video.is_none() && kind.starts_with("video/") {
-                    entry.video = self.attach(attachment, MAX_RECORDING);
+                    entry.video = self.attach("video", attachment, MAX_RECORDING);
                 }
             }
         }
@@ -831,7 +871,8 @@ impl Parser {
 
     /// The axe results a test attached: an array of violations, or axe's whole result.
     fn violations(&mut self, attachment: &Value, test: &str) {
-        let Some((bytes, ..)) = self.read(attachment, MAX_SCREENSHOT, false) else {
+        let file = self.file(attachment);
+        let Some((bytes, _)) = self.read(attachment, file.as_ref(), MAX_SCREENSHOT, false) else {
             return;
         };
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -864,13 +905,32 @@ impl Parser {
         }
     }
 
-    /// Keeps an attachment of at most `max` bytes as a file of the report; its hash.
-    fn attach(&mut self, attachment: &Value, max: u64) -> Option<String> {
-        let (bytes, name, location) = self.read(attachment, max, true)?;
-        let sha256 = sha256_hex(&bytes);
-        if let Some(location) = location {
-            self.locations.entry(sha256.clone()).or_insert(location);
+    /// Keeps an attachment of at most `max` bytes as a file of the report; its hash. Where its
+    /// own file is goes to the places of the test being read, whatever its size.
+    fn attach(&mut self, what: &'static str, attachment: &Value, max: u64) -> Option<String> {
+        let file = self.file(attachment);
+        let hash = self.keep(attachment, file.as_ref(), max);
+        let path = file.map(|(_, path)| path);
+        let places = self.locations.tests.last_mut()?;
+        let listed = places.iter().any(|place| {
+            place.what == what
+                && (hash.is_some() && place.hash == hash || path.is_some() && place.path == path)
+        });
+        if !listed && (hash.is_some() || path.is_some()) {
+            let hash = hash.clone();
+            places.push(Place { what, hash, path });
         }
+        hash
+    }
+
+    fn keep(
+        &mut self,
+        attachment: &Value,
+        file: Option<&(PathBuf, String)>,
+        max: u64,
+    ) -> Option<String> {
+        let (bytes, name) = self.read(attachment, file, max, true)?;
+        let sha256 = sha256_hex(&bytes);
         if self.report.file(&sha256).is_none() {
             self.left -= bytes.len() as u64;
             self.report.files.push(E2eFile {
@@ -887,50 +947,58 @@ impl Parser {
         Some(sha256)
     }
 
-    /// An attachment's bytes, file name and, for a file, where it is ([`Locations`]): its body,
-    /// or its file if that is inside the folder the check ran in. One over `max` (or, when `counted`, over what the report has
-    /// left) is left out.
+    /// The file of an attachment without a body, if it is inside the folder the check ran in, and
+    /// its path from there ([`Place`]).
+    fn file(&self, attachment: &Value) -> Option<(PathBuf, String)> {
+        if attachment["body"].is_string() {
+            return None;
+        }
+        let path = self.dir.join(attachment["path"].as_str()?);
+        let path = path.canonicalize().ok()?;
+        let within = path.strip_prefix(self.root.as_ref()?).ok()?;
+        let parts: Vec<_> = within.iter().map(|part| part.to_string_lossy()).collect();
+        let place = parts.join("/");
+        path.is_file().then_some((path, place))
+    }
+
+    /// An attachment's bytes and file name: its body, or its `file` ([`Self::file`]). One over
+    /// `max` (or, when `counted`, over what the report has left) is left out.
     fn read(
         &mut self,
         attachment: &Value,
+        file: Option<&(PathBuf, String)>,
         max: u64,
         counted: bool,
-    ) -> Option<(Vec<u8>, String, Option<String>)> {
+    ) -> Option<(Vec<u8>, String)> {
         let label = attachment["name"].as_str().unwrap_or("attachment");
         let limit = if counted { max.min(self.left) } else { max };
-        let (bytes, name, location) = if let Some(body) = attachment["body"].as_str() {
+        let listed = counted && file.is_some();
+        let (bytes, name) = if let Some(body) = attachment["body"].as_str() {
             let bytes = BASE64.decode(body.as_bytes()).ok()?;
-            (bytes, label.to_owned(), None)
+            (bytes, label.to_owned())
         } else {
-            let path = Path::new(attachment["path"].as_str()?);
-            let path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                self.dir.join(path)
-            };
-            let path = path.canonicalize().ok()?;
-            let within = path.strip_prefix(self.root.as_ref()?).ok()?;
-            let parts: Vec<_> = within.iter().map(|part| part.to_string_lossy()).collect();
-            let location = parts.join("/");
-            let meta = std::fs::metadata(&path).ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            if meta.len() > limit {
-                self.report.omitted += 1;
+            let (path, _) = file?;
+            if std::fs::metadata(path).ok()?.len() > limit {
+                self.omit(listed);
                 return None;
             }
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| label.to_owned());
-            (std::fs::read(&path).ok()?, name, Some(location))
+            (std::fs::read(path).ok()?, name)
         };
         if bytes.len() as u64 > limit {
-            self.report.omitted += 1;
+            self.omit(listed);
             return None;
         }
-        Some((bytes, name, location))
+        Some((bytes, name))
+    }
+
+    /// Counts an attachment left out for its size, which the places of its test have if `listed`.
+    fn omit(&mut self, listed: bool) {
+        self.report.omitted += 1;
+        self.locations.unlisted += u32::from(!listed);
     }
 }
 
@@ -1070,6 +1138,118 @@ mod tests {
             let wrong = locked(text).unwrap_err();
             assert!(wrong.contains("doesn't lock @playwright/test"), "{wrong}");
         }
+    }
+
+    /// Issue #5195: a link that has the name of an attached screenshot's file is replaced: the
+    /// file it leads to, outside the workspace, stays as it was. A hard link shows it where a
+    /// user may make no symbolic one, as on Windows.
+    #[test]
+    fn an_attached_screenshot_is_never_written_through_a_link_to_a_file_outside_the_workspace() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let bytes = b"a screenshot";
+        let hash = sha256_hex(bytes);
+        let report = E2eReport {
+            files: vec![E2eFile {
+                sha256: hash.clone(),
+                name: "page".into(),
+                content_type: "image/png".into(),
+                bytes: bytes.len() as u64,
+                data: Some(BASE64.encode(bytes)),
+            }],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside.txt");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&outside, "the owner's").unwrap();
+        let save = || {
+            let mut tests = [vec![Place {
+                what: "screenshot",
+                hash: Some(hash.clone()),
+                path: None,
+            }]];
+            save_attached(&report, &workspace, &mut tests);
+            let place = workspace.join(tests[0][0].path.as_ref().expect("it was saved"));
+            assert_eq!(std::fs::read(&place).unwrap(), bytes);
+            assert_eq!(std::fs::read(&outside).unwrap(), b"the owner's");
+            place
+        };
+        let place = save();
+        assert_eq!(save(), place, "saved again, over its own file");
+
+        std::fs::remove_file(&place).unwrap();
+        std::fs::hard_link(&outside, &place).unwrap();
+        save();
+
+        std::fs::remove_file(&place).unwrap();
+        match symlink(&outside, &place) {
+            Ok(()) => {
+                save();
+                assert!(std::fs::symlink_metadata(&place).unwrap().is_file());
+            }
+            Err(_) if cfg!(windows) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Issue #5195: the answer on a spec gives the path of a screenshot or a trace that is too
+    /// large for the report, by itself or with those before it. The report has none of it.
+    #[test]
+    fn a_specs_answer_gives_the_paths_of_attachments_too_large_for_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let attached = |name: &str, kind: &str, first: u8, bytes: u64| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [first]).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_len(bytes).unwrap();
+            serde_json::json!({ "name": "it", "contentType": kind, "path": path })
+        };
+        let test = |title: &str, attachments: Vec<Value>| {
+            serde_json::json!({ "title": title, "tests": [{
+                "status": "unexpected",
+                "results": [{ "status": "failed", "attachments": attachments }],
+            }] })
+        };
+        let zip = "application/zip";
+        let shot = attached("shot.png", "image/png", 0, MAX_SCREENSHOT + 1);
+        let specs = [
+            test("one", vec![shot, attached("1.zip", zip, 1, MAX_RECORDING)]),
+            test("two", vec![attached("2.zip", zip, 2, MAX_RECORDING)]),
+            test("three", vec![attached("3.zip", zip, 3, 1)]),
+        ];
+        let json = serde_json::json!({ "suites": [{ "file": "a.spec.mjs", "specs": specs }] });
+        let json = json.to_string();
+        let (report, locations) = parse_located(CHECK, json.as_bytes(), dir.path()).unwrap();
+        let kept: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(kept, ["1.zip", "2.zip"]);
+        assert_eq!(report.omitted, 2);
+        assert!(report.tests[0].screenshots.is_empty());
+        assert!(report.tests[2].trace.is_none());
+
+        let run = SpecRun {
+            result: serde_json::from_value(serde_json::json!({
+                "name": CHECK, "command": "", "exit_code": 1, "passed": false, "millis": 0,
+                "output": "",
+            }))
+            .unwrap(),
+            waited: None,
+            report: Some(report),
+            locations,
+        };
+        let answer = run.answer();
+        for said in [
+            "- failed: one, in a.spec.mjs\n  screenshot: shot.png\n  trace: 1.zip\n",
+            "- failed: two, in a.spec.mjs\n  trace: 2.zip\n",
+            "- failed: three, in a.spec.mjs\n  trace: 3.zip\n",
+        ] {
+            assert!(answer.contains(said), "{said:?} in {answer}");
+        }
+        assert!(!answer.contains("too large"), "{answer}");
     }
 
     #[test]

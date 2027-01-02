@@ -203,6 +203,13 @@ pub(crate) fn model_refusal(step: &Step, peer: &PeerInfo, now: u64) -> Option<St
     if let Some(refusal) = signed_out(step, peer).or_else(|| recent_refusal(step, peer, now)) {
         return Some(refusal.summary());
     }
+    unlisted_model(step, peer)
+}
+
+/// Why `peer`'s model list keeps model step `step` off it in a squad: it is empty, or lacks the
+/// model the step would run on there, its own or the peer's default. None when the boss never
+/// read the list.
+fn unlisted_model(step: &Step, peer: &PeerInfo) -> Option<String> {
     let list = peer.offers.get(&step.provider)?;
     let provider = crate::model_refusals::provider_name(step.provider);
     if list.is_empty() {
@@ -240,6 +247,12 @@ pub(super) fn no_shell(step: &Step, peer: &PeerInfo) -> Option<NoPowershell> {
             .iter()
             .any(|share| share.name == folder && share.access == crate::llm::Access::Full);
     peer.load?.no_powershell.filter(|_| gets_shell)
+}
+
+/// Whether `peer` has the model and the shell a squad's placement asks of a member for `step`.
+/// What passes by itself, such as a recent refusal, a pause or a full queue, doesn't count.
+pub(super) fn equipped(step: &Step, peer: &PeerInfo) -> bool {
+    (!step.runs_model() || unlisted_model(step, peer).is_none()) && no_shell(step, peer).is_none()
 }
 
 /// Which of a squad's `members` have no PowerShell 7 for a step's shell, each with why, and what

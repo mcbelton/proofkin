@@ -3090,10 +3090,14 @@ as one of the task's 10 runs. The name must be that of a file in `e2e/tests/` of
 workspace; anything else is refused before it runs, and isn't counted. The answer says:
 
 - each failed test, with its error and the paths of its screenshots, trace and video under
-  `e2e/test-results/`. They stay there until browser tests run in that worktree again. A
-  screenshot that a spec attached without a file is saved in `attached/` there;
+  `e2e/test-results/`, however large they are. They stay there until browser tests run in that
+  worktree again. A screenshot that a spec attached without a file is saved in `attached/` there;
 - or that no test failed and the setup did (*Setup failed on this machine, so no test ran*),
-  that the spec didn't load, or that the run didn't finish, with the end of the output.
+  that the spec didn't load, that the run didn't finish, or that it failed without a report, so
+  whether tests ran isn't known, with the end of the output.
+
+A spec whose report has a failed test, or an error outside the tests, fails, also when the check
+exits with 0.
 
 A pass of one spec never counts as the check's: the worker still runs the check after the
 model.

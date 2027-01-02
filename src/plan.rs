@@ -136,8 +136,8 @@ pub(crate) use away::squad_of;
 pub use checking::{Edit, Fix, Problem, preflight, pull_request_refusal};
 pub(crate) use checking::{
     WAITS_FOR_HOLDER, admits_step, awaits_offline_peer, browser_files_changed, preflight_for,
-    preflight_resumed, preflight_resumed_untimed, preflight_untimed, unjudged_schedule,
-    work_folders, work_repo, work_repos,
+    preflight_placed, preflight_resumed, preflight_resumed_untimed, preflight_untimed,
+    unjudged_schedule, work_folders, work_repo, work_repos,
 };
 pub(crate) use controls::cancellation_text;
 pub use controls::{

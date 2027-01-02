@@ -2077,6 +2077,7 @@ pub(crate) async fn write(
         let mut named = named.lock().unwrap_or_else(PoisonError::into_inner);
         let (output, asked) = questions::split(output);
         let plan = in_project(without_header(&written_plan(&output)), project.as_deref());
+        let plan = defaults::without_costly_e2e(&plan, available);
         let plan = available.with_conventions(plan, request).0;
         let plan = crate::plan::conventions::with_measured_timeouts(plan, &history);
         // After the conventions, which can move a step to a squad and give it checks (#5195).
@@ -4101,6 +4102,56 @@ mod tests {
         assert_eq!(checks_of(&f, both), ["lint"]);
     }
 
+    /// Issue #5195: `e2e` never leaves a squad step waiting that a member could take without it:
+    /// one member must have the check, and the machine and the model the step needs. Alice can
+    /// take each step here, without the check.
+    #[test]
+    fn a_draft_adds_e2e_to_a_squad_step_only_when_one_member_can_take_all_of_it() {
+        use crate::device::Management::{Managed, Personal};
+        let lists = |ids: &[&str]| -> crate::models::Offers {
+            let offered = |id: &&str| crate::models::Offered {
+                id: (*id).into(),
+                name: (*id).into(),
+                ..Default::default()
+            };
+            BTreeMap::from([(Provider::Copilot, ids.iter().map(offered).collect())])
+        };
+        let plain = "a #mixed:app verify=test Change ui/app.css";
+        let mut f = checked();
+        f.available.peers[0].offers = lists(&["gpt-5.5"]);
+        add_peer(&mut f, "bob", &["test", "e2e"]);
+        add_squad(&mut f, "mixed", &["alice", "bob", "carol"]);
+        assert_eq!(checks_of(&f, plain), ["test", "e2e"]);
+
+        // The step names no model, and bob's list is empty or lacks his default.
+        f.available.peers[1].offers = lists(&[]);
+        assert_eq!(checks_of(&f, plain), ["test"], "an empty list");
+        f.available.peers[1].offers = lists(&["claude-opus-5.5"]);
+        let choice = ModelChoice {
+            default: Some("gpt-5.5".into()),
+            ..Default::default()
+        };
+        let models = &mut f.available.peers[1].models;
+        models.insert(Provider::Copilot, choice);
+        assert_eq!(checks_of(&f, plain), ["test"], "no default model");
+
+        // A work repository's step: bob's machine is managed, and carol has the model.
+        add_peer(&mut f, "carol", &["test", "e2e"]);
+        let mut trust = crate::trust::TrustStore::default();
+        let machines = [Managed, Managed, Personal];
+        for (peer, management) in f.available.peers.iter_mut().zip(machines) {
+            peer.shares[0].repo = Some("contoso.ghe.com/acme/app".into());
+            let entry = serde_json::json!({ "name": peer.name, "id": peer.id });
+            trust.peers.push(serde_json::from_value(entry).unwrap());
+            crate::plan::testing::told_machine(&mut trust, &peer.id, management);
+        }
+        f.available.recipients = Recipients::new(trust, Vec::new());
+        let named = "a #mixed:app verify=test model=gpt-5.5 Change ui/app.css";
+        assert_eq!(checks_of(&f, named), ["test"], "no member has both");
+        f.available.peers[1].offers = lists(&["gpt-5.5"]);
+        assert_eq!(checks_of(&f, named), ["test", "e2e"], "bob has both");
+    }
+
     /// Issue #5195: where no worker the step can go to can run `e2e` in its folder, the step
     /// doesn't get it, and the model isn't told of a check no folder runs.
     #[test]
@@ -4152,6 +4203,54 @@ mod tests {
             assert_eq!(checks_of(&f, line), checks, "backup has {backup:?}");
             f.available.peers.remove(0);
             assert_eq!(checks_of(&f, line), checks, "alice away, {backup:?}");
+        }
+    }
+
+    /// Issue #5195: a step goes to its fallback squad when its own peer can't run it, so that
+    /// peer, in the squad too, doesn't make the squad one that can take the step with `e2e`.
+    #[test]
+    fn a_steps_own_peer_isnt_its_fallback_when_a_draft_adds_e2e() {
+        let line = "a @alice:app or #dev verify=test Change ui/app.css";
+        let mut f = browser();
+        add_squad(&mut f, "dev", &["alice", "bob"]);
+        // No one else is there to take it, with the check or without.
+        assert_eq!(checks_of(&f, line), ["test", "e2e"], "alice alone");
+        add_peer(&mut f, "bob", &["test"]);
+        assert_eq!(checks_of(&f, line), ["test"], "bob has no e2e");
+        f.available.peers[1].shares[0].checks.push("e2e".into());
+        assert_eq!(checks_of(&f, line), ["test", "e2e"], "bob has it");
+    }
+
+    /// Issue #5195: the model is told to leave `e2e` to Proofkin, and one it writes all the same
+    /// is taken out where the step's fallback squad couldn't take the step with it.
+    #[tokio::test]
+    async fn an_e2e_the_model_wrote_never_costs_a_step_its_fallback_squad() {
+        let written = "claim: C-1 New items stand out\n\
+                       style @alice:app or #backup verify=test,e2e Change ui/app.css\n\
+                       ok after style approve @me claims=C-1 Do new items stand out?";
+        let ask = goal("Make new items stand out");
+        for (backup, verify) in [(&["test"][..], "test"), (&["test", "e2e"], "test,e2e")] {
+            for away in [false, true] {
+                let mut f = browser();
+                add_peer(&mut f, "bob", backup);
+                add_squad(&mut f, "backup", &["alice", "bob"]);
+                let told = prompt(&ask, &f.available);
+                assert!(told.contains("Leave `e2e` out of `verify=`"), "{told}");
+                if away {
+                    f.available.peers.remove(0);
+                }
+                let model = Scripted::new(&vec![fenced(written); 3]);
+                let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+                    .await
+                    .unwrap();
+                let line =
+                    format!("style @alice:app or #backup verify={verify} Change ui/app.css\n");
+                assert!(
+                    drafted.plan.contains(&line),
+                    "{line:?}, alice away: {away}, in {}",
+                    drafted.plan
+                );
+            }
         }
     }
 

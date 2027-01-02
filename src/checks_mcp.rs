@@ -1933,7 +1933,7 @@ impl Checks {
             &arguments["tests"],
             &arguments["repeat"],
         );
-        if !arguments["spec"].is_null() {
+        if arguments.get("spec").is_some() {
             return self.spec_asked(arguments);
         }
         if !tests.is_null() {

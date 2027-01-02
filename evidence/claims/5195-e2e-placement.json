@@ -1,0 +1,21 @@
+{
+  "claims": [
+    {
+      "id": "E2E-PLACEMENT-5195",
+      "area": "plans",
+      "claim": "For a squad step that changes ui/ or e2e/, the plan check's warning that no worker runs its browser tests, and the drafter when it adds e2e, don't count a member that has the check but that placement skips for its model list, which is empty or lacks the step's model or the member's default (issue #5195). The plan check counts out a member without PowerShell 7 for the step's shell too, and counts every member that may take the step when placement would skip them all. The drafter adds e2e only when one member has the check, the model and the managed machine the step needs, not when several have them between them.",
+      "tests": [
+        "lib::plan::checking::the_plan_check_doesnt_count_the_e2e_check_of_a_member_placement_skips",
+        "lib::plan_draft::a_draft_adds_e2e_to_a_squad_step_only_when_one_member_can_take_all_of_it"
+      ]
+    },
+    {
+      "id": "E2E-ATTACHED-LINKS-5195",
+      "area": "checks",
+      "claim": "A screenshot a browser test attached without a file is saved in the workspace under its own name without writing through a link that has that name: the link is replaced, and the file outside the workspace it leads to stays as it was (issue #5195).",
+      "tests": [
+        "lib::e2e::an_attached_screenshot_is_never_written_through_a_link_to_a_file_outside_the_workspace"
+      ]
+    }
+  ]
+}

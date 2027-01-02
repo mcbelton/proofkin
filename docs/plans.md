@@ -281,7 +281,9 @@ report after api,tests @helper Write a one-paragraph status report
   (`ui/app/`, `e2e/**`), gets a warning when none of the workers it can go to can run the folder's
   [`e2e` check](commands.md#end-to-end-ux-tests-e2e): *it changes ui/app.css, but no worker it
   can go to can run check e2e in folder 'app' (w1 and w2), so none runs its browser tests*. One
-  squad member that can run it is enough. A pinned step is judged by its peer, or by its
+  squad member that can run it is enough, unless placement skips it for its model list (empty, or
+  without the step's model or the member's default) or for its missing PowerShell 7 while another
+  member can take the step. A pinned step is judged by its peer, or by its
   fallback squad while that peer isn't connected. The plan still runs. To have the tests run,
   the folder's owner gives it full access and the check, then you add `e2e` to the step's
   `verify=`. A step that already asks for `e2e` where the folder doesn't have it is refused, as
@@ -2413,7 +2415,10 @@ Where a connected peer offers the [`e2e` check](commands.md#end-to-end-ux-tests-
 drafter is told which folders have it, and each drafted step that changes files in `ui/` or
 `e2e/` gets `e2e` after its other checks in `verify=`. That happens only when a peer the step can
 go to (its peer, or a member of its squad) offers the check in the step's folder, with full
-access there, and never where it would cost the step its fallback squad. A step that only reads
+access there, and can itself take the rest of the step: its other checks, its model and its
+machine. It never happens where it would cost the step its fallback squad: where a member other
+than the step's own peer could take the step now, but none could with `e2e`. An `e2e` the model
+wrote is taken out there too, unless the plan conventions ask for it. A step that only reads
 those files, or is told to change nothing, doesn't get it. The step's own instructions then say
 how its model runs the check before it finishes, and one spec of it where the worker's
 `run_check` can.

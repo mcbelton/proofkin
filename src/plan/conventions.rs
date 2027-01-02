@@ -3133,6 +3133,15 @@ pub(crate) fn with_option(text: &str, step: &str, option: &str) -> Option<String
     Some(edited)
 }
 
+/// Step line `line` without `check` in its `verify=` options, and without one this empties.
+pub(crate) fn without_check(line: &str, check: &str) -> String {
+    let edit = StepEdit {
+        drop: vec![check.to_owned()],
+        ..StepEdit::default()
+    };
+    edit_line(line, &edit)
+}
+
 /// Replace an existing timeout and drop checks only in the options before what to do.
 fn edit_options(rest: &str, edit: &StepEdit) -> String {
     if edit.drop.is_empty() && edit.replace_timeout.is_none() {
