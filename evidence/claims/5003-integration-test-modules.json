@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "INTEGRATION-TEST-MODULES-5003",
+      "area": "pull-requests",
+      "claim": "The changed check follows Rust integration test modules under tests/ by name and explicit path, including nested declarations. It runs edited tests by their declared names, once in the first owning target by name, and counts their failures. The checks tool accepts module paths and runs their whole target once. An inactive #[cfg(false)] module gives an included test no second name.",
+      "tests": [
+        "lib::changed_tests::edited_tests_in_a_path_module_and_its_child_fail_changed_by_full_name",
+        "lib::changed_tests::shared_modules_run_once_in_the_first_target_by_its_declared_names",
+        "lib::changed_tests::disabled_modules_do_not_own_an_include_with_a_comment_before_the_bang",
+        "lib::pulls::ci::unrelated::an_inactive_mod_does_not_give_an_included_test_a_second_name",
+        "lib::pulls::ci::unrelated::module_paths_stay_in_tests_and_cycles_do_not_hide_siblings",
+        "checks_tool::module_paths_run_their_whole_integration_target_once"
+      ]
+    },
+    {
+      "id": "CHANGED-UNMAPPED-CARD-5003",
+      "area": "pull-requests",
+      "claim": "When changed cannot identify a Cargo target for a changed file with tests, the step card names the file and says why its tests did not run, without hiding the outcome of the other tests.",
+      "tests": [
+        "lib::changed_tests::the_card_reports_orphan_tests_alone_and_alongside_passes_and_failures",
+        "lib::ui::plan_view::the_signed_changed_result_keeps_unmapped_tests_on_the_card",
+        "ui::a_steps_card_shows_its_latest_events_and_activity_shows_its_log_by_round",
+        "ui::a_plan_graph_card_shows_checks_not_affected_apart_and_forced_checks_as_passed_or_failed"
+      ]
+    }
+  ]
+}

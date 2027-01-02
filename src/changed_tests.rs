@@ -39,7 +39,7 @@ use crate::check_history::{BinaryRun, BinaryTime, CheckTime, TestRun, TestTimes,
 use crate::check_slots::CheckSlots;
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
-use crate::pulls::ci::included_files;
+use crate::pulls::ci::{Loaded, included_files, test_modules};
 use crate::spec::CHANGED;
 
 /// The first release whose workers run the `changed` check: a plan check refuses it on
@@ -61,6 +61,8 @@ pub const LEAVE_OVER: Duration = Duration::from_secs(10 * 60);
 pub const LEFT_TO_CI: &str = "left to CI: changed selects ";
 /// How the check's output starts when the change has no test for it to run.
 const NOTHING_TO_RUN: &str = "Nothing to run: ";
+const UNMAPPED: &str = "Not run: the tests in ";
+const NO_TARGET: &str = ", which no Cargo target is known to hold.";
 /// How the check's output starts when a merge of the base left it no test to run.
 const RAN_NO_TEST: &str = "Ran no test: ";
 /// How the check says that it selected only from what a merge of the base changed.
@@ -117,6 +119,14 @@ pub struct Selected {
     pub name: String,
     /// The commit the step started from doesn't have it.
     pub added: bool,
+    /// Another file that its target may load has a test of this name too, so that the harness
+    /// has one doesn't prove that it is this one. Told only where there are `others`.
+    pub shared: bool,
+    /// The other targets that may hold it, each with its name there and whether that is
+    /// `shared`, when only a `cfg` that can't be told decides which does. Each is tried once the
+    /// harness of the one before it turns out not to have the test, or to have one by a shared
+    /// name.
+    pub others: Vec<(Target, String, bool)>,
 }
 
 /// A Rust file the change adds, edits, moves or deletes, as it was on the commit the step
@@ -566,6 +576,7 @@ pub(crate) fn test_threads(env: &[(String, String)]) -> usize {
 /// holds have, besides those in hidden folders, `target` and `node_modules`.
 fn suite_size(dir: &Path) -> usize {
     let mut count = 0;
+    let mut targets = TestTargets::default();
     let mut folders = vec![String::new()];
     while let Some(folder) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(dir.join(&folder)) else {
@@ -588,7 +599,7 @@ fn suite_size(dir: &Path) -> usize {
             } else if kind.is_file()
                 && name.ends_with(".rs")
                 && package_of(dir, &path)
-                    .and_then(|(package, rel)| target_of(&dir.join(package), &rel))
+                    .and_then(|(package, rel)| target_of(&dir.join(package), &rel, &mut targets))
                     .is_some()
                 && let Ok(text) = std::fs::read_to_string(entry.path())
             {
@@ -809,6 +820,7 @@ fn after_quote(text: &str, at: usize) -> usize {
 /// other files only the test functions it adds or edits.
 pub fn select(dir: &Path, changes: &[FileChange]) -> Selection {
     let mut selection = Selection::default();
+    let mut targets = TestTargets::default();
     for change in changes {
         let Some(after) = &change.after else {
             continue;
@@ -819,10 +831,25 @@ pub fn select(dir: &Path, changes: &[FileChange]) -> Selection {
             continue;
         }
         let place = package_of(dir, &change.path).and_then(|(package, rel)| {
-            let (target, prefix, integration) = target_of(&dir.join(&package), &rel)?;
-            Some((Unit { package, target }, prefix, integration))
+            let root = dir.join(&package);
+            let found = targets_of(&root, &rel, &mut targets);
+            let integration = found.first()?.2;
+            let several = found.len() > 1;
+            let mut places = found.into_iter().map(|(target, prefix, _)| {
+                let taken = match &target {
+                    Target::Test(name) if several => {
+                        names_in_other_files(&root, &rel, name, &targets)
+                    }
+                    _ => BTreeSet::new(),
+                };
+                (target, prefix, taken)
+            });
+            let (target, prefix, taken) = places.next()?;
+            let others: Vec<_> = places.collect();
+            let unit = Unit { package, target };
+            Some((unit, prefix, taken, integration, others))
         });
-        let Some((unit, prefix, integration)) = place else {
+        let Some((unit, prefix, taken, integration, others)) = place else {
             selection.unmapped.push(change.path.clone());
             continue;
         };
@@ -838,15 +865,26 @@ pub fn select(dir: &Path, changes: &[FileChange]) -> Selection {
             if integration && was == Some(&text) {
                 continue;
             }
-            let name = if prefix.is_empty() {
-                path
-            } else {
-                format!("{prefix}::{path}")
+            let name_under = |prefix: &str| {
+                if prefix.is_empty() {
+                    path.clone()
+                } else {
+                    format!("{prefix}::{path}")
+                }
             };
+            let name = name_under(&prefix);
             selection.tests.push(Selected {
                 unit: unit.clone(),
+                shared: taken.contains(&name),
                 name,
                 added: was.is_none(),
+                others: (others.iter())
+                    .map(|(target, prefix, taken)| {
+                        let name = name_under(prefix);
+                        let shared = taken.contains(&name);
+                        (target.clone(), name, shared)
+                    })
+                    .collect(),
             });
         }
     }
@@ -936,6 +974,18 @@ pub(crate) fn really_passed(result: &CheckResult) -> bool {
         && !result.timed_out_to_ci
         && !result.output.starts_with(LEFT_TO_CI)
         && !result.output.starts_with(NOTHING_TO_RUN)
+        && unmapped_note(result).is_none()
+}
+
+/// Only the check's final summary line, not a test's own output. The signed output carries it
+/// to the card, except where the check left its tests to CI: its result isn't signed then, so
+/// [`crate::evidence::Evidence::left_to_ci_warning`] does.
+pub(crate) fn unmapped_note(result: &CheckResult) -> Option<&str> {
+    if result.name != CHANGED {
+        return None;
+    }
+    let line = result.output.lines().next_back()?;
+    (line.starts_with(UNMAPPED) && line.ends_with(NO_TARGET)).then_some(line)
 }
 
 /// The package `file` (a path in `dir`) belongs to: the nearest folder above it in `dir` with
@@ -951,22 +1001,191 @@ fn package_of(dir: &Path, file: &str) -> Option<(String, String)> {
     })
 }
 
-/// The target whose tests a package's file at `rel` holds, the module path of the file in it,
-/// and whether it is an integration test's; none for a file of no target the check knows. A file
-/// in a folder of `tests/` that an integration test's root file includes by `include!` is that
-/// test's, whatever `mod` names it too.
-pub(crate) fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bool)> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    let included = |name: &str| {
-        let scope = included_at(package, name, rel)?;
-        Some((Target::Test(name.to_owned()), scope, true))
+/// An integration target that loads a file, with the file's harness prefix there.
+/// Those that do for certain sort before those an unknown `cfg` decides.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Owner {
+    uncertain: bool,
+    target: String,
+    prefix: String,
+}
+
+/// Read a package's integration roots once per selection or tool call. Each
+/// file has all its targets, in the order of [`Owner`].
+type Owners = BTreeMap<String, Vec<Owner>>;
+pub(crate) type TestTargets = BTreeMap<PathBuf, Owners>;
+
+fn owners(package: &Path) -> Owners {
+    let mut owners = Owners::new();
+    let Ok(package) = package.canonicalize() else {
+        return owners;
     };
-    if let ["tests", name, _, ..] = parts[..]
-        && let Some(found) = included(name)
-    {
-        return Some(found);
+    let tests = package.join("tests");
+    if !std::fs::symlink_metadata(&tests).is_ok_and(|meta| meta.is_dir()) {
+        return owners;
     }
-    let unit = |target, rest: &[&str]| Some((target, module_path(rest), false));
+    let Ok(entries) = std::fs::read_dir(&tests) else {
+        return owners;
+    };
+    let read = |file: &str| read_test_file(&package, file);
+    for entry in entries.flatten() {
+        let (Ok(kind), Ok(file)) = (entry.file_type(), entry.file_name().into_string()) else {
+            continue;
+        };
+        let (name, root) = if kind.is_dir() && entry.path().join("main.rs").is_file() {
+            (file.as_str(), format!("tests/{file}/main.rs"))
+        } else if kind.is_file()
+            && let Some(name) = file.strip_suffix(".rs")
+        {
+            (name, format!("tests/{file}"))
+        } else {
+            continue;
+        };
+        if name.is_empty() || name.starts_with(['-', '.']) {
+            continue;
+        }
+        for (path, loads) in test_modules(root, &read) {
+            let loads = loads.into_iter().map(|Loaded { prefix, uncertain }| Owner {
+                uncertain,
+                target: name.to_owned(),
+                prefix,
+            });
+            owners.entry(path).or_default().extend(loads);
+        }
+    }
+    for owners in owners.values_mut() {
+        owners.sort_unstable();
+    }
+    owners
+}
+
+/// The text of `file` in the `tests` folder of `package`, a canonical path: none through a link.
+fn read_test_file(package: &Path, file: &str) -> Option<String> {
+    let path = package.join(file);
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let real = path.canonicalize().ok()?;
+    if !real.starts_with(package.join("tests")) {
+        return None;
+    }
+    std::fs::read_to_string(real).ok()
+}
+
+/// The names that the tests of the files besides `rel` have in the integration target `target`
+/// of `package`, where it loads them. `targets` has the package's, as [`targets_of`] read them.
+fn names_in_other_files(
+    package: &Path,
+    rel: &str,
+    target: &str,
+    targets: &TestTargets,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let (Some(files), Ok(root)) = (targets.get(package), package.canonicalize()) else {
+        return names;
+    };
+    for (file, owners) in files.iter().filter(|(file, _)| *file != rel) {
+        let mut prefixes = (owners.iter())
+            .filter(|owner| owner.target == target)
+            .map(|owner| owner.prefix.as_str())
+            .peekable();
+        if prefixes.peek().is_none() {
+            continue;
+        }
+        let Some(text) = read_test_file(&root, file) else {
+            continue;
+        };
+        let tests = test_functions(&text.replace('\r', ""));
+        for prefix in prefixes {
+            names.extend(tests.iter().map(|(path, _)| name_under(prefix, path)));
+        }
+    }
+    names
+}
+
+/// The name a harness gives the test at `path` in a file whose module path is `prefix`.
+fn name_under(prefix: &str, path: &str) -> String {
+    if prefix.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{prefix}::{path}")
+    }
+}
+
+/// An integration target that may load a file, as only a `cfg` that can't be told decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MayLoad {
+    pub(crate) target: String,
+    /// The names the file's tests have there, each with whether another file that the target may
+    /// load has a test of that name too.
+    pub(crate) tests: BTreeMap<String, bool>,
+}
+
+impl MayLoad {
+    /// Whether the target has the file, as its harness has the tests `listed`: none if it has
+    /// none of the file's tests, and false if each of those it has may be another file's.
+    pub(crate) fn has_file(&self, listed: &BTreeSet<String>) -> Option<bool> {
+        // A test with cases is listed as a module of them.
+        let has = |name: &str| {
+            listed.iter().any(|listed| {
+                (listed.strip_prefix(name))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            })
+        };
+        (self.tests.iter())
+            .filter(|(name, _)| has(name))
+            .map(|(_, shared)| !shared)
+            .max()
+    }
+}
+
+/// Each target that may load the file at `rel` of `package`, when only the build can tell which
+/// does: none if one does for certain, or none is known to.
+pub(crate) fn may_load(package: &Path, rel: &str, targets: &mut TestTargets) -> Vec<MayLoad> {
+    targets_of(package, rel, targets);
+    let owners = (targets.get(package).and_then(|files| files.get(rel)))
+        .filter(|owners| owners.iter().all(|owner| owner.uncertain));
+    let (Some(owners), Ok(root)) = (owners, package.canonicalize()) else {
+        return Vec::new();
+    };
+    let text = read_test_file(&root, rel).unwrap_or_default();
+    let tests = test_functions(&text.replace('\r', ""));
+    let mut found: Vec<MayLoad> = Vec::new();
+    for owner in owners {
+        let taken = names_in_other_files(package, rel, &owner.target, targets);
+        let names = tests.iter().map(|(path, _)| {
+            let name = name_under(&owner.prefix, path);
+            let shared = taken.contains(&name);
+            (name, shared)
+        });
+        match found.last_mut().filter(|last| last.target == owner.target) {
+            Some(last) => last.tests.extend(names),
+            None => found.push(MayLoad {
+                target: owner.target.clone(),
+                tests: names.collect(),
+            }),
+        }
+    }
+    found
+}
+
+/// The first of [`targets_of`].
+pub(crate) fn target_of(
+    package: &Path,
+    rel: &str,
+    targets: &mut TestTargets,
+) -> Option<(Target, String, bool)> {
+    targets_of(package, rel, targets).into_iter().next()
+}
+
+/// The target whose tests a package's file at `rel` holds, the module path of the
+/// file in it, and whether it is an integration test's: the first that loads the
+/// file for certain, or each that may when only the build can tell. None for a
+/// file that no integration test is known to load.
+fn targets_of(package: &Path, rel: &str, targets: &mut TestTargets) -> Vec<(Target, String, bool)> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let unit = |target, rest: &[&str]| vec![(target, module_path(rest), false)];
+    let root = |name: &str| vec![(Target::Test(name.to_owned()), String::new(), true)];
     match parts.as_slice() {
         ["src", "lib.rs"] => unit(Target::Lib, &[]),
         ["src", "main.rs"] | ["src", "bin", _] | ["src", "bin", _, "main.rs"] => {
@@ -977,47 +1196,26 @@ pub(crate) fn target_of(package: &Path, rel: &str) -> Option<(Target, String, bo
             unit(Target::Lib, rest)
         }
         ["src", rest @ ..] => unit(Target::Bins, rest),
-        ["tests", file] => Some((
-            Target::Test(file.strip_suffix(".rs")?.to_owned()),
-            String::new(),
-            true,
-        )),
-        ["tests", name, "main.rs"] => Some((Target::Test((*name).to_owned()), String::new(), true)),
-        ["tests", name, rest @ ..]
-            if package.join("tests").join(name).join("main.rs").is_file() =>
-        {
-            Some((Target::Test((*name).to_owned()), module_path(rest), true))
-        }
-        // One that the root file of a test named otherwise than its folder may include.
+        ["tests", file] => file.strip_suffix(".rs").map(root).unwrap_or_default(),
+        ["tests", name, "main.rs"] => root(name),
         ["tests", _, _, ..] => {
-            let entries = std::fs::read_dir(package.join("tests")).ok()?;
-            let names: BTreeSet<String> = (entries.flatten())
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .map(|name| name.strip_suffix(".rs").unwrap_or(&name).to_owned())
-                .filter(|name| !name.starts_with('-'))
-                .collect();
-            names.iter().find_map(|name| included(name))
+            let files = targets
+                .entry(package.to_owned())
+                .or_insert_with(|| owners(package));
+            let owners = files.get(rel).map_or(&[][..], Vec::as_slice);
+            let kept = match owners.first() {
+                Some(first) if !first.uncertain => 1,
+                _ => owners.len(),
+            };
+            (owners[..kept].iter())
+                .map(|owner| {
+                    let target = Target::Test(owner.target.clone());
+                    (target, owner.prefix.clone(), true)
+                })
+                .collect()
         }
-        _ => None,
+        _ => Vec::new(),
     }
-}
-
-/// The module path at which integration test `name` of `package` has the file at `rel`, if its
-/// root file includes that by `include!`: empty for one included outside any inline module.
-fn included_at(package: &Path, name: &str, rel: &str) -> Option<String> {
-    let roots = [format!("tests/{name}.rs"), format!("tests/{name}/main.rs")];
-    roots.iter().find_map(|root| {
-        let text = std::fs::read_to_string(package.join(root)).ok()?;
-        // Reading all of a large file's code takes long, and most include nothing. The path may be
-        // in pieces, as `concat!` joins them, so only the parser can match it.
-        let mut after = text.split("include").skip(1);
-        if !after.any(|rest| rest.trim_start().starts_with('!')) {
-            return None;
-        }
-        let mut included = included_files(root, &text).into_iter();
-        let (scope, _) = included.find(|(_, file)| file == rel)?;
-        Some(scope.join("::"))
-    })
 }
 
 /// The module path of a file at `rest` under its target's root folder: `a::b` for `a/b.rs`
@@ -2223,6 +2421,66 @@ async fn run_tests(
     ran
 }
 
+/// Runs `tests` as [`run_tests`] does, and each that the harness of its target doesn't have, or
+/// has by a name that another file's test can have too ([`Selected::shared`]), in the next target
+/// that may hold it ([`Selected::others`]). Also gives the tests as they ran: each in every target
+/// whose harness has it, or else in the last one tried.
+#[allow(clippy::too_many_arguments)]
+async fn run_where_found(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    tests: Vec<Selected>,
+    env: &[(String, String)],
+    build: Duration,
+    until: &mut Instant,
+    builds: &mut Builds,
+    progress: &mut impl FnMut(CheckProgress),
+) -> (Ran, Vec<Selected>) {
+    let all: Vec<&Selected> = tests.iter().collect();
+    let mut ran = run_tests(slots, dir, &all, env, build, until, builds, progress).await;
+    // For each of `tests`, where it ran.
+    let mut held: Vec<Vec<Selected>> = vec![Vec::new(); tests.len()];
+    let mut trying: Vec<(usize, Selected)> = tests.into_iter().enumerate().collect();
+    loop {
+        let go_on = ran.stopped.is_none() && !ran.unexplained;
+        let mut again = Vec::new();
+        for (index, mut test) in trying {
+            let found = outcome(&ran.outcomes, &test).is_some();
+            let more = go_on && (!found || test.shared) && !test.others.is_empty();
+            if more {
+                let (target, name, shared) = test.others.remove(0);
+                let package = test.unit.package.clone();
+                let next = Selected {
+                    unit: Unit { package, target },
+                    name,
+                    added: test.added,
+                    shared,
+                    others: std::mem::take(&mut test.others),
+                };
+                again.push((index, next));
+            }
+            if found || (!more && held[index].is_empty()) {
+                // The one that ran may be the other file's, which can fail without the change.
+                test.added &= !test.shared;
+                held[index].push(test);
+            }
+        }
+        if again.is_empty() {
+            return (ran, held.into_iter().flatten().collect());
+        }
+        trying = again;
+        let now: Vec<&Selected> = trying.iter().map(|(_, test)| test).collect();
+        let more = run_tests(slots, dir, &now, env, build, until, builds, progress).await;
+        for (unit, found) in more.outcomes {
+            ran.outcomes.entry(unit).or_default().extend(found);
+        }
+        ran.failed_runs.extend(more.failed_runs);
+        ran.unexplained = more.unexplained;
+        ran.stopped = more.stopped;
+        ran.times.add(more.times);
+    }
+}
+
 /// Runs the `changed` check in the step's folder `dir`: the tests its change adds or edits
 /// since the commit it started from (`start`), and the unit tests of the source files it
 /// changes (see [`select`]), with the environment variables `env`. Its tests may take
@@ -2367,24 +2625,33 @@ async fn run_limited(
     };
     let after_merge = since.is_some();
     let mut notes: Vec<String> = since.into_iter().collect();
-    if !selection.unmapped.is_empty() {
-        notes.push(format!(
-            "Not run: the tests in {}, which no Cargo target is known to hold.",
-            named(&selection.unmapped)
-        ));
-    }
+    let unmapped = (!selection.unmapped.is_empty()).then(|| {
+        let files = crate::redact::redact(&named(&selection.unmapped)).0;
+        format!("{UNMAPPED}{}{NO_TARGET}", crate::team::clip(&files, 2_000))
+    });
+    let with_warning = |mut result: CheckResult| {
+        if let Some(note) = &unmapped {
+            result.output.push('\n');
+            result.output.push_str(note);
+            result.output = crate::evidence::tail(&result.output, OUTPUT_KEPT);
+        }
+        result
+    };
+    let done = |passed, output| with_warning(done(passed, output));
     if let Some(left) = left_to_ci {
         notes.insert(0, left);
         return (done(true, notes.join("\n")), Skipped::default());
     }
-    let tests: Vec<&Selected> = selection.tests.iter().collect();
+    let tests = selection.tests.clone();
     let mut skipped = Skipped {
         selected: tests.len(),
         files: selection.unmapped.clone(),
         ..Skipped::default()
     };
     if tests.is_empty() {
-        let why = if after_merge {
+        let why = if !selection.unmapped.is_empty() {
+            format!("{NOTHING_TO_RUN}no selected test has a known Cargo target.")
+        } else if after_merge {
             format!("{RAN_NO_TEST}the merge of the base changed no file with the change's tests.")
         } else {
             format!(
@@ -2395,10 +2662,10 @@ async fn run_limited(
         notes.insert(0, why);
         return (done(true, notes.join("\n")), skipped);
     }
-    let mut ran = run_tests(
+    let (mut ran, tests) = run_where_found(
         slots,
         dir,
-        &tests,
+        tests,
         env,
         limits.build,
         &mut until,
@@ -2406,13 +2673,15 @@ async fn run_limited(
         &mut progress,
     )
     .await;
+    let tests: Vec<&Selected> = tests.iter().collect();
     if let Ok(slots) = slots {
         let mut times = std::mem::take(&mut ran.times);
         times.selection = Some(selection_id(&selection.tests));
         record_times(&slots.home, CHANGED, dir, times).await;
     }
     if let Some(stopped) = ran.stopped.take() {
-        return (stopped_after(stopped, &ran, &tests, notes), skipped);
+        let result = stopped_after(stopped, &ran, &tests, notes);
+        return (with_warning(result), skipped);
     }
     let names: Vec<String> = tests.iter().map(|t| t.name.clone()).collect();
     let which = if after_merge {
@@ -2622,6 +2891,8 @@ mod tests {
             },
             name: name.to_owned(),
             added: true,
+            shared: false,
+            others: Vec::new(),
         };
         let (added, slow) = (test("tests::added"), test("tests::slow"));
         let tests = [&added, &slow];
@@ -2746,8 +3017,12 @@ mod more;
         for folder in ["src/shares", "tests/cli", "tests/common"] {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
         }
-        for file in ["Cargo.toml", "src/lib.rs", "tests/cli/main.rs"] {
-            std::fs::write(dir.path().join(file), "").unwrap();
+        for (file, text) in [
+            ("Cargo.toml", ""),
+            ("src/lib.rs", ""),
+            ("tests/cli/main.rs", "mod args;"),
+        ] {
+            std::fs::write(dir.path().join(file), text).unwrap();
         }
         let ui_before = "#[test]\nfn kept() {}\n#[test]\nfn edited() { one(); }\n";
         let ui_after = "#[test]\r\nfn kept() {}\r\n#[test]\r\nfn edited() { two(); }\r\n\
@@ -2771,6 +3046,8 @@ mod more;
                 Some(&format!("{units}// more\n")),
             ),
             change("tests/cli/args.rs", None, Some("#[test]\nfn parses() {}\n")),
+            // Beside a `main.rs` that doesn't declare it.
+            change("tests/cli/orphan.rs", None, Some("#[test]\nfn lost() {}\n")),
             change(
                 "tests/common/mod.rs",
                 None,
@@ -2789,6 +3066,8 @@ mod more;
             unit: unit(target),
             name: name.to_owned(),
             added,
+            shared: false,
+            others: Vec::new(),
         };
         let ui = Target::Test("ui".into());
         assert_eq!(
@@ -2801,7 +3080,10 @@ mod more;
                 test(Target::Test("cli".into()), "args::parses", true),
             ]
         );
-        assert_eq!(selection.unmapped, ["tests/common/mod.rs", "build.rs"]);
+        assert_eq!(
+            selection.unmapped,
+            ["tests/cli/orphan.rs", "tests/common/mod.rs", "build.rs"]
+        );
         assert_eq!(
             commands(&unit(Target::Test("ui".into())), &["a", "b::c"], true),
             ["cargo test --locked --test ui -- --exact a b::c"]
@@ -2877,6 +3159,119 @@ mod more;
             ]
         );
         assert_eq!(selection.unmapped, ["tests/ui/other.rs"]);
+    }
+
+    #[test]
+    fn shared_modules_run_once_in_the_first_target_by_its_declared_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join("tests/common/forms")).unwrap();
+        std::fs::create_dir(dir.join("tests/b")).unwrap();
+        let path = "tests/common/forms/login.rs";
+        let test = "#[test]\nfn opens() {}\n";
+        for (file, text) in [
+            ("Cargo.toml", ""),
+            ("tests/.hidden.rs", "mod common;"),
+            ("tests/z.rs", "mod common;"),
+            ("tests/a.rs", "#[path = \"common/mod.rs\"] pub mod shared;"),
+            (
+                "tests/b/main.rs",
+                "#[cfg_attr(test, path = \"../common/mod.rs\")] mod alternate;",
+            ),
+            ("tests/common/mod.rs", "mod forms;"),
+            ("tests/common/forms.rs", "mod login;"),
+            (path, test),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let change = FileChange {
+            path: path.into(),
+            before: None,
+            after: Some(test.into()),
+        };
+        let all = owners(dir);
+        assert_eq!(all[path].len(), 3);
+        for (target, prefix, root) in [
+            ("a", "shared", "a.rs"),
+            ("b", "alternate", "b/main.rs"),
+            ("z", "common", "z.rs"),
+        ] {
+            let selected = select(dir, std::slice::from_ref(&change));
+            assert_eq!(selected.tests.len(), 1, "{selected:?}");
+            assert_eq!(selected.tests[0].unit.target, Target::Test(target.into()));
+            assert_eq!(
+                selected.tests[0].name,
+                format!("{prefix}::forms::login::opens")
+            );
+            std::fs::remove_file(dir.join("tests").join(root)).unwrap();
+        }
+    }
+
+    #[test]
+    fn disabled_modules_do_not_own_an_include_with_a_comment_before_the_bang() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join("tests/ui")).unwrap();
+        let file = "tests/ui/pages.rs";
+        let disabled = "#[cfg(false)] #[path = \"ui/pages.rs\"] mod pages;\n";
+        std::fs::write(dir.join(file), "#[test]\nfn opens() {}").unwrap();
+        std::fs::write(dir.join("tests/a.rs"), disabled).unwrap();
+        let other = "#[cfg_attr(false, path = \"ui/pages.rs\")] mod other;";
+        std::fs::write(dir.join("tests/b.rs"), other).unwrap();
+        let off = "#![cfg(false)]\nuse std::env;\ninclude!(\"ui/pages.rs\");";
+        std::fs::write(dir.join("tests/c.rs"), off).unwrap();
+        assert_eq!(target_of(dir, file, &mut TestTargets::default()), None);
+        let ui = format!("{disabled}include /* a comment */ !(\"ui/pages.rs\");");
+        std::fs::write(dir.join("tests/ui.rs"), ui).unwrap();
+        assert_eq!(
+            target_of(dir, file, &mut TestTargets::default()),
+            Some((Target::Test("ui".into()), String::new(), true))
+        );
+    }
+
+    #[test]
+    fn a_cfg_that_cfg_attr_adds_disables_an_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join("tests/common")).unwrap();
+        let file = "tests/common/pages.rs";
+        std::fs::write(dir.join(file), "#[test]\nfn opens() {}").unwrap();
+        let load = "#[path = \"common/pages.rs\"] mod pages;";
+        std::fs::write(dir.join("tests/z.rs"), load).unwrap();
+        for disabled in [
+            "#[cfg_attr(test, cfg(any()))]",
+            "#[cfg_attr(test, allow(dead_code), cfg_attr(not(false), cfg(false)))]",
+            "#![cfg_attr(test, cfg(any()))]",
+        ] {
+            std::fs::write(dir.join("tests/a.rs"), format!("{disabled} {load}")).unwrap();
+            assert_eq!(
+                targets_of(dir, file, &mut TestTargets::default()),
+                [(Target::Test("z".into()), "pages".into(), true)],
+                "{disabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inner_cfg_disables_its_whole_inline_module_and_not_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::create_dir_all(dir.join("tests/common")).unwrap();
+        let file = "tests/common/pages.rs";
+        std::fs::write(dir.join(file), "#[test]\nfn opens() {}").unwrap();
+        let load = "#[path = \"../common/pages.rs\"] mod pages;";
+        for disabled in ["#![cfg(any())]", "#![cfg_attr(test, cfg(any()))]"] {
+            let root = format!(
+                "mod off {{ {disabled} use std::fs; mod inner {{ fn f() {{}} }} {load} }}\n\
+                 mod on {{ {load} }}"
+            );
+            std::fs::write(dir.join("tests/a.rs"), root).unwrap();
+            assert_eq!(
+                targets_of(dir, file, &mut TestTargets::default()),
+                [(Target::Test("a".into()), "on::pages".into(), true)],
+                "{disabled}"
+            );
+        }
     }
 
     /// The program of a root file holds the tests of the files that one includes, by the names
@@ -3363,6 +3758,8 @@ mod more;
                 },
                 name: format!("tests::{}_{i}", "long".repeat(20)),
                 added: true,
+                shared: false,
+                others: Vec::new(),
             })
             .collect();
         assert_ne!(
@@ -3648,6 +4045,258 @@ mod more;
         assert!(!failing.passed, "{output}");
         assert!(output.contains("Failed: `page_adds`."), "{output}");
         assert!(output.contains("test page_adds ... FAILED"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn edited_tests_in_a_path_module_and_its_child_fail_changed_by_full_name() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/ui")).unwrap();
+        let ui = "#[path = \"ui/pages.rs\"] mod pages;\n";
+        std::fs::write(dir.join("tests/ui.rs"), ui).unwrap();
+        std::fs::write(
+            dir.join("tests/web.rs"),
+            ui.replace("mod pages", "mod shared"),
+        )
+        .unwrap();
+        let files = [
+            ("tests/ui/pages.rs", "mod forms;\n#[test]\nfn loads() {}\n"),
+            ("tests/ui/forms.rs", "#[test]\nfn saves() {}\n"),
+        ];
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "pages"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text.replace("{}", "{ panic!() }")).unwrap();
+        }
+        let result = run_changed(dir, &base, root.path()).await;
+        let output = &result.output;
+        assert!(!result.passed, "{output}");
+        assert_eq!(result.exit_code, Some(1), "{output}");
+        assert!(output.contains("--test ui "), "{output}");
+        assert!(!output.contains("--test web "), "{output}");
+        for name in ["pages::loads", "pages::forms::saves"] {
+            assert!(
+                output.contains(&format!("test {name} ... FAILED")),
+                "{output}"
+            );
+        }
+        assert!(!output.contains("Not run"), "{output}");
+    }
+
+    /// A target that loads a module only with a feature that is off doesn't have its tests: they
+    /// run in one that loads it anyway, or else in the one whose harness turns out to have them.
+    #[tokio::test]
+    async fn a_failing_test_behind_a_disabled_feature_in_one_target_runs_in_another() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/common")).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let load = "#[path = \"common/pages.rs\"]\nmod";
+        let legacy = format!("#[cfg(feature = \"legacy\")]\n{load} old;\n");
+        let pages = "#[test]\nfn loads() {}\n";
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                format!("{manifest}\n[features]\nlegacy = []\n"),
+            ),
+            ("tests/a.rs", legacy),
+            ("tests/b.rs", format!("{load} pages;\n")),
+            ("tests/common/pages.rs", pages.to_owned()),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "pages"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
+        let failing = pages.replace("{}", "{ panic!() }");
+        std::fs::write(dir.join("tests/common/pages.rs"), failing).unwrap();
+
+        // The second time, no target loads it for certain.
+        for (condition, candidates) in [("", 1), ("#[cfg(not(feature = \"legacy\"))]\n", 2)] {
+            let b = format!("{condition}{load} pages;\n");
+            std::fs::write(dir.join("tests/b.rs"), b).unwrap();
+            let targets = targets_of(dir, "tests/common/pages.rs", &mut TestTargets::default());
+            assert_eq!(targets.len(), candidates, "{targets:?}");
+            let result = run_changed(dir, &base, root.path()).await;
+            let output = &result.output;
+            assert!(!result.passed, "{output}");
+            assert!(output.contains("Failed: `pages::loads`."), "{output}");
+            assert!(output.contains("test pages::loads ... FAILED"), "{output}");
+            assert!(!output.contains("Not found"), "{output}");
+        }
+    }
+
+    /// The harness of `a` has a `pages::loads` too, but from another file than the changed one,
+    /// which only `b` loads with the feature off.
+    #[tokio::test]
+    async fn a_test_of_the_same_name_from_another_file_does_not_stop_the_search_for_the_changed_one()
+     {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/common")).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let (on, off) = (
+            "#[cfg(feature = \"legacy\")]\n",
+            "#[cfg(not(feature = \"legacy\"))]\n",
+        );
+        let load = |file: &str| format!("#[path = \"common/{file}.rs\"]\nmod pages;\n");
+        let (current, legacy) = (load("current"), load("legacy"));
+        let loads = "#[test]\nfn loads() {}\n";
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                format!("{manifest}\n[features]\nlegacy = []\n"),
+            ),
+            ("tests/a.rs", format!("{off}{current}{on}{legacy}")),
+            ("tests/b.rs", format!("{off}{legacy}")),
+            (
+                "tests/common/current.rs",
+                format!("{loads}#[test]\nfn saves() {{ panic!() }}\n"),
+            ),
+            ("tests/common/legacy.rs", loads.to_owned()),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "pages"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
+        let failing = loads.replace("{}", "{ panic!() }");
+        let changed = format!("{failing}#[test]\nfn saves() {{}}\n");
+        std::fs::write(dir.join("tests/common/legacy.rs"), changed).unwrap();
+
+        let result = run_changed(dir, &base, root.path()).await;
+        let output = &result.output;
+        assert!(!result.passed, "{output}");
+        assert!(output.contains("Failed: `pages::loads`."), "{output}");
+        // The other file's, which the change didn't break.
+        assert!(
+            output.contains("too, so not counted: `pages::saves`."),
+            "{output}"
+        );
+
+        // No harness has the changed file's tests: those by their names are all there is to run.
+        std::fs::write(dir.join("tests/b.rs"), format!("{on}{legacy}")).unwrap();
+        let result = run_changed(dir, &base, root.path()).await;
+        let output = &result.output;
+        assert!(result.passed, "{output}");
+        assert!(!output.contains("Not found"), "{output}");
+    }
+
+    /// A macro that nothing calls loads no file, and its attributes aren't those of what follows.
+    #[tokio::test]
+    async fn an_uncalled_macro_does_not_hide_a_shared_files_failing_test() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/common")).unwrap();
+        let load = "#[path = \"common/pages.rs\"]\nmod pages;\n";
+        let uncalled =
+            format!("#[allow(unused_macros)]\nmacro_rules! pages {{ () => {{ {load} }}; }}\n");
+        let before = "#[cfg(false)]\nmacro_rules! none { () => {}; }\n";
+        let pages = "#[test]\nfn loads() {}\n";
+        for (file, text) in [
+            ("tests/a.rs", uncalled),
+            ("tests/b.rs", format!("{before}{load}")),
+            ("tests/common/pages.rs", pages.to_owned()),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "pages"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
+        let failing = pages.replace("{}", "{ panic!() }");
+        std::fs::write(dir.join("tests/common/pages.rs"), failing).unwrap();
+
+        let result = run_changed(dir, &base, root.path()).await;
+        let output = &result.output;
+        assert!(!result.passed, "{output}");
+        assert!(output.contains("Failed: `pages::loads`."), "{output}");
+        assert!(!output.contains("--test a "), "{output}");
+    }
+
+    /// Cargo loads the children of an inline module from the folder a feature gives it, also in
+    /// a file whose modules are in a folder of its name.
+    #[tokio::test]
+    async fn a_failing_test_in_the_folder_a_feature_gives_an_inline_module_fails_changed() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        package_at(dir);
+        for folder in ["tests/alternate", "tests/parts/alternate"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+        let group =
+            "#[cfg_attr(feature = \"alt\", path = \"alternate\")]\nmod group { mod pages; }\n";
+        let pages = "#[test]\nfn loads() {}\n";
+        let files = ["tests/alternate/pages.rs", "tests/parts/alternate/pages.rs"];
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                format!("{manifest}\n[features]\ndefault = [\"alt\"]\nalt = []\n"),
+            ),
+            ("tests/ui.rs", format!("{group}mod parts;\n")),
+            ("tests/parts/mod.rs", "mod outer;\n".to_owned()),
+            ("tests/parts/outer.rs", group.to_owned()),
+            (files[0], pages.to_owned()),
+            (files[1], pages.to_owned()),
+        ] {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        git_in(dir, &["add", "-A"]);
+        git_in(dir, &["commit", "-q", "-m", "pages"]);
+        let base = git_in(dir, &["rev-parse", "HEAD"]);
+        for file in files {
+            std::fs::write(dir.join(file), pages.replace("{}", "{ panic!() }")).unwrap();
+        }
+        let result = run_changed(dir, &base, root.path()).await;
+        let output = &result.output;
+        assert!(!result.passed, "{output}");
+        for name in ["group::pages::loads", "parts::outer::group::pages::loads"] {
+            assert!(
+                output.contains(&format!("test {name} ... FAILED")),
+                "{output}"
+            );
+        }
+        assert!(!output.contains("Not run"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn the_card_reports_orphan_tests_alone_and_alongside_passes_and_failures() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = repo.path();
+        let base = package_at(dir);
+        std::fs::create_dir_all(dir.join("tests/parts")).unwrap();
+        std::fs::write(dir.join("tests/parts/helper.rs"), "fn helper() {}").unwrap();
+        let file = "tests/parts/out of memory.rs";
+        std::fs::write(dir.join(file), "#[test]\nfn lost() {}").unwrap();
+        for (body, passed) in [("", true), ("{}", true), ("{ panic!() }", false)] {
+            if !body.is_empty() {
+                let test = format!("#[test]\nfn found() {body}\n");
+                std::fs::write(dir.join("tests/ui.rs"), test).unwrap();
+            }
+            let result = run_changed(dir, &base, root.path()).await;
+            assert_eq!(result.passed, passed, "{}", result.output);
+            assert_eq!(result.stop_reason(), None, "{}", result.output);
+            assert!(!really_passed(&result));
+            if !body.is_empty() {
+                assert!(result.output.contains("`found`"), "{}", result.output);
+                assert!(!result.output.contains("Not found"), "{}", result.output);
+            }
+            let log = crate::step_activity::AttemptLog::new(None, Some(1));
+            log.check(&result, if passed { "passed" } else { "failed" });
+            let line = &log.snapshot().lines[0];
+            assert_eq!(line.ok, Some(passed));
+            assert!(line.text.contains(file), "{line:?}");
+            assert!(line.text.contains("no Cargo target"), "{line:?}");
+            assert!(!line.text.contains("helper.rs"), "{line:?}");
+        }
     }
 
     /// Issue #1319: a test that fails with the change and on the commit the step started from
@@ -4016,7 +4665,11 @@ mod more;
             .await
         };
 
+        std::fs::create_dir(dir.join("tests/parts")).unwrap();
+        let orphan = "tests/parts/orphan.rs";
+        std::fs::write(dir.join(orphan), "#[test] fn lost() {}").unwrap();
         let (mut hung, _) = changed(3).await;
+        assert!(unmapped_note(&hung).unwrap().contains(orphan));
         assert_eq!(
             hung.stop_reason().as_deref(),
             Some("check changed timed out after 3s building the tests"),
@@ -4580,6 +5233,38 @@ test slow has been running for over 60 seconds
         let binaries: Vec<&str> = times.binaries.keys().map(String::as_str).collect();
         assert_eq!(binaries, ["src/lib.rs"]);
         assert_eq!(times.runs, []);
+    }
+
+    /// An orphan file beside tests too slow for the worker: the check leaves those to CI, and
+    /// still says that no target is known to hold the orphan's.
+    #[tokio::test]
+    async fn a_selection_left_to_ci_still_names_the_orphan_file_beside_it() {
+        let (repo, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let home = tempfile::tempdir().unwrap();
+        let slots = slots_in(home.path());
+        let dir = repo.path();
+        let base = package_at(dir);
+        std::fs::write(dir.join("src/lib.rs"), LIB.replace("a + b\n", "b + a\n")).unwrap();
+        std::fs::create_dir_all(dir.join("tests/parts")).unwrap();
+        std::fs::write(dir.join("tests/parts/orphan.rs"), "#[test]\nfn lost() {}\n").unwrap();
+        let slow = crate::check_history::testing::tests_took(&[(
+            "src/lib.rs",
+            "tests::adds",
+            30 * MINUTE,
+        )]);
+        TestTimes::record(home.path(), &times_folder(dir).await, slow, |_| true).unwrap();
+
+        let limit = crate::evidence::CHECK_TIMEOUT;
+        let left = changed_within(&slots, dir, &base, root.path(), limit, true).await;
+        assert!(left.passed, "{}", left.output);
+        assert!(left.output.starts_with(LEFT_TO_CI), "{}", left.output);
+        assert_eq!(
+            unmapped_note(&left),
+            Some(
+                "Not run: the tests in `tests/parts/orphan.rs`, which no Cargo target is known \
+                 to hold."
+            )
+        );
     }
 
     /// Issue #4668: a `changed` run its time limit stops still records the test that finished,

@@ -8,7 +8,7 @@
 //! [`super::unrelated_rerun`] acts on it.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use super::{
@@ -634,10 +634,8 @@ impl<'a> Graph<'a> {
         let above = [above, std::slice::from_ref(&file)].concat();
         let text = (self.tree.read)(&file);
         let mut unknown = text.is_none().then(|| format!("{file} can't be read"));
-        let source = Source::of(&text.unwrap_or_default());
+        let source = Source::of(&text.unwrap_or_default(), false);
         let index = self.modules.len();
-        let stem = file.strip_suffix(".rs").unwrap_or(&file);
-        let home = if owner { folder(&file) } else { stem }.to_owned();
         let declared = source.declared.clone();
         let includes = source.includes.clone();
         if source.calls_elsewhere && !includes.is_empty() {
@@ -659,7 +657,7 @@ impl<'a> Graph<'a> {
             unknown: None,
         });
         let mut children = Vec::new();
-        for (scope, included) in includes {
+        for (scope, included, _) in includes {
             let included = resolved(folder(&file), &included);
             let Some(included) = included.filter(|file| self.tree.files.contains(file)) else {
                 unknown.get_or_insert_with(|| format!("{file} {BY_INCLUDE}"));
@@ -682,25 +680,11 @@ impl<'a> Graph<'a> {
         }
         for module in declared {
             let name = &module.name;
-            let home = resolved(&home, &module.scope.join("/")).unwrap_or_default();
-            // A path in an inline module starts from that module's folder.
-            let from = if module.scope.is_empty() {
-                folder(&file)
-            } else {
-                &home
-            };
-            let mut files: Vec<(Option<String>, bool)> = (module.paths.iter())
-                .map(|path| (resolved(from, path), true))
-                .collect();
-            if module.maybe {
-                files.push((resolved(&home, &format!("{name}.rs")), false));
-                files.push((resolved(&home, &format!("{name}/mod.rs")), true));
-            }
             let mut found = false;
-            for (file, owner) in files {
-                let Some(file) = file.filter(|file| self.tree.files.contains(file)) else {
+            for (file, owner) in module.files(&file, owner) {
+                if !self.tree.files.contains(&file) {
                     continue;
-                };
+                }
                 found = true;
                 let name = std::slice::from_ref(name);
                 let path = [path.as_slice(), &module.scope, name].concat();
@@ -1145,15 +1129,106 @@ fn names(tokens: &[Toml]) -> Vec<String> {
     names.collect()
 }
 
+/// A folder that inline modules look for their modules' files in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Directory {
+    path: String,
+    /// It starts from the source file's own folder, as the outermost of the inline modules has
+    /// a `path` attribute, not from the folder of the file's modules.
+    beside: bool,
+}
+
+/// The most folders followed for one inline module.
+const MAX_DIRECTORIES: usize = 64;
+
+/// Each folder that the inline module `name` may have in those of the module it is in, by its
+/// `path` attributes `given`, each with whether it is conditional: the first that applies gives
+/// it, or else its name does.
+fn directories(parents: &[Directory], name: &str, given: &[(String, bool)]) -> Vec<Directory> {
+    let sure = given.iter().position(|(_, conditional)| !conditional);
+    let given = &given[..sure.map_or(given.len(), |at| at + 1)];
+    let own = sure.is_none().then_some((name, false));
+    let mut found = Vec::new();
+    for parent in parents {
+        let given = given.iter().map(|(dir, _)| (dir.as_str(), true));
+        for (dir, beside) in given.chain(own) {
+            let directory = if parent.path.is_empty() {
+                Directory {
+                    path: dir.to_owned(),
+                    beside,
+                }
+            } else {
+                Directory {
+                    path: format!("{}/{dir}", parent.path),
+                    beside: parent.beside,
+                }
+            };
+            if found.len() < MAX_DIRECTORIES && !found.contains(&directory) {
+                found.push(directory);
+            }
+        }
+    }
+    found
+}
+
 /// A module declared without its body: `mod name;`.
 #[derive(Debug, Clone)]
 struct Declared {
     scope: Vec<String>,
+    /// Each folder the inline modules it is in may have.
+    directories: Vec<Directory>,
     name: String,
     /// The files its `path` attributes give.
     paths: Vec<String>,
     /// Its usual file counts too: it has no such attribute, or only on some systems.
     maybe: bool,
+    /// Whether it is built, or from which file, depends on a `cfg` that can't be told.
+    uncertain: bool,
+}
+
+impl Declared {
+    /// Roots, explicit paths and mod.rs own their folder. An ordinary name.rs
+    /// looks for its children in name/, but still reads #[path] beside itself.
+    fn files(&self, file: &str, owner: bool) -> Vec<(String, bool)> {
+        let mut files: Vec<(String, bool)> = Vec::new();
+        for directory in &self.directories {
+            let home = if owner || directory.beside {
+                folder(file)
+            } else {
+                file.strip_suffix(".rs").unwrap_or(file)
+            };
+            let Some(home) = module_file(home, &directory.path) else {
+                continue;
+            };
+            let from = if self.scope.is_empty() {
+                folder(file)
+            } else {
+                &home
+            };
+            let paths = self.paths.iter();
+            let mut here: Vec<_> = paths
+                .filter_map(|path| Some((module_file(from, path)?, true)))
+                .collect();
+            if self.maybe {
+                let name = &self.name;
+                here.extend(resolved(&home, &format!("{name}.rs")).map(|file| (file, false)));
+                here.extend(resolved(&home, &format!("{name}/mod.rs")).map(|file| (file, true)));
+            }
+            for file in here {
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
+        }
+        files
+    }
+}
+
+fn module_file(from: &str, path: &str) -> Option<String> {
+    if path.starts_with(['/', '\\']) || path.contains(':') {
+        return None;
+    }
+    resolved(from, path)
 }
 
 /// Where the path of a file the source reads starts.
@@ -1183,8 +1258,8 @@ struct Read {
 struct Source {
     declared: Vec<Declared>,
     /// Each Rust file it includes, by its path from this one's folder, with the inline module
-    /// that does.
-    includes: Vec<(Vec<String>, String)>,
+    /// that does, and whether a `cfg` that can't be told decides it.
+    includes: Vec<(Vec<String>, String, bool)>,
     /// The path of each module it has the body of.
     inline: Vec<Vec<String>>,
     /// Each path it names, with the inline module that does.
@@ -1208,46 +1283,77 @@ const BY_ANOTHER_NAME: &str = "gives what reads files or runs programs another n
 const BY_A_PROGRAM: &str = "runs another program, which can read any file";
 
 impl Source {
-    fn of(text: &str) -> Self {
+    /// For local test selection only the modules and includes matter. CI must
+    /// also follow dependencies for configurations other than this worker's.
+    fn of(text: &str, local_tests: bool) -> Self {
         let code = Code(tokens(text));
         let mut source = Self::default();
-        let mut mods: Vec<(String, usize)> = Vec::new();
+        let mut mods: Vec<(String, usize, Vec<Directory>)> = Vec::new();
         let mut depth = 0usize;
         // The `path` attributes before the next item, and whether each is conditional.
         let mut files: Vec<(String, bool)> = Vec::new();
+        let mut disabled = false;
+        // Whether a `cfg` that can't be told is on the next item, and the depth of the outermost
+        // module (0: the file) that has one.
+        let (mut uncertain, mut uncertain_from) = (false, None);
         // What it calls by names that a glob import may give, and whether it has one.
         let (mut called, mut globs) = (BTreeSet::new(), false);
         let mut at = 0;
         while at < code.0.len() {
             let scope = || {
                 mods.iter()
-                    .map(|(name, _)| name.clone())
+                    .map(|(name, _, _)| name.clone())
                     .collect::<Vec<_>>()
             };
+            if matches!(code.0[at], Token::Mark('{' | '}' | ';')) {
+                (disabled, uncertain) = (false, false);
+            }
             match &code.0[at] {
                 Token::Mark('{') => {
                     depth += 1;
                     files.clear();
                 }
                 Token::Mark('}') => {
-                    if mods.last().is_some_and(|(_, opened)| *opened == depth) {
+                    if mods.last().is_some_and(|(_, opened, _)| *opened == depth) {
                         mods.pop();
+                        uncertain_from = uncertain_from.filter(|from| *from != depth);
                     }
                     depth = depth.saturating_sub(1);
                     files.clear();
                 }
                 Token::Mark(';') => files.clear(),
                 Token::Mark('#') => {
-                    let open = at + 1 + usize::from(code.is(at + 1, '!'));
+                    let inner = code.is(at + 1, '!');
+                    let open = at + 1 + usize::from(inner);
                     if code.is(open, '[') {
                         let end = code.closing(open);
+                        if code.word(open + 1) == Some("cfg_attr")
+                            && code.active(open + 3, local_tests) == Some(false)
+                        {
+                            at = end + 1;
+                            continue;
+                        }
+                        let (built, given) = code.attribute(open + 1, local_tests);
+                        if built == Some(false) && inner {
+                            if depth == 0 {
+                                return Self::default();
+                            }
+                            // None of the block it is in is built.
+                            at = code.block_end(end + 1);
+                            continue;
+                        }
+                        disabled |= built == Some(false);
+                        uncertain |= built.is_none();
+                        if inner && built != Some(true) {
+                            uncertain_from.get_or_insert(depth);
+                        }
+                        files.extend(given);
                         for i in open + 1..end {
                             let Some(text) = code.text(i) else {
                                 continue;
                             };
-                            if code.is(i - 1, '=') && code.word(i - 2) == Some("path") {
-                                files.push((text.to_owned(), i - 2 != open + 1));
-                            } else if text.contains("::") {
+                            let file = code.is(i - 1, '=') && code.word(i - 2) == Some("path");
+                            if !file && text.contains("::") {
                                 // As serde's `with = "crate::times"` names one.
                                 let path = text.split("::").map(str::to_owned).collect();
                                 source.paths.push((scope(), path));
@@ -1256,25 +1362,65 @@ impl Source {
                     }
                 }
                 Token::Mark(_) => {}
+                Token::Text(_) if local_tests => {}
                 Token::Text(text) => source.text(&code, at, text),
                 Token::Word(word) => {
                     let next = code.word(at + 1);
+                    let folders = || {
+                        mods.last().map_or_else(
+                            || vec![Directory::default()],
+                            |(_, _, folders)| folders.clone(),
+                        )
+                    };
                     match (word.as_str(), next) {
+                        ("mod", Some(_)) if disabled && code.is(at + 2, '{') => {
+                            at = code.closing(at + 2) + 1;
+                            files.clear();
+                            disabled = false;
+                            continue;
+                        }
+                        ("mod" | "include", _) if disabled => {}
+                        // What a macro's body declares isn't there until something calls it.
+                        ("macro_rules", _) if local_tests && code.is(at + 1, '!') => {
+                            at = code.closing(at + 3) + 1;
+                            files.clear();
+                            (disabled, uncertain) = (false, false);
+                            continue;
+                        }
                         ("mod", Some(name)) if code.is(at + 2, ';') => {
                             source.declared.push(Declared {
                                 scope: scope(),
+                                directories: folders(),
                                 name: name.to_owned(),
                                 maybe: files.iter().all(|(_, conditional)| *conditional),
+                                uncertain: uncertain
+                                    || uncertain_from.is_some()
+                                    || files.iter().any(|(_, conditional)| *conditional),
                                 paths: files.drain(..).map(|(file, _)| file).collect(),
                             });
                         }
                         ("mod", Some(name)) if code.is(at + 2, '{') => {
                             depth += 1;
-                            mods.push((name.to_owned(), depth));
-                            let path = mods.iter().map(|(name, _)| name.clone()).collect();
+                            if std::mem::take(&mut uncertain)
+                                || files.iter().any(|(_, conditional)| *conditional)
+                            {
+                                uncertain_from.get_or_insert(depth);
+                            }
+                            let folders = directories(&folders(), name, &files);
+                            mods.push((name.to_owned(), depth, folders));
+                            let path = mods.iter().map(|(name, _, _)| name.clone()).collect();
                             source.inline.push(path);
                             files.clear();
                             at += 3;
+                            continue;
+                        }
+                        ("include", _) if code.is(at + 1, '!') => {
+                            let uncertain = uncertain || uncertain_from.is_some();
+                            at = source.include(&code, at, scope(), uncertain);
+                            continue;
+                        }
+                        _ if local_tests => {
+                            at += 1;
                             continue;
                         }
                         ("use", _) if !code.is(at + 1, '<') => {
@@ -1306,10 +1452,10 @@ impl Source {
                         ("macro_rules", _) if code.is(at + 1, '!') => {
                             source.macros.extend(code.word(at + 2).map(str::to_owned));
                         }
-                        ("include" | "include_str" | "include_bytes" | "include_dir", _)
+                        ("include_str" | "include_bytes" | "include_dir", _)
                             if code.is(at + 1, '!') =>
                         {
-                            at = source.include(&code, at, scope());
+                            at = source.include(&code, at, scope(), false);
                             continue;
                         }
                         ("file", _) if code.is(at + 1, '!') => {
@@ -1413,7 +1559,8 @@ impl Source {
     }
 
     /// Reads the `include…!(…)` at `at`, in inline module `scope`; gives where it ends.
-    fn include(&mut self, code: &Code, at: usize, scope: Vec<String>) -> usize {
+    /// `uncertain` says that a `cfg` that can't be told decides it.
+    fn include(&mut self, code: &Code, at: usize, scope: Vec<String>, uncertain: bool) -> usize {
         let open = at + 2;
         let end = code.closing(open);
         let (mut path, mut from, mut whole) = (String::new(), From::File, true);
@@ -1449,7 +1596,7 @@ impl Source {
         }
         if code.word(at) == Some("include") {
             if whole && matches!(from, From::File) && path.ends_with(".rs") {
-                self.includes.push((scope, path.clone()));
+                self.includes.push((scope, path.clone(), uncertain));
             } else {
                 self.unknown = Some(BY_INCLUDE);
             }
@@ -1469,9 +1616,85 @@ impl Source {
 /// The Rust files that `text`, the source in `file`, includes by `include!`: each one's path, from
 /// where `file`'s starts, with the path of the inline module that includes it.
 pub(crate) fn included_files(file: &str, text: &str) -> Vec<(Vec<String>, String)> {
-    (Source::of(text).includes.into_iter())
-        .filter_map(|(scope, path)| Some((scope, resolved(folder(file), &path)?)))
+    (Source::of(text, true).includes.into_iter())
+        .filter_map(|(scope, path, _)| Some((scope, resolved(folder(file), &path)?)))
         .collect()
+}
+
+/// A way an integration target loads a file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Loaded {
+    /// What the harness puts before the names of the file's tests.
+    pub(crate) prefix: String,
+    /// A `cfg` that can't be told, such as a feature's, decides it.
+    pub(crate) uncertain: bool,
+}
+
+/// How one integration target loads each file. Visit includes before modules at
+/// the same depth, and don't expand a shared or cyclic file twice. What an
+/// unknown `cfg` decides comes last: each way it may load a file that nothing
+/// loads for certain, as any of them may not be built.
+pub(crate) fn test_modules(
+    root: String,
+    read: &impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, Vec<Loaded>> {
+    // Each file with its module path, whether it owns its folder, and the files it is in.
+    let mut pending = VecDeque::from([(root, Vec::<String>::new(), true, Vec::<String>::new())]);
+    let mut unsure = VecDeque::new();
+    let mut found = BTreeMap::<String, Vec<Loaded>>::new();
+    let mut visited = 0;
+    loop {
+        let (next, uncertain) = match pending.pop_front() {
+            Some(next) => (Some(next), false),
+            None => (unsure.pop_front(), true),
+        };
+        let Some((file, path, owner, above)) = next else {
+            break;
+        };
+        let prefix = path.join("::");
+        let loads = found.entry(file.clone()).or_default();
+        if (loads.iter()).any(|load| !load.uncertain || load.prefix == prefix) {
+            continue;
+        }
+        loads.push(Loaded { prefix, uncertain });
+        visited += 1;
+        let Some(text) = read(&file) else { continue };
+        if !text.contains("include") && !text.contains("mod") {
+            continue;
+        }
+        let source = Source::of(&text, true);
+        let above = [above.as_slice(), std::slice::from_ref(&file)].concat();
+        let mut add = |child: String, scope: &[String], owner, conditional: bool| {
+            if child.starts_with("tests/")
+                && !child.contains(':')
+                && !above.contains(&child)
+                && path.len() + scope.len() <= 32
+                && visited + pending.len() + unsure.len() < MAX_MODULES
+            {
+                let queue = if uncertain || conditional {
+                    &mut unsure
+                } else {
+                    &mut pending
+                };
+                let path = [path.as_slice(), scope].concat();
+                queue.push_back((child, path, owner, above.clone()));
+            }
+        };
+        for (scope, include, conditional) in source.includes {
+            if let Some(child) = module_file(folder(&file), &include) {
+                add(child, &scope, true, conditional);
+            }
+        }
+        for module in source.declared {
+            let files = module.files(&file, owner);
+            let mut scope = module.scope;
+            scope.push(module.name);
+            for (child, owner) in files {
+                add(child, &scope, owner, module.uncertain);
+            }
+        }
+    }
+    found
 }
 
 /// `text`, a format's or a glob's too, up to the first thing filled in, and whether that is all
@@ -1514,6 +1737,71 @@ impl Used {
 }
 
 impl Code {
+    /// Don't guess at feature flags or other unknown build settings.
+    fn active(&self, at: usize, local_tests: bool) -> Option<bool> {
+        match self.word(at) {
+            Some("false") => Some(false),
+            Some("true") => Some(true),
+            _ if !local_tests => None,
+            Some("test") => Some(true),
+            Some("any") if self.is(at + 1, '(') && self.is(at + 2, ')') => Some(false),
+            Some("not") if self.is(at + 1, '(') && self.is(at + 3, ')') => {
+                self.active(at + 2, true).map(|active| !active)
+            }
+            Some("windows") => Some(cfg!(windows)),
+            Some("unix") => Some(cfg!(unix)),
+            _ => None,
+        }
+    }
+
+    /// What the attribute at `at` does to its item, with those a `cfg_attr` adds: whether the
+    /// item is built (None: that can't be told), and the files its `path`s give, each with
+    /// whether it is conditional.
+    fn attribute(&self, at: usize, local_tests: bool) -> (Option<bool>, Vec<(String, bool)>) {
+        let (mut built, mut files) = (Some(true), Vec::new());
+        // Each attribute, and whether it surely applies.
+        let mut pending = vec![(at, true)];
+        while let Some((at, sure)) = pending.pop() {
+            let called = self.is(at + 1, '(');
+            match self.word(at) {
+                Some("path") if self.is(at + 1, '=') => {
+                    files.extend(self.text(at + 2).map(|file| (file.to_owned(), !sure)));
+                }
+                Some("cfg") if called => match self.active(at + 2, local_tests) {
+                    Some(true) => {}
+                    Some(false) if sure => built = Some(false),
+                    _ => built = built.filter(|built| !built),
+                },
+                Some("cfg_attr") if called => {
+                    let active = self.active(at + 2, local_tests);
+                    if active != Some(false) {
+                        let sure = sure && active.is_some();
+                        let added = self.parts(at + 1).into_iter().skip(1);
+                        pending.extend(added.rev().map(|part| (part, sure)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (built, files)
+    }
+
+    /// Where each part between the commas of the bracket at `open` starts.
+    fn parts(&self, open: usize) -> Vec<usize> {
+        let end = self.closing(open);
+        let mut parts = vec![open + 1];
+        let mut at = open + 1;
+        while at < end {
+            if matches!(self.0[at], Token::Mark('(' | '[' | '{')) {
+                at = self.closing(at);
+            } else if self.is(at, ',') {
+                parts.push(at + 1);
+            }
+            at += 1;
+        }
+        parts
+    }
+
     fn is(&self, at: usize, mark: char) -> bool {
         self.0.get(at) == Some(&Token::Mark(mark))
     }
@@ -1530,6 +1818,20 @@ impl Code {
             Token::Text(text) => Some(text),
             _ => None,
         }
+    }
+
+    /// Where the block that `at` is in closes.
+    fn block_end(&self, at: usize) -> usize {
+        let mut depth = 0usize;
+        for (at, token) in self.0.iter().enumerate().skip(at) {
+            match token {
+                Token::Mark('{') => depth += 1,
+                Token::Mark('}') if depth == 0 => return at,
+                Token::Mark('}') => depth -= 1,
+                _ => {}
+            }
+        }
+        self.0.len()
     }
 
     /// Where the bracket at `open` closes.
@@ -2462,6 +2764,187 @@ mod tests {
             "#[test]\nfn page_loads() { common::start(); Page; }\n",
         ),
     ];
+
+    #[test]
+    fn module_paths_stay_in_tests_and_cycles_do_not_hide_siblings() {
+        let modules = test_modules("tests/ui.rs".into(), &|file| {
+            let text = match file {
+                "tests/ui.rs" => {
+                    r#"
+                    #[path = "../outside.rs"] mod outside;
+                    #[path = "/absolute.rs"] mod absolute;
+                    #[path = "ui"] mod pages {
+                        #[cfg(false)] mod disabled { mod absent; }
+                        mod forms;
+                    }
+                "#
+                }
+                "tests/ui/forms.rs" => {
+                    r#"
+                    #[path = "../ui.rs"] mod again;
+                    #[path = "options.rs"] mod settings;
+                "#
+                }
+                "tests/ui/options.rs" => "",
+                "tests/ui/forms/mod.rs" => return None,
+                _ => panic!("unexpected read of {file}"),
+            };
+            Some(text.into())
+        });
+        for (file, prefix) in [
+            ("tests/ui.rs", ""),
+            ("tests/ui/forms.rs", "pages::forms"),
+            ("tests/ui/options.rs", "pages::forms::settings"),
+        ] {
+            let prefix = prefix.to_owned();
+            let uncertain = false;
+            assert_eq!(modules[file], [Loaded { prefix, uncertain }], "{file}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_cfg_keeps_each_way_to_load_a_file_unless_one_is_certain() {
+        let loads = |root: &str, file: &str| -> Vec<(String, bool)> {
+            let mut modules = test_modules("tests/ui.rs".into(), &|file| {
+                (file == "tests/ui.rs").then(|| root.to_owned())
+            });
+            let loads = modules.remove(file).unwrap_or_default().into_iter();
+            loads.map(|load| (load.prefix, load.uncertain)).collect()
+        };
+        let load = |prefix: &str, uncertain| (prefix.to_owned(), uncertain);
+        let old = r#"#[cfg(feature = "old")] #[path = "x.rs"] mod old;"#;
+        let new = r#"#[cfg(not(feature = "old"))] #[path = "x.rs"] mod new;"#;
+        let (x, in_m) = ("tests/x.rs", "tests/m/x.rs");
+        let both = format!("{old} {new}");
+        assert_eq!(loads(&both, x), [load("old", true), load("new", true)]);
+        for (root, file, expected) in [
+            (format!("{old} mod x;").as_str(), x, load("x", false)),
+            (r#"#![cfg(feature = "a")] mod x;"#, x, load("x", true)),
+            (
+                r#"#[cfg(feature = "a")] mod m { fn f() {} mod x; }"#,
+                in_m,
+                load("m::x", true),
+            ),
+            (
+                r#"mod m { #![cfg(feature = "a")] fn f() {} mod x; }"#,
+                in_m,
+                load("m::x", true),
+            ),
+            (
+                r#"#[cfg(feature = "a")] mod m {} mod x;"#,
+                x,
+                load("x", false),
+            ),
+            (
+                r#"#[cfg(feature = "a")] include!("x.rs");"#,
+                x,
+                load("", true),
+            ),
+            (
+                r#"#[cfg_attr(feature = "a", path = "y.rs")] mod x;"#,
+                x,
+                load("x", true),
+            ),
+            (
+                r#"#[cfg_attr(feature = "a", cfg(any()))] mod x;"#,
+                x,
+                load("x", true),
+            ),
+            (
+                "#[cfg_attr(test, cfg(test), allow(a))] mod x;",
+                x,
+                load("x", false),
+            ),
+        ] {
+            assert_eq!(loads(root, file), [expected], "{root}");
+        }
+    }
+
+    #[test]
+    fn a_conditional_path_of_an_inline_module_keeps_its_folder_and_the_default_one() {
+        let alt = r#"#[cfg_attr(feature = "alt", path = "alt")]"#;
+        let pages = |folder: &str| (format!("tests/{folder}/pages.rs"), true);
+        for (root, expected) in [
+            (
+                format!("{alt} mod group {{ mod pages; }}"),
+                vec![pages("alt"), pages("group")],
+            ),
+            (
+                format!("{alt} #[path = \"own\"] mod group {{ mod pages; }}"),
+                vec![pages("alt"), pages("own")],
+            ),
+            (
+                format!("mod a {{ {alt} mod group {{ mod pages; }} }}"),
+                vec![pages("a/alt"), pages("a/group")],
+            ),
+            (
+                format!("{alt} mod group {{ {alt} mod b {{ mod pages; }} }}"),
+                ["alt/alt", "alt/b", "group/alt", "group/b"]
+                    .map(pages)
+                    .to_vec(),
+            ),
+        ] {
+            let modules = test_modules("tests/ui.rs".into(), &|file| {
+                (file == "tests/ui.rs").then(|| root.clone())
+            });
+            let found: Vec<_> = (modules.iter())
+                .filter(|(file, _)| file.ends_with("/pages.rs"))
+                .map(|(file, loads)| (file.clone(), loads.iter().all(|load| load.uncertain)))
+                .collect();
+            assert_eq!(found, expected, "{root}");
+        }
+    }
+
+    #[test]
+    fn local_tests_skip_what_a_macros_body_declares_but_ci_dependencies_keep_it() {
+        let text = "#[cfg(false)]\n#[path = \"none.rs\"]\nmacro_rules! unused {\n    \
+                    () => { mod a; include!(\"b.rs\"); };\n}\nmod pages;\n";
+        let declared = |local_tests| -> Vec<(String, Vec<String>)> {
+            (Source::of(text, local_tests).declared.into_iter())
+                .map(|module| (module.name, module.paths))
+                .collect()
+        };
+        let plain = |name: &str| (name.to_owned(), Vec::new());
+        assert_eq!(declared(true), [plain("pages")]);
+        assert_eq!(declared(false), [plain("a"), plain("pages")]);
+        assert!(included_files("tests/ui.rs", text).is_empty());
+        assert_eq!(Source::of(text, false).includes.len(), 1);
+    }
+
+    #[test]
+    fn an_inactive_mod_does_not_give_an_included_test_a_second_name() {
+        let logs = [log(&[
+            "TIMEOUT [ 300.012s] (7/9) app::ui pages::page_loads",
+            EXIT,
+        ])];
+        let main = main_ran(&[("ui::pages::page_loads", "ok")]);
+        let decision = decided(&logs, Some(&main), &["tests/ui/pages.rs"], &INCLUDED);
+        assert_eq!(
+            decision,
+            Decision::Model(Why::OwnFileUnknown {
+                test: "ui::pages::page_loads".into(),
+            })
+        );
+        let active = [
+            ("tests/ui.rs", "#[path = \"ui/pages.rs\"] mod pages;"),
+            INCLUDED[1],
+        ];
+        assert_eq!(
+            decided(&logs, Some(&main), &["tests/ui/pages.rs"], &active),
+            Decision::Model(Why::OwnFileChanged {
+                test: "ui::pages::page_loads".into(),
+                file: "tests/ui/pages.rs".into(),
+            })
+        );
+        let logs = [log(&[TIMEOUT, EXIT])];
+        assert_eq!(
+            decided(&logs, Some(&passed()), &["tests/ui/pages.rs"], &INCLUDED),
+            Decision::Model(Why::OwnFileChanged {
+                test: "ui::page_loads".into(),
+                file: "tests/ui/pages.rs".into(),
+            })
+        );
+    }
 
     #[test]
     fn a_test_in_an_included_file_is_found_by_the_name_it_has_where_it_is_included() {
