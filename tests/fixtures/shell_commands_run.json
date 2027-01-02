@@ -652,5 +652,208 @@
     "there": ["workspace/src/deep/x", "workspace/src/notes.txt"],
     "links": { "workspace/link": "workspace/src/deep" },
     "host": "any"
+  },
+  {
+    "why": "a backslash in quotes that PowerShell replaces with a slash, where no quote is escaped",
+    "command": "$x -replace '\\\\','/'",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a search for Rust's doc comments, whose pattern the CLI lists as a path",
+    "command": "Select-String '///' src\\llm\\policy.rs",
+    "shell": "powershell",
+    "there": ["workspace/src/llm/policy.rs"],
+    "listed": ["///", "src\\llm\\policy.rs"],
+    "host": "any"
+  },
+  {
+    "why": "a cd back to the workspace after a build in the folder a cd went into",
+    "command": "cd ui && npm run build && cd ..",
+    "shell": "any",
+    "there": ["workspace/ui/app.js"],
+    "host": "any"
+  },
+  {
+    "why": "a folder at the root's name after a variable set from an argument",
+    "command": "d=\"$1\"; mkdir $d/bin",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a folder at the root's name after a variable set from the temp folder's",
+    "command": "d=$TMPDIR; mkdir $d/bin",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable set from the temp folder's",
+    "command": "d=$TMPDIR; mkdir $d{rooted}/outside/bin",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a slash in quotes that a script in a here-document splits a text at",
+    "command": "python3 - <<'EOF'\ns = 'a/b'\nprint(s.split('/'))\nEOF",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a variable that the command gives a folder's name as plain text",
+    "command": "$ui='ui'; node $ui\\..\\tools\\check.js",
+    "shell": "powershell",
+    "there": ["workspace/ui/app.js", "workspace/tools/check.js"],
+    "host": "any"
+  },
+  {
+    "why": "a script of thousands of names after a cd, more than 10,000 places from the folders it may be in",
+    "command": "cd $dir; ls docs e2e src tests ui; python -c \"print('k00 k01 k02 k03 k04 k05 k06 k07 k08 k09 k0a k0b k0c k0d k0e k0f k0g k0h k0i k0j k0k k0l k0m k0n k0o k0p k0q k0r k0s k0t k0u k0v k0w k0x k0y k0z k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k1a k1b k1c k1d k1e k1f k1g k1h k1i k1j k1k k1l k1m k1n k1o k1p k1q k1r k1s k1t k1u k1v k1w k1x k1y k1z k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k2a k2b k2c k2d k2e k2f k2g k2h k2i k2j k2k k2l k2m k2n k2o k2p k2q k2r k2s k2t k2u k2v k2w k2x k2y k2z k30 k31 k32 k33 k34 k35 k36 k37 k38 k39 k3a k3b k3c k3d k3e k3f k3g k3h k3i k3j k3k k3l k3m k3n k3o k3p k3q k3r k3s k3t k3u k3v k3w k3x k3y k3z k40 k41 k42 k43 k44 k45 k46 k47 k48 k49 k4a k4b k4c k4d k4e k4f k4g k4h k4i k4j k4k k4l k4m k4n k4o k4p k4q k4r k4s k4t k4u k4v k4w k4x k4y k4z k50 k51 k52 k53 k54 k55 k56 k57 k58 k59 k5a k5b k5c k5d k5e k5f k5g k5h k5i k5j k5k k5l k5m k5n k5o k5p k5q k5r k5s k5t k5u k5v k5w k5x k5y k5z k60 k61 k62 k63 k64 k65 k66 k67 k68 k69 k6a k6b k6c k6d k6e k6f k6g k6h k6i k6j k6k k6l k6m k6n k6o k6p k6q k6r k6s k6t k6u k6v k6w k6x k6y k6z k70 k71 k72 k73 k74 k75 k76 k77 k78 k79 k7a k7b k7c k7d k7e k7f k7g k7h k7i k7j k7k k7l k7m k7n k7o k7p k7q k7r k7s k7t k7u k7v k7w k7x k7y k7z k80 k81 k82 k83 k84 k85 k86 k87 k88 k89 k8a k8b k8c k8d k8e k8f k8g k8h k8i k8j k8k k8l k8m k8n k8o k8p k8q k8r k8s k8t k8u k8v k8w k8x k8y k8z k90 k91 k92 k93 k94 k95 k96 k97 k98 k99 k9a k9b k9c k9d k9e k9f k9g k9h k9i k9j k9k k9l k9m k9n k9o k9p k9q k9r k9s k9t k9u k9v k9w k9x k9y k9z ka0 ka1 ka2 ka3 ka4 ka5 ka6 ka7 ka8 ka9 kaa kab kac kad kae kaf kag kah kai kaj kak kal kam kan kao kap kaq kar kas kat kau kav kaw kax kay kaz kb0 kb1 kb2 kb3 kb4 kb5 kb6 kb7 kb8 kb9 kba kbb kbc kbd kbe kbf kbg kbh kbi kbj kbk kbl kbm kbn kbo kbp kbq kbr kbs kbt kbu kbv kbw kbx kby kbz kc0 kc1 kc2 kc3 kc4 kc5 kc6 kc7 kc8 kc9 kca kcb kcc kcd kce kcf kcg kch kci kcj kck kcl kcm kcn kco kcp kcq kcr kcs kct kcu kcv kcw kcx kcy kcz kd0 kd1 kd2 kd3 kd4 kd5 kd6 kd7 kd8 kd9 kda kdb kdc kdd kde kdf kdg kdh kdi kdj kdk kdl kdm kdn kdo kdp kdq kdr kds kdt kdu kdv kdw kdx kdy kdz ke0 ke1 ke2 ke3 ke4 ke5 ke6 ke7 ke8 ke9 kea keb kec ked kee kef keg keh kei kej kek kel kem ken keo kep keq ker kes ket keu kev kew kex key kez kf0 kf1 kf2 kf3 kf4 kf5 kf6 kf7 kf8 kf9 kfa kfb kfc kfd kfe kff kfg kfh kfi kfj kfk kfl kfm kfn kfo kfp kfq kfr kfs kft kfu kfv kfw kfx kfy kfz kg0 kg1 kg2 kg3 kg4 kg5 kg6 kg7 kg8 kg9 kga kgb kgc kgd kge kgf kgg kgh kgi kgj kgk kgl kgm kgn kgo kgp kgq kgr kgs kgt kgu kgv kgw kgx kgy kgz kh0 kh1 kh2 kh3 kh4 kh5 kh6 kh7 kh8 kh9 kha khb khc khd khe khf khg khh khi khj khk khl khm khn kho khp khq khr khs kht khu khv khw khx khy khz ki0 ki1 ki2 ki3 ki4 ki5 ki6 ki7 ki8 ki9 kia kib kic kid kie kif kig kih kii kij kik kil kim kin kio kip kiq kir kis kit kiu kiv kiw kix kiy kiz kj0 kj1 kj2 kj3 kj4 kj5 kj6 kj7 kj8 kj9 kja kjb kjc kjd kje kjf kjg kjh kji kjj kjk kjl kjm kjn kjo kjp kjq kjr kjs kjt kju kjv kjw kjx kjy kjz kk0 kk1 kk2 kk3 kk4 kk5 kk6 kk7 kk8 kk9 kka kkb kkc kkd kke kkf kkg kkh kki kkj kkk kkl kkm kkn kko kkp kkq kkr kks kkt kku kkv kkw kkx kky kkz kl0 kl1 kl2 kl3 kl4 kl5 kl6 kl7 kl8 kl9 kla klb klc kld kle klf klg klh kli klj klk kll klm kln klo klp klq klr kls klt klu klv klw klx kly klz km0 km1 km2 km3 km4 km5 km6 km7 km8 km9 kma kmb kmc kmd kme kmf kmg kmh kmi kmj kmk kml kmm kmn kmo kmp kmq kmr kms kmt kmu kmv kmw kmx kmy kmz kn0 kn1 kn2 kn3 kn4 kn5 kn6 kn7 kn8 kn9 kna knb knc knd kne knf kng knh kni knj knk knl knm knn kno knp knq knr kns knt knu knv knw knx kny knz ko0 ko1 ko2 ko3 ko4 ko5 ko6 ko7 ko8 ko9 koa kob koc kod koe kof kog koh koi koj kok kol kom kon koo kop koq kor kos kot kou kov kow kox koy koz kp0 kp1 kp2 kp3 kp4 kp5 kp6 kp7 kp8 kp9 kpa kpb kpc kpd kpe kpf kpg kph kpi kpj kpk kpl kpm kpn kpo kpp kpq kpr kps kpt kpu kpv kpw kpx kpy kpz kq0 kq1 kq2 kq3 kq4 kq5 kq6 kq7 kq8 kq9 kqa kqb kqc kqd kqe kqf kqg kqh kqi kqj kqk kql kqm kqn kqo kqp kqq kqr kqs kqt kqu kqv kqw kqx kqy kqz kr0 kr1 kr2 kr3 kr4 kr5 kr6 kr7 kr8 kr9 kra krb krc krd kre krf krg krh kri krj krk krl krm krn kro krp krq krr krs krt kru krv krw krx kry krz ks0 ks1 ks2 ks3 ks4 ks5 ks6 ks7 ks8 ks9 ksa ksb ksc ksd kse ksf ksg ksh ksi ksj ksk ksl ksm ksn kso ksp ksq ksr kss kst ksu ksv ksw ksx ksy ksz kt0 kt1 kt2 kt3 kt4 kt5 kt6 kt7 kt8 kt9 kta ktb ktc ktd kte ktf ktg kth kti ktj ktk ktl ktm ktn kto ktp ktq ktr kts ktt ktu ktv ktw ktx kty ktz ku0 ku1 ku2 ku3 ku4 ku5 ku6 ku7 ku8 ku9 kua kub kuc kud kue kuf kug kuh kui kuj kuk kul kum kun kuo kup kuq kur kus kut kuu kuv kuw kux kuy kuz kv0 kv1 kv2 kv3 kv4 kv5 kv6 kv7 kv8 kv9 kva kvb kvc kvd kve kvf kvg kvh kvi kvj kvk kvl kvm kvn kvo kvp kvq kvr kvs kvt kvu kvv kvw kvx kvy kvz kw0 kw1 kw2 kw3 kw4 kw5 kw6 kw7 kw8 kw9 kwa kwb kwc kwd kwe kwf kwg kwh kwi kwj kwk kwl kwm kwn kwo kwp kwq kwr kws kwt kwu kwv kww kwx kwy kwz kx0 kx1 kx2 kx3 kx4 kx5 kx6 kx7 kx8 kx9 kxa kxb kxc kxd kxe kxf kxg kxh kxi kxj kxk kxl kxm kxn kxo kxp kxq kxr kxs kxt kxu kxv kxw kxx kxy kxz ky0 ky1 ky2 ky3 ky4 ky5 ky6 ky7 ky8 ky9 kya kyb kyc kyd kye kyf kyg kyh kyi kyj kyk kyl kym kyn kyo kyp kyq kyr kys kyt kyu kyv kyw kyx kyy kyz kz0 kz1 kz2 kz3 kz4 kz5 kz6 kz7 kz8 kz9 kza kzb kzc kzd kze kzf kzg kzh kzi kzj kzk kzl kzm kzn kzo kzp kzq kzr kzs kzt kzu kzv kzw kzx kzy kzz m00 m01 m02 m03 m04 m05 m06 m07 m08 m09 m0a m0b m0c m0d m0e m0f m0g m0h m0i m0j m0k m0l m0m m0n m0o m0p m0q m0r m0s m0t m0u m0v m0w m0x m0y m0z m10 m11 m12 m13 m14 m15 m16 m17 m18 m19 m1a m1b m1c m1d m1e m1f m1g m1h m1i m1j m1k m1l m1m m1n m1o m1p m1q m1r m1s m1t m1u m1v m1w m1x m1y m1z m20 m21 m22 m23 m24 m25 m26 m27 m28 m29 m2a m2b m2c m2d m2e m2f m2g m2h m2i m2j m2k m2l m2m m2n m2o m2p m2q m2r m2s m2t m2u m2v m2w m2x m2y m2z m30 m31 m32 m33 m34 m35 m36 m37 m38 m39 m3a m3b m3c m3d m3e m3f m3g m3h m3i m3j m3k m3l m3m m3n m3o m3p m3q m3r m3s m3t m3u m3v m3w m3x m3y m3z m40 m41 m42 m43 m44 m45 m46 m47 m48 m49 m4a m4b m4c m4d m4e m4f m4g m4h m4i m4j m4k m4l m4m m4n m4o m4p m4q m4r m4s m4t m4u m4v m4w m4x m4y m4z m50 m51 m52 m53 m54 m55 m56 m57 m58 m59 m5a m5b m5c m5d m5e m5f m5g m5h m5i m5j m5k m5l m5m m5n m5o m5p m5q m5r m5s m5t m5u m5v m5w m5x m5y m5z m60 m61 m62 m63 m64 m65 m66 m67 m68 m69 m6a m6b m6c m6d m6e m6f m6g m6h m6i m6j m6k m6l m6m m6n m6o m6p m6q m6r m6s m6t m6u m6v m6w m6x m6y m6z m70 m71 m72 m73 m74 m75 m76 m77 m78 m79 m7a m7b m7c m7d m7e m7f m7g m7h m7i m7j m7k m7l m7m m7n m7o m7p m7q m7r m7s m7t m7u m7v m7w m7x m7y m7z m80 m81 m82 m83 m84 m85 m86 m87 m88 m89 m8a m8b m8c m8d m8e m8f m8g m8h m8i m8j m8k m8l m8m m8n m8o m8p m8q m8r m8s m8t m8u m8v m8w m8x m8y m8z m90 m91 m92 m93 m94 m95 m96 m97 m98 m99 m9a m9b m9c m9d m9e m9f m9g m9h m9i m9j m9k m9l m9m m9n m9o m9p m9q m9r m9s m9t m9u m9v m9w m9x m9y m9z ma0 ma1 ma2 ma3 ma4 ma5 ma6 ma7 ma8 ma9 maa mab mac mad mae maf mag mah mai maj mak mal mam man mao map maq mar mas mat mau mav maw max may maz mb0 mb1 mb2 mb3 mb4 mb5 mb6 mb7 mb8 mb9 mba mbb mbc mbd mbe mbf mbg mbh mbi mbj mbk mbl mbm mbn mbo mbp mbq mbr mbs mbt mbu mbv mbw mbx mby mbz mc0 mc1 mc2 mc3 mc4 mc5 mc6 mc7 mc8 mc9 mca mcb mcc mcd mce mcf mcg mch mci mcj mck mcl mcm mcn mco mcp mcq mcr mcs mct mcu mcv mcw mcx mcy mcz md0 md1 md2 md3 md4 md5 md6 md7 md8 md9 mda mdb mdc mdd mde mdf mdg mdh mdi mdj mdk mdl mdm mdn mdo mdp mdq mdr mds mdt mdu mdv mdw mdx mdy mdz me0 me1 me2 me3 me4 me5 me6 me7 me8 me9 mea meb mec med mee mef meg meh mei mej mek mel mem men meo mep meq mer mes met meu mev mew mex mey mez mf0 mf1 mf2 mf3 mf4 mf5 mf6 mf7 mf8 mf9 mfa mfb mfc mfd mfe mff mfg mfh mfi mfj mfk mfl mfm mfn mfo mfp mfq mfr mfs mft mfu mfv mfw mfx mfy mfz mg0 mg1 mg2 mg3 mg4 mg5 mg6 mg7 mg8 mg9 mga mgb mgc mgd mge mgf mgg mgh mgi mgj mgk mgl mgm mgn mgo mgp mgq mgr mgs mgt mgu mgv mgw mgx mgy mgz mh0 mh1 mh2 mh3 mh4 mh5 mh6 mh7 mh8 mh9 mha mhb mhc mhd mhe mhf mhg mhh mhi mhj mhk mhl mhm mhn mho mhp mhq mhr mhs mht mhu mhv mhw mhx mhy mhz mi0 mi1 mi2 mi3 mi4 mi5 mi6 mi7 mi8 mi9 mia mib mic mid mie mif mig mih mii mij mik mil mim min mio mip miq mir mis mit miu miv miw mix miy miz mj0 mj1 mj2 mj3 mj4 mj5 mj6 mj7 mj8 mj9 mja mjb mjc mjd mje mjf mjg mjh mji mjj mjk mjl mjm mjn mjo mjp mjq mjr mjs mjt mju mjv mjw mjx mjy mjz mk0 mk1 mk2 mk3 mk4 mk5 mk6 mk7 mk8 mk9 mka mkb mkc mkd mke mkf mkg mkh mki mkj mkk mkl mkm mkn mko mkp mkq mkr mks mkt mku mkv mkw mkx mky mkz ml0 ml1 ml2 ml3 ml4 ml5 ml6 ml7 ml8 ml9 mla mlb mlc mld mle mlf mlg mlh mli mlj mlk mll mlm mln mlo mlp mlq mlr mls mlt mlu mlv mlw mlx mly mlz mm0 mm1 mm2 mm3 mm4 mm5 mm6 mm7 mm8 mm9 mma mmb mmc mmd mme mmf mmg mmh mmi mmj mmk mml mmm mmn mmo mmp mmq mmr mms mmt mmu mmv mmw mmx mmy mmz mn0 mn1 mn2 mn3 mn4 mn5 mn6 mn7 mn8 mn9 mna mnb mnc mnd mne mnf mng mnh mni mnj mnk mnl mnm mnn mno mnp mnq mnr mns mnt mnu mnv mnw mnx mny mnz mo0 mo1 mo2 mo3 mo4 mo5 mo6 mo7 mo8 mo9 moa mob moc mod moe mof mog moh moi moj mok mol mom mon moo mop moq mor mos mot mou mov mow mox moy moz mp0 mp1 mp2 mp3 mp4 mp5 mp6 mp7 mp8 mp9 mpa mpb mpc mpd mpe mpf mpg mph mpi mpj mpk mpl mpm mpn mpo mpp mpq mpr mps mpt mpu mpv mpw mpx mpy mpz mq0 mq1 mq2 mq3 mq4 mq5 mq6 mq7 mq8 mq9 mqa mqb mqc mqd mqe mqf mqg mqh mqi mqj mqk mql mqm mqn mqo mqp mqq mqr mqs mqt mqu mqv mqw mqx mqy mqz mr0 mr1 mr2 mr3 mr4 mr5 mr6 mr7 mr8 mr9 mra mrb mrc mrd mre mrf mrg mrh mri mrj mrk mrl mrm mrn mro mrp mrq mrr mrs mrt mru mrv mrw mrx mry mrz ms0 ms1 ms2 ms3 ms4 ms5 ms6 ms7 ms8 ms9 msa msb msc msd mse msf msg msh msi msj msk msl msm msn mso msp msq msr mss mst msu msv msw msx msy msz mt0 mt1 mt2 mt3 mt4 mt5 mt6 mt7 mt8 mt9 mta mtb mtc mtd mte mtf mtg mth mti mtj mtk mtl mtm mtn mto mtp mtq mtr mts mtt mtu mtv mtw mtx mty mtz mu0 mu1 mu2 mu3 mu4 mu5 mu6 mu7 mu8 mu9 mua mub muc mud mue muf mug muh mui muj muk mul mum mun muo mup muq mur mus mut muu muv muw mux muy muz mv0 mv1 mv2 mv3 mv4 mv5 mv6 mv7 mv8 mv9 mva mvb mvc mvd mve mvf mvg mvh mvi mvj mvk mvl mvm mvn mvo mvp mvq mvr mvs mvt mvu mvv mvw mvx mvy mvz mw0 mw1 mw2 mw3 mw4 mw5 mw6 mw7 mw8 mw9 mwa mwb mwc mwd mwe mwf mwg mwh mwi mwj mwk mwl mwm mwn mwo mwp mwq mwr mws mwt mwu mwv mww mwx mwy mwz mx0 mx1 mx2 mx3 mx4 mx5 mx6 mx7 mx8 mx9 mxa mxb mxc mxd mxe mxf mxg mxh mxi mxj mxk mxl mxm mxn mxo mxp mxq mxr mxs mxt mxu mxv mxw mxx mxy mxz my0 my1 my2 my3 my4 my5 my6 my7 my8 my9 mya myb myc myd mye myf myg myh myi myj myk myl mym myn myo myp myq myr mys myt myu myv myw myx myy myz mz0 mz1 mz2 mz3 mz4 mz5 mz6 mz7 mz8 mz9 mza mzb mzc mzd mze mzf mzg mzh mzi mzj mzk mzl mzm mzn mzo mzp mzq mzr mzs mzt mzu mzv mzw mzx mzy mzz v00 v01 v02 v03 v04 v05 v06 v07 v08 v09 v0a v0b v0c v0d v0e v0f v0g v0h v0i v0j v0k v0l v0m v0n v0o v0p v0q v0r v0s v0t v0u v0v v0w v0x v0y v0z v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v1a v1b v1c v1d v1e v1f v1g v1h v1i v1j v1k v1l v1m v1n v1o v1p v1q v1r v1s v1t v1u v1v v1w v1x v1y v1z v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v2a v2b v2c v2d v2e v2f v2g v2h v2i v2j v2k v2l v2m v2n v2o v2p v2q v2r v2s v2t v2u v2v v2w v2x v2y v2z v30 v31 v32 v33 v34 v35 v36 v37 v38 v39 v3a v3b v3c v3d v3e v3f v3g v3h v3i v3j v3k v3l v3m v3n v3o v3p v3q v3r v3s v3t v3u v3v v3w v3x v3y v3z v40 v41 v42 v43 v44 v45 v46 v47 v48 v49 v4a v4b v4c v4d v4e v4f v4g v4h v4i v4j v4k v4l v4m v4n v4o v4p v4q v4r v4s v4t v4u v4v v4w v4x v4y v4z v50 v51 v52 v53 v54 v55 v56 v57 v58 v59 v5a v5b v5c v5d v5e v5f v5g v5h v5i v5j v5k v5l v5m v5n v5o v5p v5q v5r v5s v5t v5u v5v v5w v5x v5y v5z v60 v61 v62 v63 v64 v65 v66 v67 v68 v69 v6a v6b v6c v6d v6e v6f v6g v6h v6i v6j v6k v6l v6m v6n v6o v6p v6q v6r v6s v6t v6u v6v v6w v6x v6y v6z v70 v71 v72 v73 v74 v75 v76 v77 v78 v79 v7a v7b v7c v7d v7e v7f v7g v7h v7i v7j v7k v7l v7m v7n v7o v7p v7q v7r v7s v7t v7u v7v v7w v7x v7y v7z v80 v81 v82 v83 v84 v85 v86 v87 v88 v89 v8a v8b v8c v8d v8e v8f v8g v8h v8i v8j v8k v8l v8m v8n v8o v8p v8q v8r v8s v8t v8u v8v v8w v8x v8y v8z v90 v91 v92 v93 v94 v95 v96 v97 v98 v99 v9a v9b v9c v9d v9e v9f v9g v9h v9i v9j v9k v9l v9m v9n v9o v9p v9q v9r v9s v9t v9u v9v v9w v9x v9y v9z va0 va1 va2 va3 va4 va5 va6 va7 va8 va9 vaa vab vac vad vae vaf vag vah vai vaj vak val vam van vao vap vaq var vas vat vau vav vaw vax vay vaz vb0 vb1 vb2 vb3 vb4 vb5 vb6 vb7 vb8 vb9 vba vbb vbc vbd vbe vbf vbg vbh vbi vbj vbk vbl vbm vbn vbo vbp vbq vbr vbs vbt vbu vbv vbw vbx vby vbz vc0 vc1 vc2 vc3 vc4 vc5 vc6 vc7 vc8 vc9 vca vcb vcc vcd vce vcf vcg vch vci vcj vck vcl vcm vcn vco vcp vcq vcr vcs vct vcu vcv vcw vcx vcy vcz vd0 vd1 vd2 vd3 vd4 vd5 vd6 vd7 vd8 vd9 vda vdb vdc vdd vde vdf vdg vdh vdi vdj vdk vdl vdm vdn vdo vdp vdq vdr vds vdt vdu vdv vdw vdx vdy vdz ve0 ve1 ve2 ve3 ve4 ve5 ve6 ve7 ve8 ve9 vea veb vec ved vee vef veg veh vei vej vek vel vem ven veo vep veq ver ves vet veu vev vew vex vey vez vf0 vf1 vf2 vf3 vf4 vf5 vf6 vf7 vf8 vf9 vfa vfb vfc vfd vfe vff vfg vfh vfi vfj vfk vfl vfm vfn vfo vfp vfq vfr vfs vft vfu vfv vfw vfx vfy vfz vg0 vg1 vg2 vg3 vg4 vg5 vg6 vg7 vg8 vg9 vga vgb vgc vgd vge vgf vgg vgh vgi vgj vgk vgl vgm vgn vgo vgp vgq vgr vgs vgt vgu vgv vgw vgx vgy vgz vh0 vh1 vh2 vh3 vh4 vh5 vh6 vh7 vh8 vh9 vha vhb vhc vhd vhe vhf vhg vhh vhi vhj vhk vhl vhm vhn vho vhp vhq vhr vhs vht vhu vhv vhw vhx vhy vhz vi0 vi1 vi2 vi3 vi4 vi5 vi6 vi7 vi8 vi9 via vib vic vid vie vif vig vih vii vij vik vil vim vin vio vip viq vir vis vit viu viv viw vix viy viz vj0 vj1 vj2 vj3 vj4 vj5 vj6 vj7 vj8 vj9 vja vjb vjc vjd vje vjf vjg vjh vji vjj vjk vjl vjm vjn')\"",
+    "shell": "any",
+    "there": [
+      "workspace/docs/a.md",
+      "workspace/e2e/a.js",
+      "workspace/src/main.rs",
+      "workspace/tests/ui.rs",
+      "workspace/ui/app.js"
+    ],
+    "host": "any"
+  },
+  {
+    "why": "slashes alone that echo prints, in Git Bash too, Claude's shell on Windows",
+    "command": "echo '///'",
+    "shell": "bash",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a regex in two parts, the first an escape",
+    "command": "$x -replace ('\\s' + '+'), ' '",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a backslash in quotes that a method of a text replaces",
+    "command": "$x.FullName.Replace('\\','/')",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable that both branches of an if set",
+    "command": "if [ -d a ]; then d=a; else d=b; fi; ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable that every branch of a case sets",
+    "command": "case $x in a) d=a;; *) d=b;; esac; ls $d{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable that is set where a test finds it empty",
+    "command": "[ -n \"$OUT\" ] || OUT=$(mktemp -d); mkdir -p $OUT{rooted}/outside/bin",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable that both branches of PowerShell's if set",
+    "command": "if ($x) { $d = 'a' } else { $d = 'b' }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable that every branch of a switch sets",
+    "command": "switch (\"$x\") { 1 { $d = 'a' } default { $d = 'b' } }; Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a loop's counter",
+    "command": "for ((i=0; i<3; i++)); do ls $i{rooted}/outside; done",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after the counter of PowerShell's loop",
+    "command": "for ($i=0; $i -lt 3; $i++) { Get-Content $i{rooted}\\outside\\x }",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a parameter that has a default",
+    "command": "param($d = 'src'); Get-Content $d{rooted}\\outside\\x",
+    "shell": "powershell",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a path after a variable set after a $ in escaped quotes",
+    "command": "echo $'cost $5'; v=src; ls $v{rooted}/outside",
+    "shell": "bash",
+    "there": ["outside/x"],
+    "host": "any"
+  },
+  {
+    "why": "a .. after a cd in a list with a group that the shell waits for",
+    "command": "cd ui && (npm run build); cat ../README.md",
+    "shell": "any",
+    "there": ["workspace/README.md", "workspace/ui/app.js"],
+    "host": "any"
+  },
+  {
+    "why": "a folder's path with a \\ after it that PowerShell takes off each file's",
+    "command": "Get-ChildItem src\\workiq -Recurse -File | ForEach-Object { '{0} {1}' -f $_.FullName.Replace((Get-Location).Path + '\\',''), $_.Length }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a variable with a \\ after it that PowerShell takes off a path",
+    "command": "Get-ChildItem src | ForEach-Object { $_.FullName.Replace($root + '\\', '') }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "an escaped path with a \\ after it that PowerShell takes off another",
+    "command": "Get-ChildItem src | ForEach-Object { $_.FullName -replace [regex]::Escape((Get-Location).Path + '\\'), '' }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "PowerShell's range operator between groups with an index",
+    "command": "foreach ($r in @(@(1,2),@(3,4))) { $f[($r[0]-1)..($r[1]-1)] }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a pattern with the marks of a merge conflict",
+    "command": "grep -n \"^<<<<<<<\\|^=======\\|^>>>>>>>\" docs/commands.md",
+    "shell": "any",
+    "there": [],
+    "host": "any"
+  },
+  {
+    "why": "a .. that PowerShell's block only shows",
+    "command": "1 | ForEach-Object { $_; '..' }",
+    "shell": "powershell",
+    "there": [],
+    "host": "any"
   }
 ]
