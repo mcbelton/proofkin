@@ -100,6 +100,7 @@ mod perf_hooks;
 mod plan_agents;
 mod plan_controls;
 mod plan_images;
+mod plan_overlaps;
 mod plan_priority;
 mod plan_runs;
 mod plan_start;

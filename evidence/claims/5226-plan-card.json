@@ -1,0 +1,24 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-CARD-ACTIONS",
+      "area": "plans",
+      "claim": "A running plan's card in Tasks offers Run after it, Start without waiting, Not a real overlap, Pause plan, Move to, Priority and Cancel plan only while the boss lists them as changing something now, and leaves the others out, also while one's request is being sent. Each step that can move keeps its own Move. With no step left to start, its overlaps show as one line naming the plans and pull requests its own may conflict with, the files behind View shared files, and the warning goes with the last of them.",
+      "tests": [
+        "ui::a_plans_card_offers_only_the_actions_that_change_something_now",
+        "ui::the_plan_card_shows_its_waits_and_overlaps_with_run_after_it",
+        "ui::the_plan_card_shows_under_a_wait_the_sentences_that_made_it",
+        "ui::a_plans_card_in_tasks_shows_its_priority_and_its_priority_menu_changes_it"
+      ]
+    },
+    {
+      "id": "PLAN-CARD-FOCUS",
+      "area": "plans",
+      "claim": "When the action that has the focus goes from a plan's card in Tasks, the card's heading has the focus. A control that stays keeps it, and the card never takes it from what the person went on to.",
+      "tests": [
+        "ui::an_action_that_goes_from_a_plans_card_gives_the_focus_to_its_heading",
+        "ui::a_plans_card_in_tasks_shows_its_priority_and_its_priority_menu_changes_it"
+      ]
+    }
+  ]
+}

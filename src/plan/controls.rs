@@ -84,6 +84,78 @@ impl RunCancellation {
     }
 }
 
+/// What its owner can do to a running plan as a whole from its card (#5226).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAction {
+    /// **Run after it**, and any other wait added by hand.
+    RunAfter,
+    StartWithoutWaiting,
+    /// **Not a real overlap**, on a wait that names the files both change.
+    NotOverlap,
+    Pause,
+    /// **Move to…** on the plan, which moves each of its steps that hasn't ended.
+    Move,
+    Priority,
+    Cancel,
+}
+
+/// What [`plan_actions`] goes by: where the steps and waits of a running plan are now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlanNow {
+    /// Its steps that haven't started, nor ended.
+    pub unstarted: usize,
+    /// Its steps that haven't ended, started or not.
+    pub unfinished: usize,
+    /// Whether one of its pull request steps runs.
+    pub pull_step_runs: bool,
+    /// Whether a step of it that started may wait for room again.
+    pub queues_again: bool,
+    /// Whether it waits for something its owner hasn't cleared.
+    pub waits: bool,
+}
+
+/// What its owner can do now to a running plan that is at `now` (#5226): its card offers these,
+/// and the boss refuses the others (see [`PlanAction::refusal`]).
+pub fn plan_actions(now: &PlanNow) -> Vec<PlanAction> {
+    let starts = now.unstarted > 0;
+    [
+        (PlanAction::RunAfter, starts),
+        (PlanAction::StartWithoutWaiting, now.waits),
+        (PlanAction::NotOverlap, now.waits),
+        (PlanAction::Pause, starts || now.pull_step_runs),
+        (PlanAction::Move, now.unfinished >= 2),
+        (PlanAction::Priority, starts || now.queues_again),
+        (PlanAction::Cancel, true),
+    ]
+    .into_iter()
+    .filter_map(|(action, can)| can.then_some(action))
+    .collect()
+}
+
+impl PlanAction {
+    /// Why running plan `plan` doesn't take it now, where [`plan_actions`] leaves it out.
+    pub fn refusal(self, plan: u64) -> String {
+        match self {
+            Self::RunAfter => {
+                format!("plan {plan} has no step left to start, so it can't wait for anything")
+            }
+            Self::StartWithoutWaiting | Self::NotOverlap => format!("plan {plan} doesn't wait"),
+            Self::Pause => format!(
+                "plan {plan} has nothing to pause: it has no step left to start, and no pull \
+                 request step runs"
+            ),
+            Self::Move => format!(
+                "plan {plan} has fewer than two steps that haven't ended: move the step itself"
+            ),
+            Self::Priority => format!(
+                "plan {plan} has no step left that waits for room, so its priority changes nothing"
+            ),
+            Self::Cancel => format!("plan {plan} isn't running here"),
+        }
+    }
+}
+
 /// Who paused a plan or one of its steps, and when (unix seconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pause {
@@ -1048,6 +1120,18 @@ impl RunPauses {
         });
     }
 
+    /// Shows only what `still` leaves of the overlaps the plan's card shows now (#5226).
+    pub fn keep_overlaps(&self, still: impl FnOnce(&[Overlap]) -> Vec<Overlap>) {
+        self.change(|p| {
+            let left = still(&p.overlaps);
+            if p.overlaps == left {
+                return false;
+            }
+            p.overlaps = left;
+            true
+        });
+    }
+
     /// A flag that is true while step `id` [`holds`](Self::holds), and the future that keeps
     /// it so (it never ends: run it beside what reads the flag).
     pub(super) fn hold_flag(
@@ -1762,6 +1846,52 @@ mod tests {
     use super::*;
     use crate::plan::step_clock::StepClock;
     use crate::plan::testing::checked_peers;
+
+    /// Issue #5226: what a plan's card offers in each state of its steps and waits.
+    #[test]
+    fn a_plan_offers_only_what_its_steps_and_waits_allow() {
+        use PlanAction::*;
+        let now = PlanNow::default();
+        for (now, offered) in [
+            (now, vec![Cancel]),
+            (
+                PlanNow {
+                    unstarted: 1,
+                    unfinished: 1,
+                    ..now
+                },
+                vec![RunAfter, Pause, Priority, Cancel],
+            ),
+            (
+                PlanNow {
+                    unfinished: 2,
+                    ..now
+                },
+                vec![Move, Cancel],
+            ),
+            (
+                PlanNow {
+                    unfinished: 1,
+                    pull_step_runs: true,
+                    ..now
+                },
+                vec![Pause, Cancel],
+            ),
+            (
+                PlanNow {
+                    queues_again: true,
+                    ..now
+                },
+                vec![Priority, Cancel],
+            ),
+            (
+                PlanNow { waits: true, ..now },
+                vec![StartWithoutWaiting, NotOverlap, Cancel],
+            ),
+        ] {
+            assert_eq!(plan_actions(&now), offered, "{now:?}");
+        }
+    }
 
     #[test]
     fn a_planned_merge_hold_holds_once_and_merge_holds_are_kept_apart_from_pauses() {

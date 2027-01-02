@@ -58,11 +58,15 @@ const call = (name, ...args) => JSON.parse(JSON.stringify(vm.runInContext(name, 
 
 // ---------- the tasks ----------
 /// Plan `plan`'s step `step` as GET /api/state gives it: `status`, at its plan's `priority` (left
-/// out for normal, as the agent does), with `more`.
+/// out for normal, as the agent does), with `more`. While it goes on, its plan can be paused and
+/// its priority changed (#5226).
 const step = (id, plan, name, status, priority = null, more = {}) => ({
   id, plan, step: name, status, provider: "copilot", target: "belton-devbox:app", prompt: `Do ${name}.`, started_ms: 1000 + id,
   ...(["running", "waiting"].includes(status) ? {} : { finished_ms: 2000 + id }),
-  plan_run: { started_ms: 1000, ...(priority ? { priority } : {}) }, ...more,
+  plan_run: {
+    started_ms: 1000, ...(priority ? { priority } : {}),
+    ...(["running", "waiting"].includes(status) ? { actions: ["pause", "priority", "cancel"] } : {}),
+  }, ...more,
 });
 /// Queued at `peer` for a slot, as its card says while its peer says so.
 const atPeer = (peer) => ({ target: `${peer}:app`, progress: { phase: "queued", text: `waiting for a free slot on ${peer}` } });
@@ -263,6 +267,43 @@ async function cardCases() {
   await settle();
   assert.equal(card(9).querySelector(".form-error"), null, "gone once it was tried again");
   assert.equal(requests.length, 3);
+
+  // #5226: Priority shows while the boss says it changes something: also for a plan whose only
+  // step runs but may wait for room again. Then it goes, and the plan's priority still shows.
+  const can = (...actions) => [step(90, 9, "a", "running", "high", { plan_run: { started_ms: 1000, priority: "high", actions } })];
+  show(can("priority", "cancel"));
+  assert.deepEqual(choices(9), ["Urgent", "*High", "Normal", "Low"]);
+  show(can("cancel"));
+  assert.equal(menuButtonOf(9), null);
+  assert.deepEqual(priority(9), ["High priority", "badge warn plan-priority", "high"]);
+
+  // It goes under its open menu: once that closes, the card's heading has the focus.
+  const title = () => head(9).querySelector(".task-title");
+  show(can("priority", "cancel"));
+  openMenu(9);
+  show(can("cancel"));
+  menuOf(9).hidePopover();
+  assert.equal(menuButtonOf(9), null);
+  assert.equal(document.activeElement, title());
+
+  // It goes while the choice is being saved: it isn't left saying so, and the refusal shows.
+  show(can("priority", "cancel"));
+  gate = new Promise((resolve) => {
+    open = resolve;
+  });
+  answer = () => ({ status: 409, body: { error: "no step of plan 9 can wait for room again" } });
+  openMenu(9);
+  const late = fire(item(9, "Low"), "click");
+  await settle();
+  assert.equal(menuButtonOf(9).textContent, "Saving…");
+  show(can("cancel"));
+  assert.equal(menuButtonOf(9), null);
+  open();
+  await late;
+  await settle();
+  gate = Promise.resolve();
+  assert.equal(card(9).querySelector(".form-error").textContent, "no step of plan 9 can wait for room again");
+  assert.equal(document.activeElement, title());
   toasts.length = 0;
   requests.length = 0;
 }

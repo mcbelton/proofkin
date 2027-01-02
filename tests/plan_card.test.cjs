@@ -1,6 +1,7 @@
 // A plan card (#1171): `node tests/plan_card.test.cjs overlaps` checks that many overlaps show
 // as one short warning line that names no file, whose View shared files lists each with its
-// files and Run after it (#2739); `issue` checks that the
+// files and Run after it (#2739); `actions` (#5226) that it offers each action only while the boss
+// says it changes something, and `focus` where the focus goes as one goes; `issue` checks that the
 // card names the plan's own issue and its plan record apart; `project` (#1158) checks that a
 // project plan's card groups its pull requests by repository in the order they merge. `paused`
 // and `page` (#4359) draw the cards in Tasks on tests/fake-page.cjs: a paused plan and a paused
@@ -97,9 +98,43 @@ function tasksPage() {
 /// pause is on every step's task, a step's on its own.
 const pausedPlan = ({ plan, step } = {}) => ["build", "review"].map((name, i) => ({
   id: 70 + i, plan: 7, step: name, status: i ? "waiting" : "running", provider: "copilot", target: "helper:app",
-  prompt: `${name} it`, started_ms: 1000 + i,
+  prompt: `${name} it`, started_ms: 1000 + i, plan_run: { actions: ["pause", "cancel"] },
   paused: { ...(plan ? { plan } : {}), ...(step && i ? { step } : {}) },
 }));
+
+/// tasksPage() with what a running plan's card offers (#5226) as the page has it: its Priority menu,
+/// its waits and overlaps, and which steps can move. `plan(steps, actions)` is plan 7's tasks, a
+/// step for each [status, more] and what the boss says it can be told now; `offered()` what its
+/// card offers for the plan as a whole, `left()` its buttons but those on its steps' own cards, and
+/// `button(label)` one of them.
+function actionsPage() {
+  const shown = tasksPage();
+  const { sandbox } = shown;
+  Object.assign(sandbox, {
+    waitRequests: new Map(), openOverlaps: new Set(), stepMovable: loadApp({}).stepMovable,
+    innerWidth: 1600, innerHeight: 1000, requestAnimationFrame: () => 0,
+  });
+  for (const file of ["menu.js", "plan-priority.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "ui", file), "utf8"), sandbox, { filename: file });
+  }
+  const plan = (steps, actions) => steps.map(([status, more = {}], i) => ({
+    id: 70 + i, plan: 7, step: `s${i}`, status, provider: "copilot", target: "helper:app", prompt: "Do it", started_ms: 1000 + i,
+    ...(["running", "waiting"].includes(status) ? {} : { finished_ms: 2000 }), plan_run: { ...(actions ? { actions } : {}) }, ...more,
+  }));
+  const labels = ["Pause plan", "Pausing…", "Resume plan", "Priority", "Move to…", "Cancel plan", "Not a real overlap",
+    "Start without waiting", "Run after it"];
+  const left = () => page.document.querySelectorAll("#plan-7 button").filter((b) => !b.closest("[data-task]"));
+  return {
+    ...shown, plan, left,
+    button: (label) => left().find((b) => b.textContent === label),
+    offered: () => left().map((b) => b.textContent).filter((text) => labels.includes(text)),
+    waits: [{ wait: "plan 3", text: "Waiting for plan 3 to merge", files: ["a.rs"] }],
+    overlaps: [
+      { files: ["ui/app.js"], pull: 5144, message: "Shares 1 file with open pull request #5144 (Docs)" },
+      { files: ["ui/app.css"], plan: 6034, wait: "plan 6034", message: "Shares 1 file with plan 6034 (Card)" },
+    ],
+  };
+}
 
 const appCss = fs.readFileSync(path.join(__dirname, "..", "ui", "app.css"), "utf8")
   .replaceAll(String.fromCharCode(13), "");
@@ -1114,6 +1149,123 @@ const cases = {
     return "a resumed step's card says what work it goes on from, or why it starts over, as text";
   },
 
+  /// What plan 7's card offers (#5226) goes by what the boss says it can be told now, for each row
+  /// of the rules and as its last step starts.
+  actions() {
+    const { show, offered, plan, waits, overlaps, left } = actionsPage();
+    const pull = { pull_request: true, pull: { number: 9, url: "https://github.com/acme/app/pull/9" } };
+    const paused = { plan: { by: "you", at_ms: 5 } };
+    const every = ["run_after", "start_without_waiting", "not_overlap", "pause", "move", "priority", "cancel"];
+    for (const [what, steps, actions, buttons, moves = 0] of [
+      ["two steps to start, which wait", [["waiting", { paused: { waits, overlaps } }], ["waiting"]], every,
+        ["Pause plan", "Priority", "Move to…", "Cancel plan", "Not a real overlap", "Start without waiting", "Run after it"], 2],
+      ["one step to start", [["done"], ["waiting"]], ["run_after", "pause", "priority", "cancel"],
+        ["Pause plan", "Priority", "Cancel plan"], 1],
+      ["two steps run", [["running"], ["running"]], ["move", "cancel"], ["Move to…", "Cancel plan"], 2],
+      ["its last step runs", [["done"], ["running"]], ["cancel"], ["Cancel plan"], 1],
+      ["its last step may wait for room again", [["done"], ["running"]], ["priority", "cancel"], ["Priority", "Cancel plan"], 1],
+      ["its pull request step runs", [["done"], ["running", pull]], ["pause", "cancel"], ["Pause plan", "Cancel plan"], 1],
+      ["paused, its last step runs", [["done"], ["running", { paused }]], ["cancel"], ["Resume plan", "Cancel plan"], 1],
+      ["the boss hasn't said yet", [["waiting", { paused: { waits, overlaps } }], ["waiting"]], undefined, ["Cancel plan"], 2],
+      ["it ended", [["done"], ["failed"]], undefined, []],
+      ["a team run it leads", [["running", { for_peer: "carol" }]], undefined, []],
+    ]) {
+      show(plan(steps, actions));
+      assert.deepEqual(offered(), buttons, what);
+      assert.equal(left().filter((b) => b.textContent === "Move…").length, moves, `${what}: each step's own Move…`);
+    }
+
+    // Its last step starts, then the overlaps end: one line says what may conflict, then none.
+    const warning = () => page.document.querySelector("#plan-7 .plan-overlap")?.children[0].textContent ?? null;
+    show(plan([["waiting", { paused: { overlaps } }]], ["run_after", "pause", "priority", "cancel"]));
+    assert.match(warning(), /^WarningFile overlap: 1 plan and 1 pull request\./);
+    assert.ok(offered().includes("Run after it"));
+    show(plan([["running", { paused: { overlaps } }]], ["cancel"]));
+    assert.equal(warning(), "WarningIts pull request may conflict with #5144 and plan 6034.");
+    assert.deepEqual(offered(), ["Cancel plan"]);
+    show(plan([["running"]], ["cancel"]));
+    assert.equal(warning(), null);
+    return "a plan's card offers each action only while the boss says it changes something";
+  },
+
+  /// Where the focus goes as an action of plan 7's card does (#5226).
+  async focus() {
+    const { sandbox, show, plan, waits, overlaps, button } = actionsPage();
+    const title = () => page.document.querySelector("#plan-7 .plan-head .task-title");
+    const active = () => page.document.activeElement;
+    const settle = async () => {
+      for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+    const all = ["run_after", "start_without_waiting", "not_overlap", "pause", "move", "priority", "cancel"];
+    const before = () => show(plan([["waiting", { paused: { waits, overlaps } }], ["waiting"]], all));
+    const after = (actions = ["cancel"]) => show(plan([["done"], ["running", { paused: { overlaps } }]], actions));
+
+    // The action that had it goes: to the card's heading, which keeps it as the card changes again.
+    for (const label of ["Pause plan", "Priority", "Move to…", "Not a real overlap", "Start without waiting", "Run after it"]) {
+      before();
+      button(label).focus();
+      after();
+      assert.equal(button(label), undefined, label);
+      assert.equal(active(), title(), label);
+      show(plan([["done"], ["running"]], ["priority", "cancel"]));
+      assert.equal(active(), title(), `${label}: after another change`);
+    }
+    assert.equal(title().getAttribute("tabindex"), "-1", "not a stop for Tab");
+
+    // One that stays keeps it, and so does what is outside the card.
+    before();
+    button("Cancel plan").focus();
+    after();
+    assert.equal(active(), button("Cancel plan"));
+    const outside = page.document.querySelector("#plans-btn");
+    before();
+    outside.focus();
+    after();
+    assert.equal(active(), outside);
+    // With the focus nowhere, it isn't taken to the card.
+    before();
+    page.document.activeElement = page.document.body;
+    after();
+    assert.notEqual(active(), title());
+
+    // While its request goes, Pause plan is busy. Gone before the answer, it isn't left busy: the
+    // heading has the focus, unless the person went on to something else.
+    for (const wentOn of [false, true]) {
+      let answer;
+      sandbox.api = () => new Promise((resolve) => { answer = resolve; });
+      before();
+      button("Pause plan").focus();
+      const pausing = page.fire(button("Pause plan"), "click");
+      await settle();
+      assert.deepEqual([active().textContent, active().getAttribute("aria-disabled")], ["Pausing…", "true"]);
+      after();
+      assert.equal(button("Pausing…"), undefined);
+      assert.equal(active(), title());
+      if (wentOn) outside.focus();
+      answer({});
+      await pausing;
+      await settle();
+      assert.equal(active(), wentOn ? outside : title());
+    }
+
+    // Still there after the answer, it has the focus only if the person didn't go on.
+    for (const label of ["Pause plan", "Run after it"]) {
+      let answer;
+      sandbox.api = () => new Promise((resolve) => { answer = resolve; });
+      before();
+      button(label).focus();
+      const sending = page.fire(button(label), "click");
+      await settle();
+      outside.focus();
+      answer({});
+      await sending;
+      await settle();
+      assert.ok(button(label));
+      assert.equal(active(), outside, label);
+    }
+    return "an action that goes gives its focus to its card's heading, and nothing else loses it";
+  },
+
   overlaps() {
     // Plan 290 (#1168, #2739): eleven running plans and two open pull requests change the
     // same files, long paths among them, and several change the same file. Plan 284's open
@@ -1133,7 +1285,8 @@ const cases = {
       { files: [long], pull: 1091,
         message: "Shares 1 file with open pull request #1091 (Card)" },
     ];
-    const parts = card.parts(290, [{ id: 1, plan: 290, status: "waiting", paused: { overlaps } }]);
+    const plan_run = { actions: ["run_after"] };
+    const parts = card.parts(290, [{ id: 1, plan: 290, status: "waiting", paused: { overlaps }, plan_run }]);
     assert.equal(parts.length, 1, "one part, not a row per overlap");
     const [box] = parts;
     const line = box.children[0];
@@ -1176,12 +1329,12 @@ const cases = {
     // Opened, it stays open when the card is drawn again.
     details.open = true;
     details.on.toggle();
-    const again = card.parts(290, [{ id: 1, plan: 290, status: "waiting", paused: { overlaps } }]);
+    const again = card.parts(290, [{ id: 1, plan: 290, status: "waiting", paused: { overlaps }, plan_run }]);
     assert.equal(again[0].children[1].attrs.open, "");
     assert.ok(card.openOverlaps.has(290));
 
     // A single overlap reads as one too.
-    const one = card.parts(7, [{ id: 2, plan: 7, status: "waiting", paused: { overlaps: [overlaps[11]] } }]);
+    const one = card.parts(7, [{ id: 2, plan: 7, status: "waiting", paused: { overlaps: [overlaps[11]] }, plan_run }]);
     assert.equal(one[0].children[0].textContent,
       "WarningFile overlap: 1 pull request. Non-blocking — their pull requests may conflict.");
     return "many overlaps show as one short line; View shared files lists each with its files and Run after it";

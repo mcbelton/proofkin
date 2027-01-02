@@ -1561,6 +1561,7 @@ async fn run_plan_here(
             }
             if let Some(shared) = weak.upgrade() {
                 show_pauses(&shared, &steps, paused);
+                plan_controls::show_actions(&shared, plan_id);
                 develop::follow::pauses_changed(&shared, &watched, plan_id, paused);
             }
             if let Some(notice) = &notice {
@@ -1569,6 +1570,10 @@ async fn run_plan_here(
             }
         };
         pauses.set_keep(keep);
+    }
+    // What ended while the agent was away holds no overlap its card still shows (#5226).
+    if restarted {
+        plan_overlaps::drop_ended_since_restart(&shared, plan_id);
     }
     // A run that goes on after a restart shows again what happens next to its failed steps.
     queued_resume::show_retries(&shared, &run_id);
@@ -1706,13 +1711,18 @@ async fn run_plan_here(
         let recheck = recheck.clone();
         tokio::spawn(async move {
             loop {
+                let before = plan_overlaps::PullsOver::now(&shared);
                 let found =
                     plan_overlaps(&shared, &plan, Some(plan_id), wait_repo.as_deref()).await;
                 pauses.set_overlaps(found);
+                plan_overlaps::drop_ended_meanwhile(&shared, plan_id, &before);
                 recheck.notified().await;
             }
         })
     });
+    // The open pull requests no plan here follows leave its card's overlaps once they merge or
+    // close (#5226).
+    let outside = plan_overlaps::follow_outside(&shared, &plan, &pauses);
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
         crate::plan::Journal(Arc::new(move |step: &str, sent: &crate::plan::SentStep| {
@@ -1916,7 +1926,11 @@ async fn run_plan_here(
                     }
                 });
                 develop::follow::step_changed(&shared, &run_id, plan_id, step, state);
+                if state.finished() {
+                    plan_overlaps::pull_ended(&shared, id);
+                }
             }
+            plan_controls::show_actions(&shared, plan_id);
             if let Some(t) = &tracking {
                 t.update(step, state);
             }
@@ -1968,6 +1982,7 @@ async fn run_plan_here(
     if let Some(overlaps) = overlaps {
         overlaps.abort();
     }
+    outside.abort();
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
     retries.set_keep(|_, _| {});
@@ -1986,6 +2001,7 @@ async fn run_plan_here(
     });
     // Ending until its record is saved, once its tracking has finished on GitHub (#1763).
     let ending = leave_running(&shared, plan_id);
+    plan_overlaps::plan_ended(&shared, plan_id);
     audit_pauses_at_end(&shared, &pauses);
     // Only once it isn't running: no check at another plan's start sees it as started then.
     shared.starting.lock().unwrap().remove(&plan_id);
@@ -1995,6 +2011,7 @@ async fn run_plan_here(
     for id in step_ids.values() {
         shared.update_task(*id, |t| {
             t.plan_run.ended_ms = Some(ended);
+            t.plan_run.actions.clear();
             // Once it has stopped, its resume is made or offered as its record says.
             t.retry = None;
         });
