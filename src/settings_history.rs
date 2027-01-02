@@ -1,8 +1,8 @@
 //! The history of changes to a profile's settings (#2622): its Inbox handlers' policies, its
-//! stand-in's instructions, chat memory, its allowlist and its repositories' messages to code
-//! owners. Each change says who made it, when, from where (the web UI, the CLI, a peer or
-//! Proofkin on its own) and the setting's value before and after. Each setting keeps its last
-//! [`KEEP`] changes; the 21st drops the oldest.
+//! stand-in's instructions, chat memory, its allowlist, its repositories' messages to code
+//! owners and who those are. Each change says who made it, when, from where (the web UI, the
+//! CLI, a peer or Proofkin on its own) and the setting's value before and after. Each setting
+//! keeps its last [`KEEP`] changes; the 21st drops the oldest.
 //!
 //! The stores record their own changes as they save them, still holding their own lock, so
 //! two changes to one setting are recorded in the order they were made. A change can be
@@ -189,7 +189,8 @@ pub struct History {
     /// Each setting's changes, by its key: `standin.FIELD` and `standin.brief.PLACE` for the
     /// stand-in, `handler.KIND.policies` for an Inbox handler, `peer.ID` for an allowlisted
     /// peer, `chat.FIELD` for chat memory, `approval_messages.HOST/SLUG.FIELD` for a
-    /// repository's messages to code owners.
+    /// repository's messages to code owners, `approval_people.HOST/LOGIN` for who a code owner
+    /// is.
     #[serde(default)]
     pub settings: BTreeMap<String, Vec<Change>>,
 }
@@ -362,9 +363,18 @@ fn label(setting: &str, changes: &[Change]) -> String {
         let field = match field {
             "on" => "on or off",
             "mention_channel" => "mention the whole channel",
+            "mail" => "also by mail",
+            "remind" => "reminder",
+            "working_hours" => "working hours",
             field => field,
         };
         return format!("Messages to code owners of {repo}: {field}");
+    }
+    if let Some((host, login)) = setting
+        .strip_prefix("approval_people.")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        return format!("Code owner {login} on {host}");
     }
     if let Some(id) = setting.strip_prefix("peer.") {
         let named = changes
@@ -388,6 +398,33 @@ pub fn record(dir: &Path, origin: &Origin, before: &Values, after: &Values) {
     if let Err(e) = try_record(dir, origin, before, after, now_ms()) {
         eprintln!("could not record a settings change in its history: {e:#}");
     }
+}
+
+/// Deletes `field` for good from the values that the changes of `setting` hold, in the history
+/// of the profile whose folder is `dir`, or with no field, the setting's whole history. Unlike
+/// [`record`], a failure is the caller's to tell: what was to be deleted is still there.
+pub fn forget(dir: &Path, setting: &str, field: Option<&str>) -> Result<()> {
+    let path = History::path(dir);
+    let _lock = crate::store::FileLock::acquire(&path)?;
+    let mut history = History::load(&path)?;
+    let Some(field) = field else {
+        if history.settings.remove(setting).is_some() {
+            history.save(&path)?;
+        }
+        return Ok(());
+    };
+    let mut found = false;
+    for change in history.settings.get_mut(setting).into_iter().flatten() {
+        for value in [&mut change.before, &mut change.after] {
+            if let Some(value) = value.as_object_mut() {
+                found |= value.remove(field).is_some();
+            }
+        }
+    }
+    if found {
+        history.save(&path)?;
+    }
+    Ok(())
 }
 
 fn try_record(

@@ -12215,6 +12215,66 @@ fn repo_notify_ask_prints_the_message_and_what_isnt_ready_and_posts_nothing() {
     );
 }
 
+/// #4783: a model's step may run `proofkin repo notify ask` for a repository whose mail is on, and
+/// sees whom the mail names, but no address, in the text or in `--json`. The owner still sees them.
+#[test]
+fn repo_notify_ask_shows_a_models_step_no_address_of_a_mail() {
+    with_fake_gh(
+        "repo_notify_ask_shows_a_models_step_no_address_of_a_mail",
+        async |gh| {
+            use proofkin::approval_messages::people::People;
+            use proofkin::approval_messages::settings::ApprovalMessages;
+
+            let (f, profile, _workiq) = AsksInTeams::signed_in(gh, false).await;
+            let link = "https://github.com/acme/app/pull/7";
+            connects_app(&profile, &f.clone);
+            let mut settings: Value = serde_json::from_str(
+                &fs::read_to_string(ApprovalMessages::path(&profile)).unwrap(),
+            )
+            .unwrap();
+            settings["repos"][0]["mail"] = json!(true);
+            fs::write(ApprovalMessages::path(&profile), settings.to_string()).unwrap();
+            let ana = json!({
+                "host": "github.com", "login": "alice", "name": "Ana Silva",
+                "address": "ana@contoso.example",
+                "user_id": "a11a0000-0000-4000-8000-000000000001", "organization": "tenant",
+            });
+            let people = json!({ "people": [ana] }).to_string();
+            fs::write(People::path(&profile), people).unwrap();
+            let home = profile.dir.parent().unwrap().parent().unwrap();
+            let run = async |by_a_model: bool, more: &[&str]| {
+                let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_proofkin"));
+                command.env_remove(proofkin::profile::MODEL_SHELL_VAR);
+                if by_a_model {
+                    command.env(proofkin::profile::MODEL_SHELL_VAR, "1");
+                }
+                let out = command
+                    .env("PROOFKIN_HOME", home)
+                    .env("PROOFKIN_SECRET_STORE", "file")
+                    .args(["repo", "notify", "ask", link, "--profile", "boss"])
+                    .args(more)
+                    .output()
+                    .await
+                    .unwrap();
+                let text = |bytes| String::from_utf8(bytes).unwrap();
+                (out.status.code(), text(out.stdout), text(out.stderr))
+            };
+            for more in [&[][..], &["--json"]] {
+                let (code, shown, error) = run(false, more).await;
+                assert_eq!(code, Some(0), "{shown} {error}");
+                assert!(shown.contains("ana@contoso.example"), "{shown}");
+
+                let (code, shown, error) = run(true, more).await;
+                assert_eq!(code, Some(0), "{shown} {error}");
+                assert!(shown.contains("Ana Silva"), "{shown}");
+                // The sender's own account is named as it is, and is no recipient.
+                assert!(!shown.contains("ana@"), "{shown}");
+            }
+            f.shutdown().await;
+        },
+    );
+}
+
 /// #4783: with `--send`, the owner is asked with the whole message before them. Nothing is
 /// posted when they decline, or when the pull request changed while they read it, which is shown
 /// then. Once they agree, exactly what they saw is posted, once. So it is without a web UI, and
@@ -12233,7 +12293,8 @@ fn repo_notify_ask_sends_exactly_what_the_owner_saw_once_they_agree() {
             for through_the_page in [false, true] {
                 if through_the_page {
                     fs::remove_file(profile.repos_path()).unwrap();
-                    let unknown = command::run(&profile, &links, false, &mut |_| Ok(true)).await;
+                    let unknown =
+                        command::run(&profile, &links, false, false, &mut |_| Ok(true)).await;
                     let unknown = unknown.err().expect("no folder is known").to_string();
                     assert!(unknown.contains("it isn't connected"), "{unknown}");
                     let events = std::mem::replace(&mut f.boss_events, mpsc::unbounded_channel().1);
@@ -12264,7 +12325,7 @@ fn repo_notify_ask_sends_exactly_what_the_owner_saw_once_they_agree() {
                     asked.push(shown.to_owned());
                     Ok(false)
                 };
-                let declined = command::run(&profile, &links, true, &mut decline).await;
+                let declined = command::run(&profile, &links, true, false, &mut decline).await;
                 let declined = declined.err().expect("it was declined").to_string();
                 assert_eq!(declined, "nothing was sent");
                 assert_eq!(asked.len(), 1);
@@ -12277,7 +12338,7 @@ fn repo_notify_ask_sends_exactly_what_the_owner_saw_once_they_agree() {
                     f.save();
                     Ok(true)
                 };
-                let changed = command::run(&profile, &links, true, &mut meanwhile)
+                let changed = command::run(&profile, &links, true, false, &mut meanwhile)
                     .await
                     .unwrap();
                 assert!(!changed.ok);
@@ -12290,7 +12351,7 @@ fn repo_notify_ask_sends_exactly_what_the_owner_saw_once_they_agree() {
                 f.state["bossState"] = open;
                 f.save();
 
-                let sent = command::run(&profile, &links, true, &mut |_| Ok(true))
+                let sent = command::run(&profile, &links, true, false, &mut |_| Ok(true))
                     .await
                     .unwrap();
                 assert!(sent.ok, "{}", sent.text);

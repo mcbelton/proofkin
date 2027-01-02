@@ -3588,8 +3588,16 @@ fn approval_need(evaluations: &Value, pr: &Value) -> Option<ApprovalNeed> {
     if need.folders.is_empty() {
         need.people = anyone;
     }
-    need.not
-        .extend(pr["createdBy"]["uniqueName"].as_str().map(str::to_owned));
+    need.author = pr["createdBy"]["uniqueName"].as_str().map(str::to_owned);
+    need.not.extend(need.author.clone());
+    // One who approved an earlier push may have to again: then they are among its people.
+    need.approved_by = (reviewers.iter())
+        .filter(|reviewer| vote(reviewer) >= 5 && !build_service(reviewer))
+        .filter_map(approval_person)
+        .filter(|person| !person.team && !need.people.contains(person))
+        .map(|person| person.name)
+        .filter(|name| need.author.as_ref() != Some(name))
+        .collect();
     Some(need)
 }
 
@@ -4321,6 +4329,7 @@ mod tests {
         assert_eq!(need.approvals, Some(1));
         assert!(need.not_last_pusher && need.folders.is_empty());
         assert_eq!(people(&need), ["quinn@example.com", "[app]\\Web"]);
+        assert_eq!(need.approved_by, ["rae@example.com"]);
 
         // A required reviewers policy names its own, for the files it is about.
         let mut required = policy("Required reviewers", None, true, "running");
@@ -4391,6 +4400,7 @@ mod tests {
                 head: Some(head),
                 branch: Some(branch),
                 pusher: None,
+                other_pushers: &[],
                 boss_merges: true,
             };
             on_azure(&azure, told).await.unwrap()
@@ -4419,6 +4429,7 @@ mod tests {
                 head: None,
                 branch: None,
                 pusher: None,
+                other_pushers: &[],
                 boss_merges: false,
             };
             let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {
@@ -4435,6 +4446,7 @@ mod tests {
             head: None,
             branch: None,
             pusher: None,
+            other_pushers: &[],
             boss_merges: false,
         };
         let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {

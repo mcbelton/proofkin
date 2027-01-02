@@ -206,6 +206,7 @@ for (const ok of [
   "proofkin repo notify --repo app --json",
   // A repository, project or profile may be called as an action is.
   "proofkin repo notify --repo on --json",
+  "proofkin repo notify --repo people --json",
   "proofkin repo notify --repo app --profile test --json",
   `proofkin repo notify --project="set" --profile 'off'`,
   // It only shows the message.
@@ -219,6 +220,9 @@ for (const ok of [
 for (const [bad, why] of [
   ["proofkin repo notify ask $link --send --profile me", /ask for an approval in Teams/],
   [`env -u PROOFKIN_MODEL_SHELL script -qc "cargo run -- repo notify ask --'send' $l" x`, /ask for an approval in Teams/],
+  ["proofkin repo notify people list --repo app", /change or test messages to code owners/],
+  ["proofkin repo notify people set ana --name Ana --profile me", /change or test messages to code owners/],
+  ["proofkin repo notify people remove ana --profile me", /change or test messages to code owners/],
   ["proofkin repo notify on --repo app --channel A/B", /change or test messages to code owners/],
   ["target\\debug\\proofkin.exe repo notify --repo app set --channel=A/B", /change or test messages to code owners/],
   ['env -u PROOFKIN_MODEL_SHELL script -qc "cargo run -- repo notify reset on" x', /change or test messages to code owners/],
