@@ -1,0 +1,70 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MAIL-LOOKUP-RETRY-4783",
+      "area": "integrations",
+      "claim": "A mail to code owners whose people can't be checked, as with a Work IQ sign-in that ended, is tried once an hour, and goes at the next try once the check works.",
+      "tests": [
+        "lib::approval_messages::outbox::a_mail_whose_people_cant_be_checked_for_10_hours_goes_at_the_next_hourly_try"
+      ]
+    },
+    {
+      "id": "APPROVAL-MAIL-LOOKUP-ONCE-4783",
+      "area": "integrations",
+      "claim": "One connection to Work IQ looks up everyone a mail to code owners goes to, and what it found counts for about an hour, for the same Work IQ account alone.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::mail::one_connection_looks_up_12_recipients_and_they_arent_looked_up_again_within_the_hour",
+        "lib::approval_messages::mail::what_the_directory_said_counts_for_about_an_hour_and_for_its_account_alone"
+      ]
+    },
+    {
+      "id": "APPROVAL-MAIL-LOOKUP-BUDGET-4783",
+      "area": "integrations",
+      "claim": "Checks of the people a mail goes to and searches for people each have a daily budget of their own, and neither uses up the other's.",
+      "tests": [
+        "lib::workiq::audit::checks_of_a_mails_people_and_searches_dont_use_up_each_others_budget"
+      ]
+    },
+    {
+      "id": "APPROVAL-MAIL-APPROVED-4783",
+      "area": "integrations",
+      "claim": "Someone who already approved a pull request's head gets no mail that asks for it, also not along with another pull request they can still approve.",
+      "tests": [
+        "lib::approval_messages::mail::who_approved_one_pull_request_gets_no_mail_that_also_asks_for_it"
+      ]
+    },
+    {
+      "id": "APPROVAL-LOG-KNOWN-LINES-4783",
+      "area": "integrations",
+      "claim": "The log of messages to code owners has only the kinds of lines that the release before reminders reads, also after the owner chose Don't remind, which is kept in a file of its own.",
+      "tests": [
+        "lib::approval_messages::outbox::the_log_has_only_lines_that_the_release_before_reminders_knows"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-DELAY-AT-SEND-4783",
+      "area": "integrations",
+      "claim": "An approval reminder whose delay the owner makes longer while Work IQ starts isn't sent then, in the channel or by mail: it goes once, when the new delay is over. Tested with the Work IQ fake and a test clock.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::mail::a_reminder_made_later_while_work_iq_starts_goes_only_then"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-RETRY-4783",
+      "area": "integrations",
+      "claim": "An approval reminder that wasn't posted is tried again only after a full hour, also when another pull request's reminder is due minutes before that.",
+      "tests": [
+        "lib::approval_messages::outbox::a_reminder_that_failed_goes_with_no_other_before_its_hour_is_over"
+      ]
+    },
+    {
+      "id": "APPROVAL-PEOPLE-OWNER-HERE-4783",
+      "area": "integrations",
+      "claim": "Who the owner confirmed code owners are, with their addresses, is given only to the owner in a page at this machine: a page opened through another address and a digital worker are refused the list, and that page's settings history leaves these people out and keeps the other settings.",
+      "tests": [
+        "ui::messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_this_machine",
+        "ui::a_code_owner_is_saved_once_confirmed_and_removed_with_their_address"
+      ]
+    }
+  ]
+}

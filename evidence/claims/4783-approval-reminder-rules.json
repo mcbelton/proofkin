@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MAIL-OTHER-PUSHERS-4783",
+      "area": "integrations",
+      "claim": "When a pull request's host and its step name different last pushers, neither gets its approval mail, also when the code owners file names one of them only by another login that the owner confirmed for the same person.",
+      "tests": [
+        "lib::approval_messages::mail::a_last_pusher_no_owners_file_names_gets_no_mail_by_another_login",
+        "lib::pulls::approval_need::a_workers_report_is_cut_to_what_a_look_says"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-SAME-TARGET-4783",
+      "area": "integrations",
+      "claim": "An approval reminder goes only where its message went: changing the channel cancels it, and a mail's reminder goes only to those its mail went to, not to someone confirmed since or to those mailed for another pull request.",
+      "tests": [
+        "lib::approval_messages::outbox::a_changed_channel_cancels_the_reminder",
+        "lib::approval_messages::outbox::a_mails_reminder_goes_only_to_those_its_mail_went_to"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-TIMES-4783",
+      "area": "integrations",
+      "claim": "An approval reminder isn't sent before its own delay is over, also when another one is due, nor after the working hours ended while Work IQ was starting: then it goes when the next ones begin, in the channel and by mail. Tested with the Work IQ fake and a test clock.",
+      "tests": [
+        "lib::approval_messages::outbox::a_reminder_takes_no_other_with_it_before_its_own_delay_is_over",
+        "lib::plan::pull_requests::approval_tests::mail::a_reminder_whose_working_hours_end_while_work_iq_starts_goes_the_next_day"
+      ]
+    }
+  ]
+}

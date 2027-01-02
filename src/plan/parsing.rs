@@ -821,6 +821,7 @@ fn sets_message(key: &str) -> bool {
                 | "mail"
                 | "notify"
                 | "remind"
+                | "working-hours"
                 | "person"
                 | "people"
                 | "recipients"

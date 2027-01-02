@@ -6,8 +6,9 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::ask::{self, Confirmed, Preview};
+use super::ask::{self, Confirmed, MailPreview, Preview};
 use super::desk::day_and_time;
+use super::mail::not_mailed;
 use crate::profile::Profile;
 use crate::ui::{approval_ask_in_running_ui, approval_confirm_in_running_ui};
 
@@ -22,23 +23,34 @@ pub struct Said {
 
 /// Shows the message that asks for the approval of the open pull requests `links` name. With
 /// `send`, `agree` is given all of that to ask the owner, and exactly that message is sent once
-/// they agree; an error says that nothing was sent when they don't.
+/// they agree; an error says that nothing was sent when they don't. With `hide_addresses`, what
+/// is shown, in text and in JSON, names the people a mail goes to without their addresses.
 pub async fn run(
     profile: &Profile,
     links: &[String],
     send: bool,
+    hide_addresses: bool,
     agree: &mut dyn FnMut(&str) -> Result<bool>,
 ) -> Result<Said> {
     let running = approval_ask_in_running_ui(profile, links).await?;
     let in_running_ui = running.is_some();
-    let shown = match running {
+    let mut shown = match running {
         Some(shown) => shown,
         None => ask::preview(profile, Vec::new(), links).await?,
     };
+    if hide_addresses {
+        for person in shown.mail.iter_mut().flat_map(|mail| &mut mail.to) {
+            person.address.clear();
+        }
+    }
     let text = describe(&shown);
     let Some(id) = &shown.id else {
+        let why = match shown.pulls.is_empty() {
+            true => "there is no pull request to ask for now",
+            false => "no one can be asked now",
+        };
         return Ok(Said {
-            text: text + "\nNothing was sent: there is no pull request to ask for now.\n",
+            text: format!("{text}\nNothing was sent: {why}.\n"),
             json: json!(shown),
             ok: false,
         });
@@ -69,8 +81,8 @@ pub async fn run(
     })
 }
 
-/// `shown` in lines: what isn't ready, then the message with its channel and whom it asks, and
-/// what to know before it is sent.
+/// `shown` in lines: what isn't ready, then the message with its channel and whom it asks, its
+/// mail, and what to know before it is sent.
 fn describe(shown: &Preview) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !shown.not_ready.is_empty() {
@@ -102,6 +114,13 @@ fn describe(shown: &Preview) -> String {
         ));
         parts.push(format!("{}\n", message.trim_end()));
     }
+    if let Some(why) = &shown.no_post {
+        let why = why.trim_end_matches('.');
+        parts.push(format!("Nothing is posted in the channel: {why}.\n"));
+    }
+    if let Some(mail) = &shown.mail {
+        parts.extend(mailed(mail, &shown.posts_as));
+    }
     let mut know: String = shown.earlier.iter().map(earlier).collect();
     if !know.is_empty() {
         know.insert_str(0, "Asked before:\n");
@@ -113,6 +132,36 @@ fn describe(shown: &Preview) -> String {
         parts.push(know);
     }
     parts.join("\n")
+}
+
+/// The mail of a preview in lines: whom it goes to and who gets none, then its text.
+fn mailed(mail: &MailPreview, sent_as: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut head = match &mail.why_not {
+        Some(why) => format!("No mail is sent: {}.\n", why.trim_end_matches('.')),
+        None => {
+            let pulls: Vec<String> = mail.pulls.iter().map(|pull| format!("#{pull}")).collect();
+            let to = mail.to.iter();
+            let to = to.map(|person| match person.address.as_str() {
+                "" => format!("  {} (address not shown to you)\n", person.name),
+                address => format!("  {} <{address}>\n", person.name),
+            });
+            format!(
+                "One mail as {sent_as} for {}, “{}”, to:\n{}",
+                pulls.join(", "),
+                mail.subject.as_deref().unwrap_or_default(),
+                to.collect::<String>()
+            )
+        }
+    };
+    if !mail.left_out.is_empty() {
+        head += &format!("{}\n", not_mailed(&mail.left_out));
+    }
+    parts.push(head);
+    if let Some(text) = &mail.text {
+        parts.push(format!("{}\n", text.trim_end()));
+    }
+    parts
 }
 
 /// A message that asked before, as [`Preview::earlier`] has it, in a line.
@@ -148,7 +197,8 @@ pub(crate) fn unanswered(why: &str) -> Confirmed {
     Confirmed::Ended(json!({
         "state": "may-have-been-sent",
         "text": format!(
-            "May have been sent: {why}. Look in the channel before asking again."
+            "May have been sent: {why}. Look in the channel and your Sent Items before asking \
+             again."
         ),
         "why": why,
     }))

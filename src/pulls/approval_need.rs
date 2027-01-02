@@ -79,9 +79,23 @@ pub struct ApprovalNeeded {
     /// GitHub links the commit's e-mail to no account. It only leaves someone out of `people`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pusher: Option<String>,
+    /// Who else is said to have pushed it, where its host and its step name others. Also someone
+    /// no owners file names, as another login of theirs may be in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_pushers: Vec<String>,
+    /// Who opened it, when known: their approval never counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     /// Whose approval still counts; empty when the repository names no one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub people: Vec<ApprovalPerson>,
+    /// Who would be among `people`, were they not its author or its last pusher.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own: Vec<ApprovalPerson>,
+    /// Who approved its head already. Also someone no owners file names, as with
+    /// `other_pushers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_by: Vec<String>,
     /// The base branch requires checks, and they passed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_required: bool,
@@ -143,8 +157,12 @@ pub struct ApprovalNeed {
     pub people: Vec<ApprovalPerson>,
     /// Whose approval doesn't count, or is there already.
     pub not: Vec<String>,
+    /// Who of those approved already.
+    pub approved_by: Vec<String>,
     /// Who pushed the head, when known.
     pub pusher: Option<String>,
+    /// Who opened the pull request, when known.
+    pub author: Option<String>,
 }
 
 /// What only a message about the approval needs to know of a pull request (see
@@ -169,6 +187,16 @@ impl ApprovalPerson {
         }
     }
 
+    /// What they are called where others read it: never the address that Azure Repos may name
+    /// them by.
+    pub(crate) fn label(&self) -> &str {
+        let name = self.shown.as_deref().unwrap_or(&self.name);
+        match name.split_once('@') {
+            Some((local, _)) if crate::chat_actions::is_address(name) => local,
+            _ => name,
+        }
+    }
+
     fn bot(&self) -> bool {
         let name = self.name.to_ascii_lowercase();
         !self.team && (name.ends_with("[bot]") || BOTS.contains(&name.as_str()))
@@ -181,19 +209,30 @@ impl ApprovalNeeded {
     pub(crate) fn bounded(self) -> Self {
         let name = |text: String| said(&text, MAX_NAME_CHARS);
         let folders = self.folders.into_iter().take(MAX_LISTED);
-        let people = self.people.into_iter().take(MAX_LISTED);
+        let people = |people: Vec<ApprovalPerson>| {
+            let people = people.into_iter().take(MAX_LISTED);
+            people
+                .map(|person| ApprovalPerson {
+                    name: name(person.name),
+                    shown: person.shown.map(name),
+                    team: person.team,
+                })
+                .collect()
+        };
         let fixes = self.fixes.into_iter().take(MAX_LISTED);
         Self {
             title: said(&self.title, MAX_TITLE_CHARS),
             description: said(&self.description, MAX_DESCRIPTION_CHARS),
             folders: folders.map(name).collect(),
             pusher: self.pusher.map(name),
-            people: people
-                .map(|person| ApprovalPerson {
-                    name: name(person.name),
-                    shown: person.shown.map(name),
-                    team: person.team,
-                })
+            other_pushers: (self.other_pushers.into_iter().take(MAX_LISTED))
+                .map(name)
+                .collect(),
+            author: self.author.map(name),
+            people: people(self.people),
+            own: people(self.own),
+            approved_by: (self.approved_by.into_iter().take(MAX_LISTED))
+                .map(name)
                 .collect(),
             fixes: fixes
                 .map(|issue| FixedIssue {
@@ -236,8 +275,9 @@ impl ApprovalNeeded {
                 .people
                 .iter()
                 .map(|person| message::Person {
-                    name: person.shown.clone().unwrap_or_else(|| person.name.clone()),
+                    name: person.label().to_owned(),
                     user_id: None,
+                    login: None,
                 })
                 .collect(),
             fixes: self
@@ -297,19 +337,39 @@ impl ApprovalNeed {
             &self.people
         };
         let counts = |person: &&ApprovalPerson| {
-            let out = (self.not.iter()).chain(&facts.pusher).chain(&about.pusher);
+            let out = (self.not.iter())
+                .chain(&facts.pusher)
+                .chain(&about.pusher)
+                .chain(&about.other_pushers);
             !person.bot()
                 && !out
                     .into_iter()
                     .any(|n| n.eq_ignore_ascii_case(&person.name))
         };
-        let mut people: Vec<ApprovalPerson> = Vec::new();
-        for person in named.iter().filter(counts) {
-            let known = |p: &ApprovalPerson| p.name.eq_ignore_ascii_case(&person.name);
-            if people.len() < MAX_LISTED && !people.iter().any(known) {
-                people.push(person.clone());
+        let once = |named: &mut dyn Iterator<Item = &ApprovalPerson>| {
+            let mut people: Vec<ApprovalPerson> = Vec::new();
+            for person in named {
+                let known = |p: &ApprovalPerson| p.name.eq_ignore_ascii_case(&person.name);
+                if people.len() < MAX_LISTED && !people.iter().any(known) {
+                    people.push(person.clone());
+                }
+            }
+            people
+        };
+        let people = once(&mut named.iter().filter(counts));
+        let mut pushers: Vec<String> = Vec::new();
+        let named_pushers = [&self.pusher, &facts.pusher, &about.pusher];
+        for name in (named_pushers.into_iter().flatten()).chain(&about.other_pushers) {
+            if !pushers.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                pushers.push(name.clone());
             }
         }
+        let own = |person: &&ApprovalPerson| {
+            let mut whose = pushers.iter().chain(&self.author);
+            !person.bot() && whose.any(|name| name.eq_ignore_ascii_case(&person.name))
+        };
+        let own = once(&mut named.iter().filter(own));
+        let mut pushers = pushers.into_iter();
         let title = facts.title.as_ref().unwrap_or(&about.title).clone();
         let fixes = if facts.fixes.is_empty() {
             &about.fixes
@@ -321,11 +381,12 @@ impl ApprovalNeed {
             approvals: self.approvals,
             folders: self.folders.clone(),
             not_last_pusher: self.not_last_pusher,
-            pusher: (self.pusher.as_ref())
-                .or(facts.pusher.as_ref())
-                .or(about.pusher.as_ref())
-                .cloned(),
+            pusher: pushers.next(),
+            other_pushers: pushers.collect(),
+            author: self.author.clone(),
             people,
+            own,
+            approved_by: self.approved_by.clone(),
             fixes: fixes.clone(),
             size: facts.size.clone(),
             ..about
@@ -365,22 +426,26 @@ pub(crate) fn need(
         policy.last_push && approvals.last_push.as_ref().is_none_or(|p| !p.approved);
     // An approval of an earlier head that still counts adds nothing, unless the last push needs
     // an approval of its own.
-    let approved_already = reviews.reviews.iter().filter(|review| {
-        review.state == "APPROVED"
-            && (review.commit.as_deref() == Some(head)
-                || !not_last_pusher && approvals.approved.contains(&review.login))
-    });
+    let approved_by: Vec<String> = (reviews.reviews.iter())
+        .filter(|review| {
+            review.state == "APPROVED"
+                && (review.commit.as_deref() == Some(head)
+                    || !not_last_pusher && approvals.approved.contains(&review.login))
+        })
+        .map(|review| review.login.clone())
+        .collect();
     Some(ApprovalNeed {
         approvals: (lacking > 0).then_some(lacking),
         folders: uncovered.iter().map(|o| o.pattern.clone()).collect(),
         not_last_pusher,
         people: people_of(uncovered.iter().flat_map(|o| &o.owners)),
-        not: approved_already
-            .map(|review| review.login.clone())
+        not: (approved_by.iter().cloned())
             .chain(reviews.author.clone())
             .chain(pusher.map(str::to_owned))
             .collect(),
+        approved_by,
         pusher: pusher.map(str::to_owned),
+        author: reviews.author.clone(),
     })
 }
 
@@ -975,6 +1040,8 @@ mod tests {
             description: long.clone(),
             folders: vec![long.clone(); 60],
             pusher: Some(long.clone()),
+            other_pushers: vec![long.clone(); 60],
+            approved_by: vec![long.clone(); 60],
             people: vec![person; 60],
             fixes: vec![issue; 60],
             size: Some(ChangeSize {
@@ -989,13 +1056,21 @@ mod tests {
         let chars = |text: &str| text.chars().count();
         assert_eq!(chars(&kept.title), MAX_TITLE_CHARS);
         assert_eq!(chars(&kept.description), MAX_DESCRIPTION_CHARS);
-        let listed = [kept.folders.len(), kept.people.len(), kept.fixes.len()];
-        assert_eq!(listed, [MAX_LISTED; 3]);
+        let listed = [
+            kept.folders.len(),
+            kept.people.len(),
+            kept.fixes.len(),
+            kept.other_pushers.len(),
+            kept.approved_by.len(),
+        ];
+        assert_eq!(listed, [MAX_LISTED; 5]);
         let size = kept.size.unwrap();
         let person = &kept.people[0];
         for name in [
             &kept.folders[0],
             kept.pusher.as_ref().unwrap(),
+            &kept.other_pushers[0],
+            &kept.approved_by[0],
             &person.name,
             person.shown.as_ref().unwrap(),
             kept.fixes[0].repository.as_ref().unwrap(),
