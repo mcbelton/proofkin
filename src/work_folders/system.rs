@@ -40,6 +40,10 @@ impl OsFacts for SystemFacts {
         volume(path)
     }
 
+    fn windows_folder(&self) -> Option<PathBuf> {
+        crate::work_drive::windows_folder()
+    }
+
     fn run(&self, program: &str, args: &[&str]) -> Result<String, ToolError> {
         let out = Command::new(program)
             .args(args)
@@ -128,6 +132,7 @@ fn volume(path: &Path) -> Option<Volume> {
     Some(Volume {
         root: PathBuf::from(text(&stat.f_mntonname)),
         file_system: Some(text(&stat.f_fstypename)),
+        id: None,
     })
 }
 
@@ -148,6 +153,7 @@ mod windows {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetVolumePathNameW(path: *const u16, volume: *mut u16, length: u32) -> i32;
+        fn GetVolumeNameForVolumeMountPointW(root: *const u16, name: *mut u16, length: u32) -> i32;
         fn GetVolumeInformationW(
             root: *const u16,
             name: *mut u16,
@@ -198,9 +204,16 @@ mod windows {
                 file_system.len() as u32,
             )
         } != 0;
+        let mut id = [0u16; 64];
+        // SAFETY: root is as above, and ends with a backslash; id is writable for the length
+        // given.
+        let named = unsafe {
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), id.as_mut_ptr(), id.len() as u32)
+        } != 0;
         Some(Volume {
             root: plain(&PathBuf::from(until_nul(&root))),
             file_system: known.then(|| until_nul(&file_system)),
+            id: named.then(|| until_nul(&id)),
         })
     }
 

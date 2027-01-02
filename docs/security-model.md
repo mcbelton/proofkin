@@ -1441,33 +1441,56 @@ The rest follows these rules:
   numbered characters (`$'\x2e\x2e/y'`) counts as the word it gives. A variable at a word's start
   that the command doesn't surely set before it, in the same shell, may be empty, so
   `$x/etc/passwd` counts as `/etc/passwd` too. An assignment that comes later, may be skipped
-  (`a && x=build; ...`), is in a branch, loop or subshell that has ended, or is only in a text
-  or a comment doesn't count; one from a command (`x=$(mktemp -d); ...`) does. In a POSIX shell
+  (`a && x=build; ...`, also after a `cd`, which may fail), is in a branch, loop or subshell that
+  has ended, or is only in a text or a comment doesn't count, unless every branch has one (`if a; then x=b; else x=c; fi`, a
+  `case` with `*)`, a `switch` with `default` on a quoted text, a number or an environment variable,
+  as one on an empty list runs no branch) or a test says that the variable has none
+  (`[ -n "$x" ] || x=build`). A loop's variable and a parameter with a default have a value too,
+  and so does a variable set from a command in a plain assignment (`x=$(git rev-parse HEAD)`), the
+  task's temp folder (`d=$TMPDIR`) or another variable that has one, up to 50 of them in a row. In a
+  branch, after a test or from another variable, a command's output may be nothing, except
+  `$(mktemp -d)` and `$(pwd)`. In PowerShell no variable surely has a value in a command that clears
+  or removes one (`Clear-Variable`, `Remove-Variable`, `clv`, `rv`, `variable:x`). An argument of the
+  shell's may be nothing: after `d="$1"`, only `mkdir $d/bin` runs, which makes a folder and reads
+  nothing. Any other command with `$d/etc` (`ls`, `cp`, `cd`) doesn't, and nothing with
+  `$d/etc/passwd` or `$d/*` does. Nor does a part of another variable (`${x%/*}`, `$args[0]`)
+  surely give a value there.
+  Where the command gives a variable a plain text once (`$ui='ui'`), a `..` after it counts from
+  that text (`$ui\..\tools\check.js`). In a POSIX shell
   `$PWD` is set unless the command unsets it, and `$pwd` is a variable like any other. A
   file URL (`file:///etc/passwd`, `file:/etc/%70asswd`) counts as the path it names.
 - **A relative path counts from the folder the command is in.** After `cd`, `Push-Location` or
-  `Set-Location` to a plain folder of the workspace, `..` counts from there. A POSIX shell has
+  `Set-Location` to a plain folder of the workspace, `..` counts from there, also after an `&&`
+  (`cd ui && npm run build && cd ..`), unless a later command may run without it
+  (`x && cd ui; y`). The workspace's full path may go through a link above it, such as macOS's
+  `/tmp`. A POSIX shell has
   only `cd`, `pushd` and `popd`, in lowercase, and its commands follow a link before a `..`
   after it, so `link/../x` must stay in the workspace both by its text and that way. Where Proofkin
   can't follow the command, the path counts from the workspace's root and from each folder
   the command names, and must stay in the workspace from all of them. So it does after a
-  command that may have moved the folder first (`mv ui u2; cd ui`) or changed what `cd` does
+  command that may have moved the folder first (`mv ui u2; cd ui`, a build script, `cargo test` and
+  cargo's other builds, which run the project's code) or changed what `cd` does
   (an alias, a function, `CDPATH`), and for one that may move or remove the folder it went into
   (`cd ui; mv ../ui ../../u2`; `cd ui; rm -rf dist` can't). A .NET method such as
   `[IO.File]::ReadAllText(...)` doesn't follow a `cd`, nor does what a cast makes
   (`[IO.StreamReader]'x'`, `([xml]'<a/>').Load('x')`), so the workspace's root counts for a
   command that uses one, too, unless its type takes no path (`[int]`).
 - **A name right under a root is refused if a name there starts with it**, as an argument:
-  the shell may put the rest after it (`'C:\Us' + 'ers\x'`).
+  the shell may put the rest after it (`'C:\Us' + 'ers\x'`, `'\U' + 'sers\x'`). A single letter
+  that a regex or a line end has after its `\` (`\d`, `\n`) is none. Quoted texts that PowerShell
+  joins with `+` count as the one path they make (`'\W' + 'indows\x'`).
 - **A command that names too many places is refused**: Proofkin looks each place up once, and
-  at most 10,000 of them.
+  at most 10,000 of them. A script's plain words that start with no name in the command's folders
+  need no look of their own.
 - **`$env:TEMP`, `$env:TMP`, `%TEMP%`, `%TMP%` and `$TMPDIR` are the task's own temp folder**,
   `.proofkin-tmp` in the workspace, unless the command may set the variable itself. `$tmp`, or
   `$TEMP` in PowerShell, is a variable like any other. In a Copilot command, a value that names
   another environment variable (`$env:TEMP=$env:ProgramData`) is judged by what that one holds.
 - **The words of a script aren't arguments.** In a here-string or here-document handed to
   Python or Node, and in a quoted string of several words, a `..` that leads out follows the
-  first rule, and a `/` between two values is a division. A quoted string that is one path with
+  first rule, and a `/` between two values is a division. Nor is a quoted `/` a path that the
+  script splits, joins, replaces or compares by (`s.split('/')`), while `os.listdir('/')` is
+  refused. A quoted string that is one path with
   a blank in it (`"../a/my file.txt"`) is an argument. Text handed to a shell (`iex`, `cmd /c`,
   `bash`, `powershell -Command`) is read as commands.
 - **Text that a command only puts in a file or prints isn't its words**, such as what
@@ -1481,7 +1504,14 @@ The rest follows these rules:
   and other options of those commands are still checked, and so is a pattern that a variable
   or a splat may turn into a file.
 - **A lone `\` is the drive's root**, and refused, but not in a script, nor in quotes where it
-  escapes a `|`, `(`, `)`, `{` or `}` (#4456) and no shell runs the text.
+  escapes a `|`, `(`, `)`, `{` or `}` (#4456) and no shell runs the text. Nor where a PowerShell
+  expression takes a text apart by it (`$x -replace '\\','/'`, `$x.Split('\')`,
+  `$x.Replace($root + '\', '')`), which a command's argument isn't (`rg x -replace '\'`). In a
+  POSIX shell, `/` and `///` are the root, but for what `echo` or `printf` only prints
+  (`echo '///'`).
+- **A quoted `..` that PowerShell only shows isn't a path**: one that is a whole statement, at the
+  command's top or in a `ForEach-Object` block (`1 | % { $_; '..' }`), unless a pipe, a variable, a
+  file or a value in parentheses may hand it to a command (`1 | % { '..' } | ls`).
 - **A URL is refused only where the sandbox isn't known to keep the network off.** Elsewhere
   the command runs, and gets the sandbox's own error.
 

@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "WORK-DRIVE-MCP-CAUSES-5056",
+      "area": "setup",
+      "claim": "While Node.js is gone with a work drive that isn't mounted, proofkin doctor leaves out of the built-in MCP servers' lines only what its absence causes: it keeps the Azure sign-in and a Dev Box server's own error, such as an invalid package version (issue #5056).",
+      "tests": [
+        "lib::setup::doctor_keeps_a_dev_box_servers_own_error_while_node_is_on_the_missing_drive"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-MISSING-SEVERAL-5056",
+      "area": "setup",
+      "claim": "When the work folder and the toolchain caches are on several drives that aren't mounted, proofkin doctor's one line names them all, the work folder's first, and it leaves out the advice to install the tools that any of them explains (issue #5056).",
+      "tests": [
+        "lib::work_drive::missing::each_missing_drive_explains_its_tools_though_the_work_folders_is_named_first"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-MOUNT-UNTRIED-5056",
+      "area": "setup",
+      "claim": "The setup's try of the mount task finds out whether the disk image is attached by any letter, not only the configured one, and detaches it once it locked the volume of the letter it has. It says SYSTEM mounted the drive only when the image was detached before the task ran; for one that stayed attached, such as one in use or without a letter, or when Windows doesn't say, it says SYSTEM's own mount is untried (issue #5056).",
+      "tests": [
+        "lib::work_drive::mount_task::the_disk_image_is_read_with_its_data_partitions_letter",
+        "lib::work_drive::mount_task::the_try_of_the_task_detaches_the_image_by_its_own_letter_or_says_it_is_untried"
+      ]
+    }
+  ]
+}

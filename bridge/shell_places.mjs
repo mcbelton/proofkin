@@ -10,7 +10,8 @@ import { lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { basename, dirname, join, parse, sep } from "node:path";
 import { PROFILES_DIR, REPOSITORY_DIR, TEMP_DIR, inProfile, namesFrom, real, sensitive, within } from "./paths.mjs";
 import {
-  bareChanges, displacing, likelyRegexes, plainCommands, quotedArguments, quotedPaths, rangeOperator, CURLY_QUOTES,
+  bareChanges, displacing, likelyRegexes, madeFolders, past, plainCommands, printed, quotedArguments, quotedPaths,
+  quotedStrings, rangeOperator, shown, CURLY_QUOTES, DEFINES, OPERATORS,
 } from "./shell_patterns.mjs";
 import { commandWords, leadsIntoProfiles, namesProfiles, wildcardMatches } from "./shell_words.mjs";
 import { CHANGERS, inTemp, keepsFolders, prints } from "./shell_writes.mjs";
@@ -55,6 +56,8 @@ const MOST_FOLDERS = 64;
 const MOST_LISTS = 256;
 // How many places one command may have looked up: a script's words may each count from many folders.
 const MOST_LOOKUPS = 10_000;
+// How many variables may take their value from one another before the last may have none.
+const MOST_VARIABLES = 50;
 const TOO_MANY = "this command names too many places for Proofkin to look each one up: write a long "
   + "text with your file tools, or split the command";
 
@@ -72,6 +75,52 @@ const NO_PATHS = [
   "version", "guid", "regex", "array", "hashtable", "ordered", "object", "psobject", "pscustomobject",
   "void",
 ];
+
+// The variables that a shell sets itself, or lets no command set, in lowercase.
+const AUTOMATIC = [
+  "_", "args", "error", "event", "executioncontext", "false", "foreach", "home", "host", "input", "lineno",
+  "matches", "myinvocation", "null", "oldpwd", "optarg", "pid", "ppid", "profile", "pshome", "pwd", "random",
+  "reply", "seconds", "shellid", "switch", "this", "true", "uid", "euid",
+];
+// The methods of a PowerShell text that only search, split or trim it by their first operand, or replace that.
+const TEXT_METHODS = [
+  "contains", "endswith", "indexof", "lastindexof", "replace", "split", "startswith", "trim", "trimend",
+  "trimstart",
+];
+// What a script has before the quote of a slash that it works with, or after it (see `separates`).
+const SCRIPT_METHODS = [
+  "split", "rsplit", "partition", "rpartition", "strip", "lstrip", "rstrip", "count", "find", "rfind", "index",
+  "rindex", "startswith", "endswith", "startsWith", "endsWith", "indexOf", "lastIndexOf", "includes",
+].join("|");
+const SEPARATES = new RegExp(`(?:\\.(?:${SCRIPT_METHODS})\\(\\s*|\\.(?:replace|replaceAll)\\([^()\\n]*,\\s*`
+  + "|[=!]=\\s*|\\bsep\\s*=\\s*)$");
+const ADDED = /[0-9A-Za-z_)\]]\s*\+\s*$/;
+const REPLACED = /\.(?:replace|replaceAll)\(\s*$/;
+const JOINED = /\.join\(\s*$/;
+const AFTER_SEPARATOR = /^(?:[ \t]*[=!]=|[ \t]+(?:not[ \t]+)?in\b|\.join\()/;
+// What moves a file or puts a path together, and a text or a list that is written out there:
+// `'a'.replace('a', '/')`, `['', 'etc'].join('/')`.
+const PUTS_PATHS = new RegExp("(?:(?:\\bos|['\"])\\.replace(?:all)?\\([^()\\n]*|(?:path|posix|win32|file)\\.join\\(\\s*"
+  + "|\\[\\s*(?:''|\"\")\\s*,[^\\[\\]\\n]*\\]\\s*\\.join\\(\\s*)$", "i");
+const JOINS_ROOT = /^\.join\(\s*[[(]*\s*(?:''|"")\s*,/;
+// What may change any variable, as `literalValue` doesn't read it: code from elsewhere, and in PowerShell a
+// function's own ones.
+const CHANGES = /\b(?:eval|source|trap|alias|IFS)\b|(?:^|[;\n&|({])\s*\.\s/;
+const PS_CHANGES = new RegExp("\\b(?:param|function|filter|import-module|ipmo)\\b|variable|\\[ref\\]|<#|--%"
+  + "|(?:^|[;\\n&|({])\\s*\\.\\s", "i");
+// A line that goes on in the next one, which may part a name from what sets it, or cut it in two.
+const CONTINUED = /\\\r?\n/;
+const PS_CONTINUED = /`\r?\n/;
+// Where a POSIX shell may read arithmetic, which sets variables in ways of its own (`(( x = 0 ))`, `$[x++]`,
+// `${a[x++]}`, `[[ x++ -eq 0 ]]`).
+const ARITHMETIC = /\(\(|\$\[|\[\[|\$\{|\w\[/;
+// The commands that set the variables they are given by name, and PowerShell's.
+const SETTERS = "for|select|read|mapfile|readarray|unset|declare|typeset|local|readonly|let|getopts|coproc|printf|wait";
+const PS_SETTERS = "sv|nv|gv|clv|rv|si|set";
+// A text that a command gives a variable as it is written, and that no shell changes.
+const VALUE = /^(?:'([0-9A-Za-z_./-]+)'|"([0-9A-Za-z_./-]+)"|([0-9A-Za-z_./-]+))[ \t]*(?:[;\n]|&&|$)/;
+const PS_VALUE = new RegExp(["'", '"'].map((quote) => `^[ \\t]*${quote}((?:[A-Za-z]:)?[0-9A-Za-z_./\\\\ -]+)${quote}`
+  + "[ \\t]*(?:[;\\r\\n]|&&|$)").join("|"));
 
 // A variable or a command of its own in a name, as PowerShell and a POSIX shell write one.
 const VARIABLE = /\$[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}?$^@*#!{(-]/u;
@@ -245,7 +294,13 @@ const entries = (dir) => looked(() => readdirSync(dir), []);
  * places that names with wildcards lead to and the names in each folder; and how many were looked up.
  */
 const newLookups = () => (
-  { count: 0, walks: new Map(), resolved: new Map(), matches: new Map(), lists: new Map(), below: new Map() });
+  { count: 0, walks: new Map(), resolved: new Map(), matches: new Map(), lists: new Map(), below: new Map(), entries: new Map() });
+
+/**
+ * What is known of the variables a command names, each asked once: where each has a value (`scans`), whether it
+ * may have none (`empty`, asked `depth` deep now), and the text that each has (`literal`).
+ */
+const newVariables = () => ({ scans: new Map(), empty: new Map(), literal: new Map(), depth: 0 });
 
 /** The letters of this machine's drives, in capitals, or null if Windows doesn't say. */
 function drives() {
@@ -295,267 +350,713 @@ function divides(text, { start, end }) {
 }
 
 /**
- * Whether the shell command `text` may give the variable `name` (`x`, `env:x`) no value: it unsets it,
- * or sets it to an empty text or another variable's (`x=`, `$x = $y`).
+ * Whether `name`, what a `\` has after it and before `next`, is an escape and not the start of a folder's name
+ * (`'\U' + 'sers'`): one character that is no letter (`\.`, `\$`, `\0`), or a letter that a regex (`\b`, `\d`,
+ * `\p{L}`, `\k<name>`) or a text (`\n`, `\t`) has there.
  */
-function emptied(text, name, ps) {
+function escapes(name, next) {
+  if ([...name].length !== 1) return false;
+  return !/\p{Alphabetic}/u.test(name)
+    || "bBdDsSwWAzZGnrtfvae".includes(name)
+    || ("pPkux".includes(name) && (next === "{" || next === "<"));
+}
+
+/**
+ * Whether `word` is two or more slashes of one kind and nothing else, by which PowerShell finds nothing:
+ * `\\` and `//`, but not `\` or `\/`, the drive's root.
+ */
+const namesNothing = (word) => /^(?:\/{2,}|\\{2,})$/.test(word);
+
+/**
+ * Where the value or the word that ends at `end` of the PowerShell command `text` starts, its type, indexes
+ * and methods with it: `$x.Trim()`, `[string]$x`, `(gc a.txt).Length`.
+ */
+function valueFrom(text, end) {
+  const opens = { ")": "(", "]": "[", "}": "{", "'": "'", '"': '"' };
+  let at = end;
+  while (at > 0) {
+    const last = text[at - 1];
+    if (/[A-Za-z0-9_.:$@\-\u0080-\uffff]/.test(last)) {
+      at -= 1;
+      continue;
+    }
+    const open = opens[last];
+    if (open === undefined) break;
+    let inner = 0;
+    let opened = at - 2;
+    while (opened >= 0 && (text[opened] !== open || inner > 0)) {
+      if (text[opened] === last) inner += 1;
+      else if (text[opened] === open) inner -= 1;
+      opened -= 1;
+    }
+    if (opened < 0) break;
+    at = opened;
+  }
+  return at;
+}
+
+/**
+ * Whether PowerShell reads the value that ends at `end` of `text` in an expression, and not as an argument of
+ * a command: `$y = $x -replace ...`, but not `rg $x -replace ...`.
+ */
+function inExpression(text, end) {
+  let read = false;
+  let to = end;
+  for (;;) {
+    while (to > 0 && " \t".includes(text[to - 1])) to -= 1;
+    const last = text[to - 1];
+    if (last === undefined || ";\n\r{(|".includes(last)) return read;
+    if (last === "&") return read && text[to - 2] === "&";
+    if (last === "," || last === "+" || last === "=") {
+      to -= 1;
+      while (last === "=" && to > 0 && "+-*/%?".includes(text[to - 1])) to -= 1;
+      continue;
+    }
+    const from = valueFrom(text, to);
+    const word = text.slice(from, to);
+    const operator = read && /^-[A-Za-z]+$/.test(word);
+    if (!operator && !/^(?:[$'"([@]|[0-9]+$)/.test(word)) return read && /^(?:return|in)$/i.test(word);
+    read = true;
+    to = from;
+  }
+}
+
+/**
+ * Whether the quoted `\` or `\\` at `span` in the PowerShell command `text` is what another text is only
+ * searched, split or trimmed by, or has replaced: `$x -replace '\\', '/'`, `$x.Split('\')`. Not where a command
+ * takes it: `rg x -replace '\'` and `ls a.Split('\')` look in the drive's root. What a method takes may have
+ * other values before it (`$x.Replace($root + '\', '')`), and an operator's text may be escaped
+ * (`$x -replace [regex]::Escape('\')`).
+ */
+function takesApart(text, { start, end }) {
+  const quote = text[start - 1];
+  if (!["'", '"'].includes(quote) || text[end] !== quote) return false;
+  const blanksFrom = (to) => {
+    let from = to;
+    while (from > 0 && " \t".includes(text[from - 1])) from -= 1;
+    return from;
+  };
+  // Where the name that ends at `to` starts, with the `.`, `-` or `:` before it.
+  const nameFrom = (to) => {
+    let from = to;
+    while (from > 0 && /[A-Za-z0-9]/.test(text[from - 1])) from -= 1;
+    return from - 1;
+  };
+  const operates = (to) => {
+    const from = nameFrom(to);
+    return from >= 0 && OPERATORS.includes(text.slice(from, to).toLowerCase()) && inExpression(text, from);
+  };
+  let to = blanksFrom(start - 1);
+  const added = text[to - 1] === "+";
+  while (text[to - 1] === "+") {
+    const value = blanksFrom(to - 1);
+    const from = valueFrom(text, value);
+    if (from === value || !"$'\"([".includes(text[from])) return false;
+    to = blanksFrom(from);
+  }
+  if (text[to - 1] !== "(") return !added && operates(to);
+  to -= 1;
+  const from = nameFrom(to);
+  if (from < 0) return false;
+  const name = text.slice(from, to).toLowerCase();
+  const regex = "[regex]::escape";
+  if (text.slice(Math.max(0, to - regex.length), to).toLowerCase() === regex) return operates(blanksFrom(to - regex.length));
+  // Among a command's arguments, only a variable and what is in parentheses have methods.
+  return name[0] === "." && TEXT_METHODS.includes(name.slice(1))
+    && (/^[$(@]/.test(text.slice(valueFrom(text, from), from)) || inExpression(text, from));
+}
+
+/**
+ * Whether the quoted slashes at `span` of a script `text` are a text it works with, not a path: what a method
+ * splits, joins or replaces by or looks for (`s.split('/')`, `'/'.join(names)`, `s.replace('/', '-')`), what a
+ * value is compared with or looked for in (`c == '/'`, `'/' in s`), or what comes after another text
+ * (`a + '/' + b`). Not what another function takes, which may list the root (`os.listdir('/')`,
+ * `os.path.join('/', 'etc')`), nor what may start a path: a text before a name (`'/' + name`,
+ * `a + '/' + 'etc'`), or one joined after an empty one (`'/'.join(['', 'etc'])`).
+ */
+function separates(text, { start, end }) {
+  const quote = text[start - 1];
+  if (!["'", '"'].includes(quote) || text[end] !== quote) return false;
+  const line = text.lastIndexOf("\n", start - 1) + 1;
+  const before = text.slice(Math.max(line, start - 201), start - 1);
+  const after = text.slice(end + 1, end + 201);
+  const next = after.replace(/^[ \t]+/, "");
+  if (PUTS_PATHS.test(before) || JOINS_ROOT.test(after)) return false;
+  return SEPARATES.test(before)
+    || (ADDED.test(before) && !/^\+[ \t]*['"]/.test(next))
+    || (REPLACED.test(before) && next.startsWith(","))
+    || (JOINED.test(before) && next.startsWith(")"))
+    || AFTER_SEPARATOR.test(after);
+}
+
+/** Whether arithmetic in the POSIX shell command `text` may set the variable `name`: `(( x = 0 ))`, `$((x++))`. */
+function calculates(text, name) {
+  const sets = `(?:^|[^\\w$])${name}(?:\\[[^\\]]*\\])?(?:\\s*(?:\\+\\+|--|(?:[-+*/%&^|]|<<|>>)=)|\\s+=(?:[^=]|$))`;
+  return ARITHMETIC.test(text) && new RegExp(`${sets}|(?:\\+\\+|--)\\s*${name}\\b`).test(text);
+}
+
+/**
+ * The text that the shell command `text` gives the variable `name`, if it does so once, as it is written
+ * there, and nothing else in the command may change it. Null if not. Whether that runs before a word is for
+ * `Scan`.
+ */
+function literalValue(text, name, ps) {
+  if ((ps ? PS_CHANGES : CHANGES).test(text) || CURLY_QUOTES.test(text)) return null;
+  if ((ps ? PS_CONTINUED : CONTINUED).test(text) || (!ps && calculates(text, name))) return null;
+  const sets = ps
+    // Also as one of several (`$x, $y = ...`), in a scope (`$script:x = ...`), by a loop (`$x in`, `$x++`),
+    // and by a command that names it (`sv x ..`, `-OutVariable +x`).
+    ? [
+      `(?:--|\\+\\+)\\$\\{?${name}\\b`,
+      `\\$\\{?(?:\\w+:)?${name}\\}?[\\s)\\]]*(?:[-+*/%?]*=|,|--|\\+\\+|in\\b)`,
+      `\\b(?:${PS_SETTERS})\\b[^;\\n]*[^\\w$]${name}\\b`,
+      `-\\w*v\\w*[ \\t:]+['"]?\\+?${name}\\b`,
+    ]
+    // Also where it has no value (`${x:=...}`), and by a command that names it (`read x`).
+    : [
+      `\\$\\{${name}:?=`,
+      `\\b${name}(?:\\[[^\\]]*\\])?\\+?=`,
+      `\\b(?:${SETTERS})\\b[^;\\n]*[^\\w$]${name}\\b`,
+    ];
+  const found = [...text.matchAll(new RegExp(sets.join("|"), ps ? "gi" : "g"))];
+  if (found.length !== 1) return null;
+  const [{ 0: only, index }] = found;
+  // A type before it may make another value of the text: `[int]$x = '007'`.
+  const before = text.slice(0, index).trimEnd();
+  const typed = before.endsWith("]") && !before.toLowerCase().endsWith("[string]");
+  const plain = ps ? new RegExp(`^\\$${name}[ \\t]*=$`, "i") : new RegExp(`^${name}=$`);
+  if (typed || !plain.test(only)) return null;
+  const value = (ps ? PS_VALUE : VALUE).exec(text.slice(index + only.length));
+  return value?.slice(1).find((it) => it !== undefined) ?? null;
+}
+
+// The parts of a variable's value that are another's, and those that are all of one's, the text it gets where
+// that has none (`${y:-build}`), or a number.
+const PARTS = /\$\{[^{}]*\}|\$[@*!-]|\$[\w:]+(?:\.\w+|\[[^\]]*\])*/g;
+const WHOLE = /^\$(?:[\w:]+|\{\w+\}|\{\w+:[-=?][^$]+\}|\{#\w+\})$/;
+// What clears or removes a variable of PowerShell's, which it may name by a pattern (`clv *`).
+const CLEARS = /\b(?:(?:clear|remove)-variable|clv|rv)\b|(?:^|[^\w${])(?:variable|(env)):/gi;
+// A command that surely prints something, as a variable's value.
+const SURELY_PRINTS = /^"?(?:\$\(|`)(?:mktemp(?:[ \t]+-d)?|pwd(?:[ \t]+-P)?)[)`]/;
+
+/**
+ * The start of a variable's `value`, at `at` in the shell command `text`, up to what a command prints there,
+ * which may be nothing: `$(x)`, or PowerShell's `gc x`. All of it where that is surely something, as a new temp
+ * folder is.
+ */
+function beforeOutput(text, at, value, ps) {
+  if (ps) return /^['"$0-9]/.test(value) ? value.split("(")[0].replace(/\$+$/, "") : "";
+  const end = value.search(/\$\(|`/);
+  if (end === -1) return value;
+  if (SURELY_PRINTS.test(text.slice(at)) && !DEFINES.test(text) && !TEMP_SET.test(text)) return value;
+  // Where it is another's default: `${x:-$(y)}`.
+  return value.slice(0, end).replace(/\$\{[^}]*$/, "");
+}
+
+/**
+ * Whether the shell command `text` may give the variable `name` (`x`, `env:x`) no value: it unsets it, or sets
+ * it to an empty text or to that of other variables (`x=`, `$x = $y`), none of which has one there as
+ * `has(variable, at)` says. `strict`: also to a part of another's that may be empty (`${y%/*}`, `$@`, `$y.z`,
+ * `$args[0]`), or to what a command prints (see `beforeOutput`).
+ */
+function emptied(text, name, ps, strict, has) {
+  const environment = name.toLowerCase().startsWith("env:");
+  if (ps && [...text.matchAll(CLEARS)].some((it) => environment || it[1] === undefined)) return true;
   const flags = ps ? "gi" : "g";
   // What names the working folder's variable beside a `read` rarely sets it: `read x < $PWD/y`.
   const unsets = name === "PWD" ? "unset(?:[ \\t]+-?\\w+)*[ \\t]+" : "(?:unset|read)\\b[^;\\n]*\\b";
   if (new RegExp(`\\b${unsets}${name}\\b`, flags).test(text)) return true;
-  const sets = new RegExp(ps ? `\\$${name}[ \\t]*=[ \\t]*([^\\s;|&]*)` : `(?:^|[^\\w$])${name}=([^\\s;|&]*)`, flags);
-  const values = [...text.matchAll(sets)].map((m) => m[1]);
-  return values.some((value) => (
-    value.replace(/['"]/g, "").replace(/\$(?:PWD\b|\{PWD\})/g, "/").replace(/\$[\w:]+|\$\{\w+\}/g, "") === ""));
+  // What a command that is given the variable's name sets it to may be empty.
+  const gives = ps
+    ? `\\b(?:set-variable|new-variable|sv|nv|set)[ \\t](?:[^;\\n]*[^\\w\${])?${name}\\b`
+      + `|-(?:(?:out|error|warning|information|pipeline|session)v\\w*|[oewip]v)[ \\t:]+['"]?\\+?${name}\\b`
+    : `\\bprintf[ \\t]+-v[ \\t]*['"]?${name}\\b|\\b(?:mapfile|readarray)\\b[^;\\n]*[^\\w\${]${name}\\b`;
+  if (new RegExp(gives, flags).test(text)) return true;
+  // Not with what closes the block or the list that it is in: `param($x = $y)`.
+  const sets = new RegExp(ps
+    ? `\\$${name}[ \\t]*=[ \\t]*((?:\\$\\{\\w+\\}|[^\\s;|&),}])*)`
+    : `(?:^|[^\\w$])${name}=([^\\s;|&)]*)`, flags);
+  const variables = /\$([\w:]+)|\$\{(\w+)\}/g;
+  return [...text.matchAll(sets)].some((m) => {
+    const at = m.index + m[0].length - m[1].length;
+    const sure = strict ? beforeOutput(text, at, m[1], ps) : m[1];
+    let value = sure.replace(/['"]/g, "").replace(/\$(?:PWD\b|\{PWD\})/g, "/");
+    if (strict) value = value.replace(PARTS, (part) => (WHOLE.test(part) ? part : ""));
+    return value.replace(variables, "") === ""
+      && ![...value.matchAll(variables)].some((it) => has(it[1] ?? it[2], at));
+  });
 }
 
 /**
- * Where what a shell reads as one piece, opened at `at` in `text`, ends: past the quote or the
- * parenthesis or brace that closes it, also where it holds others (`"$(x "y")"`).
+ * Whether the POSIX shell command `text` may change the shell's arguments (`$1`), and so leave one without a
+ * value: `shift`, `set --`, but not `set -e`.
  */
-function past(text, at, ps) {
-  const open = [];
-  for (let i = at; i < text.length; i += 1) {
-    const c = text[i];
-    const inside = open.at(-1);
-    if (inside !== undefined && c === inside.at(-1)) {
-      open.pop();
-      if (open.length === 0) return i + 1;
-    } else if (inside === "'") {
-      continue;
-    } else if (c === (ps ? "`" : "\\")) {
-      i += 1;
-    } else if (inside === '"') {
-      if (c === "(" && text[i - 1] === "$") open.push(")");
-      else if (c === "`") open.push("`");
-    } else if (inside !== "$'") {
-      // A POSIX shell reads escapes in `$'...'`.
-      if (c === "'") open.push(!ps && text[i - 1] === "$" ? "$'" : "'");
-      else if (c === '"' || c === "`") open.push(c);
-      else if (c === "(") open.push(")");
-      else if (c === "{") open.push("}");
-    }
-  }
-  return text.length;
-}
+const givesArguments = (text) => /\bshift\b|\bset[ \t]+(?:[^-+\s]|[^;&|\n]*--(?:[\s;&|]|$))/.test(text);
 
 // What closes each of a POSIX shell's compound commands.
 const CLOSERS = { if: "fi", while: "done", until: "done", for: "done", select: "done", case: "esac" };
 // The commands that set the variables they are given.
 const DECLARERS = ["export", "local", "declare", "readonly", "typeset"];
-// A block's list of commands so far: whether one that surely ran sets the variable (`ran`), or one
-// that did if the next one runs (`chained`), and whether what comes may be skipped, also after a
-// command that ran (`either`).
-const NEW_LIST = { ran: false, chained: false, skipped: false, either: false };
-// A statement so far: whether it has begun, has only assignments (`plain`), is one of DECLARERS, sets
-// the variable, takes a pipe or has a redirection's target next, and the kind of word it is in.
+// A block's list of commands so far: whether one that surely ran sets the variable (`ran`), or one that did
+// if the next one runs (`chained`), whether what comes may be skipped, also after a command that ran
+// (`either`), and whether the next command is skipped only where the variable has a value (`tested`:
+// `[ -n "$x" ] ||`).
+const NEW_LIST = { ran: false, chained: false, skipped: false, either: false, tested: false };
+// The branches of an `if`, a `case` or a `switch` so far: whether each of them gives the variable a value
+// (`all`), whether one of them surely runs (`other`: `else`, `*)` or `default`), and whether one of a `case`
+// has begun that no `;;` has ended (`open`).
+const NEW_BRANCHES = { all: true, other: false, open: false };
+// A statement so far: whether it has begun, has more than assignments (`runs`), is one of DECLARERS, sets the
+// variable, or has a compound command that does whichever branch runs (`given`), takes a pipe, or has a
+// redirection's target next, and the kind of word it is in: an assignment's value, the variable's "own" or
+// another's, or a "plain" one. In PowerShell, the branches of an `if` in it, and where what follows its last
+// block starts (`after`).
 const NEW_STATEMENT = {
-  begun: false, plain: true, declares: false, sets: false, piped: false, target: false, word: null,
+  begun: false, runs: false, declares: false, sets: false, given: false, piped: false, target: false,
+  word: null, branches: null, after: 0,
 };
+// `[ -n "$x" ]` and the like. Without its quotes that holds where the variable has no value.
+const TEST = /^(\[\[?|test)[ \t]+-([nz])[ \t]+("?)\$(?:(\w+)|\{(\w+)(?::?-)?\})("?)(?:[ \t]+\]\]?)?$/;
+// `for x in a b`, and `for ((x=0; x<3; x++))`, whose variable always has a number.
+const LOOP = /(?:for|select)[ \t]+(?:(\w+)\s+in\b|\(\([ \t]*(\w+)[ \t]*=[ \t]*[0-9][^()\n]*\)\))/y;
+// PowerShell's `foreach ($x in ...)` and `for ($x=0; ...)`, from the parenthesis on.
+const COUNTER = /\(\s*\$([\w:]+)\s*(in\b|=\s*[0-9])/iy;
+// What leaves PowerShell's `switch` before the end of its branch.
+const LEAVES = /(?:break|continue)\b/iy;
+// PowerShell's `switch` on what is surely one value.
+const SWITCH = new RegExp("^switch\\s*(?:-(?:regex|wildcard|exact|casesensitive)\\s+)*"
+  + "\\(\\s*(?:'[^']*'|\"[^\"`]*\"|[0-9]+|\\$env:\\w+)\\s*\\)$", "i");
 
 /**
- * Whether the shell command `text` surely gives the variable `name` a value before `at`, and in the same
- * shell: by an assignment that nothing skips and no block holds that ends before `at` (`x=build; `,
- * `a && x=build && `), or as the variable of the loop that `at` is in. False where this may read `text`
- * otherwise than its shell. `bodies`: its here-strings and here-documents; `runsText`: whether a shell
- * may run its quoted text, where it then knows only what is set there.
+ * Where a shell command gives the variable `name` a value, read from `first` up to `i`. `command`: its
+ * `text`, whether the shell is PowerShell (`ps`), whether a shell may run its quoted text (`runsText`), its
+ * here-strings and here-documents (`bodies`), and where the first thing in PowerShell ends after which no quote
+ * is sure (`unsure`). `plain`: whether only a plain assignment counts and the variable of a loop over words, and
+ * not what the branches of an `if` and the like, a test, a parameter's default or a counter give it.
  */
-function assigned(text, name, ps, at, bodies, runsText) {
-  if (ps && (CURLY_QUOTES.test(text.slice(0, at)) || text.slice(0, at).includes("--%"))) return false;
-  const block = (closer, set, from) => (
-    { closer, from, entry: set, sure: set, loops: false, ...NEW_LIST, ...NEW_STATEMENT });
-  const blocks = [block(null, false, 0)];
-  let here = blocks[0];
-  let i = 0;
-  // Whether the lines after this one are a here-document's.
-  let awaits = false;
-  const set = () => here.sure || here.ran || here.chained
-    // `x=build y=$x/z`, but not `x=build cat $x/z`.
-    || (here.sets && here.plain && !here.declares && here.word === "value");
-  const push = (closer, loops = false) => {
-    here = block(closer, set() || loops, i);
-    blocks.push(here);
-  };
-  const pop = () => {
-    blocks.pop();
-    here = blocks.at(-1);
-  };
-  const branch = () => Object.assign(here, { sure: here.entry }, NEW_LIST, NEW_STATEMENT);
-  const restart = (from) => {
-    blocks.splice(0, blocks.length, block(null, false, from));
-    [here] = blocks;
-    i = from;
-  };
-  const endWord = () => {
-    if (here.word === "sets") here.sets = true;
-    here.word = null;
-  };
-  const openWord = () => {
-    here.begun = true;
-    if (ps || here.word !== null) return;
-    here.word = here.target ? "target" : "word";
-    if (!here.target && !here.declares) here.plain = false;
-    here.target = false;
-  };
-  const end = (separator) => {
-    endWord();
-    if (here.sets && here.plain && !here.piped && separator !== "|") {
-      if (!here.skipped) here.ran = true;
-      else if (!here.either) here.chained = true;
+class Scan {
+  constructor(command, name, plain, first = 0) {
+    Object.assign(this, { command, name, plain, first, lastPiece: null, lastInner: null });
+    this.assigns = new RegExp(`\\$${name}[ \\t]*=(?!=)`, "iy");
+    this.restart();
+  }
+
+  restart() {
+    this.i = this.first;
+    this.blocks = [this.block(null, "plain", false)];
+    // Whether the lines after this one are a here-document's (`awaits`), or start here (`lines`), and whether
+    // this may have read the command otherwise than its shell (`lost`).
+    this.awaits = this.lines = this.lost = false;
+  }
+
+  /**
+   * Whether the command surely gives the variable a value before `at`, and in the same shell: by an
+   * assignment that nothing skips and no block holds that ends before `at` (`x=build; `,
+   * `a && x=build && `), by one in each branch of an `if`, a `case` or a `switch`, or as the variable of the
+   * loop that `at` is in. False where this may read the command otherwise than its shell. Text that another
+   * shell may run knows only what is set there. Each call goes on from where the one before it stopped, so
+   * that a command with many words is read once.
+   */
+  setAt(at) {
+    if (this.command.unsure !== null && this.command.unsure <= at) return false;
+    if (at < this.i) this.restart();
+    while ((this.i < at || this.lines) && !this.lost) {
+      const set = this.read(at);
+      if (set !== null) return set;
     }
-    Object.assign(here, NEW_STATEMENT, { piped: separator === "|" });
-    i += separator.length;
-    here.from = i;
-    if (separator === "&&" || separator === "||") {
-      here.skipped = true;
-      if (separator === "||") [here.either, here.chained] = [true, false];
+    return !this.lost && this.set();
+  }
+
+  get here() {
+    return this.blocks.at(-1);
+  }
+
+  /**
+   * A block that `closer` closes: whether the variable surely has a value where it starts (`entry`) and
+   * after its lists so far (`sure`), whether the loop it is, or the next block in it, gives it one (`loops`),
+   * and where its statement starts (`from`). `kind`: in PowerShell, whether it is a "branch" of an `if` or a
+   * `switch`, a "switch" itself, or "parameters" (`param(...)`).
+   */
+  block(closer, kind, set) {
+    return {
+      closer, kind, entry: set, sure: set, loops: false, from: this.i,
+      list: { ...NEW_LIST }, now: { ...NEW_STATEMENT }, branches: { ...NEW_BRANCHES },
+    };
+  }
+
+  /** Whether the variable surely has a value at this point. */
+  set() {
+    const { sure, list, now } = this.here;
+    return sure || list.ran || list.chained
+      // `x=build y=$x/z`, but not `x=build cat $x/z`.
+      || (now.sets && !now.runs && !now.declares && now.word === "other");
+  }
+
+  /** Gives up: what comes may not be what it seems. */
+  lose() {
+    this.lost = true;
+    return false;
+  }
+
+  /** Where the piece that starts here ends, as `end` finds it, once for all of the words in it. */
+  piece(end) {
+    if (this.lastPiece?.from !== this.i) this.lastPiece = { from: this.i, to: end() };
+    return this.lastPiece.to;
+  }
+
+  /** Whether the variable surely has a value at `at` in the text from `from` on, which a shell of its own reads. */
+  inner(from, at) {
+    if (this.lastInner?.first !== from) this.lastInner = new Scan(this.command, this.name, this.plain, from);
+    return this.lastInner.setAt(at);
+  }
+
+  open(closer, kind, loops = false) {
+    this.blocks.push(this.block(closer, kind, this.set() || loops));
+  }
+
+  /** Ends the block that the `)` or `}` here closes. */
+  close() {
+    // What comes last in it needs no separator.
+    this.end("");
+    const set = this.set();
+    const { closer, kind, branches } = this.blocks.pop();
+    this.i += 1;
+    const { here } = this;
+    if (closer === "}") here.now.after = this.i;
+    if (kind === "parameters") {
+      here.sure ||= set && !this.plain;
+    } else if (kind === "switch") {
+      here.now.given ||= branches.all && branches.other;
+    } else if (kind === "branch") {
+      const of = here.kind === "switch" ? here.branches : here.now.branches;
+      of.all &&= set;
+      if (of === here.now.branches) here.now.given ||= of.all && of.other;
+    }
+  }
+
+  /** Ends the branch that PowerShell's `break` or `continue` here leaves: no later one in it sets the variable. */
+  leave() {
+    const set = this.set();
+    for (const { kind, branches } of this.blocks) {
+      if (kind === "switch") branches.all &&= set;
+    }
+  }
+
+  /** Starts another branch of the block: what the one before it set may not be. */
+  branch() {
+    const { here } = this;
+    Object.assign(here, { sure: here.entry, list: { ...NEW_LIST }, now: { ...NEW_STATEMENT } });
+  }
+
+  /** Ends a branch of a POSIX shell's `if` or `case`. */
+  endBranch() {
+    const set = this.set();
+    Object.assign(this.here.branches, { all: this.here.branches.all && set, open: false });
+  }
+
+  /** Starts the branch of a `case` whose pattern's `)` is right before here. */
+  pattern() {
+    const { from, branches } = this.here;
+    const pattern = this.command.text.slice(from, this.i - 1).trimEnd();
+    // The one before it may go on here (`;&`).
+    branches.all &&= !branches.open;
+    branches.other ||= /(?:^|[\s(|])\*$/.test(pattern);
+    branches.open = true;
+    this.branch();
+  }
+
+  endWord() {
+    const { now } = this.here;
+    now.sets ||= now.word === "own";
+    now.word = null;
+  }
+
+  openWord() {
+    const { now } = this.here;
+    now.begun = true;
+    if (this.command.ps || now.word !== null) return;
+    now.word = "plain";
+    now.runs ||= !now.target && !now.declares;
+    now.target = false;
+  }
+
+  /** Ends the statement with `separator`. */
+  end(separator) {
+    this.endWord();
+    const tested = !this.plain && this.tests(separator);
+    this.i += separator.length;
+    const { here } = this;
+    const { list, now } = here;
+    here.from = this.i;
+    here.now = { ...NEW_STATEMENT, piped: separator === "|" };
+    const given = now.given && !this.plain;
+    if (((now.sets && !now.runs) || given) && !now.piped && separator !== "|") {
+      list.ran ||= !list.skipped || list.tested;
+      list.chained ||= list.skipped && !list.either;
+    }
+    list.tested = tested && !list.skipped && !now.piped;
+    if (separator === "&&") {
+      // What comes before it may fail, also a `cd` to a folder that is there.
+      list.skipped = true;
+    } else if (separator === "||") {
+      Object.assign(list, { skipped: true, either: true, chained: false });
     } else if (separator !== "|") {
       // A list that `&` ends ran in a shell of its own.
-      here.sure ||= here.ran && separator !== "&";
-      Object.assign(here, NEW_LIST);
+      here.sure ||= list.ran && separator !== "&";
+      here.list = { ...NEW_LIST };
     }
-  };
-  const sets = new RegExp(`^\\$${name}[ \\t]*=(?!=)`, "i");
-  const loops = new RegExp(`^\\(\\s*\\$${name}\\s+in\\b`, "i");
-  // Long enough for what these, and the words below, look for.
-  const ahead = () => text.slice(i, i + name.length + 200);
+  }
 
-  while (i < at) {
+  /**
+   * Whether the POSIX shell's statement that `separator` ends has the next one run only where the variable
+   * has no value: `[ -n "$x" ] ||`, `[ -z "$x" ] &&`.
+   */
+  tests(separator) {
+    if (this.command.ps || (separator !== "||" && separator !== "&&")) return false;
+    const found = TEST.exec(this.command.text.slice(this.here.from, this.i).trim());
+    if (!found) return false;
+    const [, open, test, before, bare, braced, after] = found;
+    return (bare ?? braced) === this.name && test === (separator === "||" ? "n" : "z")
+      && (open === "[[" || (before !== "" && after !== ""));
+  }
+
+  /** What `pattern`, a sticky one, finds here. */
+  ahead(pattern) {
+    pattern.lastIndex = this.i;
+    return pattern.exec(this.command.text);
+  }
+
+  /** Reads what is next: null, or whether the variable surely has a value at `at`, if that is in it. */
+  read(at) {
+    const { text, ps, runsText } = this.command;
+    const { i } = this;
+    if (this.lines) return this.body(i, at, 0);
     const c = text[i];
     const next = text[i + 1];
     const last = text[i - 1];
     if (c === "\n") {
-      const body = awaits ? bodies.find(({ start }) => start === i + 1) : null;
-      if (body === undefined) return false;
-      if (here.begun) end("\n");
-      else here.from = i += 1;
-      awaits = false;
-      if (!body) continue;
-      if (at >= body.end) i = body.end;
-      else if (runsText && body.literal) restart(body.start);
-      else return set();
+      this.line();
     } else if (/\s/.test(c)) {
-      endWord();
-      i += 1;
+      this.endWord();
+      this.i += 1;
     } else if (c === "#" && (last === undefined || /[\s;|&(){}]/.test(last))) {
-      const line = text.indexOf("\n", i);
-      if (line === -1 || line >= at) return set();
-      i = line;
+      const end = this.piece(() => {
+        const line = text.indexOf("\n", i);
+        return line === -1 ? text.length : line;
+      });
+      if (at <= end) return this.set();
+      this.i = end;
     } else if (ps && c === "<" && next === "#") {
       const close = text.indexOf("#>", i);
-      if (close === -1) return false;
-      i = close + 2;
-      if (!here.begun) here.from = i;
-    } else if (ps && c === "@" && /^@['"][ \t]*\r?\n/.test(ahead())) {
-      const start = text.indexOf("\n", i) + 1;
-      const body = bodies.find((it) => it.start === start);
-      if (!body) return false;
-      openWord();
-      if (at >= body.end) i = body.end + 2;
-      else if (runsText && body.literal) restart(start);
-      else return set();
+      if (close === -1) return this.lose();
+      this.i = close + 2;
+      if (!this.here.now.begun) this.here.from = this.i;
+    } else if (ps && c === "@" && this.ahead(/@['"][ \t]*\r?\n/y)) {
+      return this.body(text.indexOf("\n", i) + 1, at, 2);
     } else if (c === "'" || c === '"' || (!ps && c === "`") || (c === "$" && next === "{")) {
-      const close = past(text, c === "$" ? i + 1 : i, ps);
-      if (at < close) {
-        if (c !== "'" || !runsText) return set();
-        restart(i + 1);
-        continue;
-      }
-      openWord();
-      i = close;
+      const close = this.piece(() => past(text, c === "$" ? i + 1 : i, ps));
+      if (at < close) return c === "'" && runsText ? this.inner(i + 1, at) : this.set();
+      this.openWord();
+      this.i = close;
     } else if (c === (ps ? "`" : "\\")) {
-      if (next !== "\n" && next !== "\r") openWord();
-      i += 2;
+      if (next !== "\n" && next !== "\r") this.openWord();
+      this.i += 2;
     } else if (c === ";") {
-      end(";");
+      this.end(";");
       // The end of one of a `case`'s branches.
-      if (!ps && next === ";") branch();
-    } else if (c === "&" && next === "&") {
-      end("&&");
-    } else if (c === "&") {
-      const redirects = last === "<" || last === ">" || last === "|" || next === ">";
-      if (redirects) i += 1;
-      else end("&");
-    } else if (c === "|" && next === "|") {
-      end("||");
-    } else if (c === "|") {
-      if (ps || last === ">") i += 1;
-      else end("|");
-    } else if (c === "(") {
-      here.loops ||= ps && loops.test(ahead()) && /\bforeach\s*$/i.test(text.slice(here.from, i));
-      openWord();
-      i += 1;
-      push(")");
-    } else if (c === ")") {
-      i += 1;
-      if (here.closer === ")") pop();
-      else if (here.closer === "esac") branch();
-      else return false;
-    } else if (c === "{" && (ps || ((here.word === null || last === ")") && /\s/.test(next ?? " ")))) {
-      openWord();
-      endWord();
-      const inLoop = here.loops;
-      here.loops = false;
-      i += 1;
-      push("}", inLoop);
-    } else if (c === "}" && (ps || (here.closer === "}" && !here.begun))) {
-      if (here.closer !== "}") return false;
-      i += 1;
-      pop();
-    } else if (c === "<" || c === ">") {
-      endWord();
-      here.target = true;
-      if (!ps && text.startsWith("<<<", i)) i += 3;
-      else if (!ps && c === "<" && next === "<") [awaits, i] = [true, i + 2];
-      else i += 1;
-    } else if (ps) {
-      // First in its statement, but for a type and other variables it sets: `[string]$x = `.
-      here.sets ||= c === "$" && sets.test(ahead())
-        && /^(?:\s|\[[\w.[\]]+\]|\$[\w:]+\s*=)*$/.test(text.slice(here.from, i));
-      here.begun = true;
-      i += 1;
-    } else if (here.word !== null || here.target) {
-      openWord();
-      i += 1;
-    } else {
-      const [word] = /^[^\s;|&()<>]*/.exec(ahead());
-      const assignment = /^([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=/.exec(word);
-      const closer = Object.hasOwn(CLOSERS, word) ? CLOSERS[word] : null;
-      if (here.begun || !/^(?:[a-z]+|!)$/.test(word)) {
-        if (here.plain && assignment) {
-          here.begun = true;
-          here.word = assignment[0] === `${name}=` ? "sets" : "value";
-          i += assignment[0].length;
-        } else if (/^[0-9]+$/.test(word) && /[<>]/.test(text[i + word.length] ?? "")) {
-          i += word.length;
-        } else {
-          openWord();
-          i += 1;
-        }
-      } else if (closer) {
-        openWord();
-        endWord();
-        const loop = closer === "done" ? /^(?:for|select)[ \t]+(\w+)\s+in\b/.exec(ahead()) : null;
-        i += loop ? loop[0].length : word.length;
-        push(closer);
-        here.loops = loop?.[1] === name;
-        // Its words name no command.
-        here.begun = word === "for" || word === "select" || word === "case";
-        here.plain = !here.begun;
-      } else if (Object.values(CLOSERS).includes(word)) {
-        if (here.closer !== word) return false;
-        i += word.length;
-        pop();
-      } else {
-        i += word.length;
-        if (word === "else" || word === "elif") branch();
-        else if (word === "do") here.sure ||= here.loops;
-        else if (DECLARERS.includes(word)) here.begun = here.declares = true;
-        else if (!["then", "time", "!"].includes(word)) [here.begun, here.plain, here.word] = [true, false, "word"];
+      if (!ps && next === ";") {
+        this.endBranch();
+        this.branch();
       }
+    } else if (ps && c === "," && this.here.kind === "parameters") {
+      this.end(",");
+    } else if (c === "&" && next === "&") {
+      this.end("&&");
+    } else if (c === "&") {
+      // `2>&1`, `&>x` and `|&`.
+      if (last === "<" || last === ">" || last === "|" || next === ">") this.i += 1;
+      else this.end("&");
+    } else if (c === "|" && next === "|") {
+      this.end("||");
+    } else if (c === "|") {
+      if (ps || last === ">") this.i += 1;
+      else this.end("|");
+    } else if (c === "(") {
+      this.here.loops ||= ps && this.counts();
+      const kind = ps && this.follows("param") ? "parameters" : "plain";
+      this.openWord();
+      this.i += 1;
+      this.open(")", kind);
+    } else if (c === ")") {
+      if (this.here.closer === ")") {
+        this.close();
+      } else if (this.here.closer === "esac") {
+        this.i += 1;
+        this.pattern();
+      } else {
+        return this.lose();
+      }
+    } else if (c === "{" && (ps || ((this.here.now.word === null || last === ")") && /\s/.test(next ?? " ")))) {
+      this.openWord();
+      this.endWord();
+      const { loops } = this.here;
+      this.here.loops = false;
+      const kind = ps ? this.kind() : "plain";
+      this.i += 1;
+      this.open("}", kind, loops);
+    } else if (c === "}" && (ps || (this.here.closer === "}" && !this.here.now.begun))) {
+      if (this.here.closer !== "}") return this.lose();
+      this.close();
+    } else if (c === "<" || c === ">") {
+      this.endWord();
+      this.here.now.target = true;
+      const string = !ps && text.startsWith("<<<", i);
+      const document = !ps && !string && text.startsWith("<<", i);
+      this.awaits ||= document;
+      if (string) this.i += 3;
+      else this.i += document ? 2 : 1;
+    } else if (ps) {
+      const { here } = this;
+      if (/[bc]/i.test(c) && this.ahead(LEAVES) && text.slice(Math.max(here.from, here.now.after), i).trim() === "") {
+        this.leave();
+      }
+      // First in its statement, but for a type and other variables that it sets: `[string]$x = `.
+      here.now.sets ||= c === "$" && this.ahead(this.assigns) !== null
+        && /^(?:\s|\[[\w.[\]]+\]|\$[\w:]+\s*=)*$/.test(text.slice(here.from, i));
+      here.now.begun = true;
+      this.i += 1;
+    } else if (this.here.now.word !== null || this.here.now.target) {
+      this.openWord();
+      this.i += 1;
+    } else {
+      return this.word();
     }
+    return null;
   }
-  return set();
+
+  /** Reads the end of a line, after which a here-document may start. */
+  line() {
+    const { now } = this.here;
+    this.i += 1;
+    if (now.begun && now.branches && this.ahead(/\s*else(?:if)?\b/iy)) {
+      // PowerShell's `if` goes on there.
+    } else if (now.begun) {
+      this.i -= 1;
+      this.end("\n");
+    } else {
+      this.here.from = this.i;
+    }
+    [this.lines, this.awaits] = [this.awaits, false];
+  }
+
+  /** Reads the here-string or here-document whose lines start at `start`, and the `quotes` after them. */
+  body(start, at, quotes) {
+    const body = this.command.bodies.find((it) => it.start === start);
+    if (!body) return this.lose();
+    if (at < body.end) return this.command.runsText && body.literal ? this.inner(start, at) : this.set();
+    if (quotes > 0) this.openWord();
+    this.lines = false;
+    this.i = body.end + quotes;
+    return null;
+  }
+
+  /** Whether `word` comes right before here in its statement. */
+  follows(word) {
+    const before = this.command.text.slice(this.here.from, this.i).trimEnd();
+    return before.slice(-word.length).toLowerCase() === word
+      && !/[\p{Alphabetic}\p{N}_]/u.test(before.at(-word.length - 1) ?? " ");
+  }
+
+  /**
+   * Whether the parenthesis here has PowerShell's `foreach` or `for` give the variable its values:
+   * `foreach ($x in ...)`, `for ($x=0; ...)`.
+   */
+  counts() {
+    const found = this.ahead(COUNTER);
+    const counter = found?.[2].startsWith("=");
+    return found !== null && found[1].toLowerCase() === this.name.toLowerCase()
+      && !(counter && this.plain) && this.follows(counter ? "for" : "foreach");
+  }
+
+  /**
+   * What PowerShell's block that starts here is, by what comes before it in its statement: one of an `if`'s
+   * or a `switch`'s, or the `switch` itself. One on what may be an empty list runs no branch, `default` neither.
+   */
+  kind() {
+    const { from, now, kind, branches } = this.here;
+    const first = now.after <= from;
+    const head = this.command.text.slice(Math.max(from, now.after), this.i).trim().toLowerCase();
+    if (kind === "switch") {
+      branches.other ||= head === "default";
+      return "branch";
+    }
+    const [word] = /^[a-z0-9]*/.exec(head);
+    const condition = head.endsWith(")");
+    if (first && SWITCH.test(head)) return "switch";
+    if (word === "if" && first && condition) {
+      now.branches = { ...NEW_BRANCHES };
+      return "branch";
+    }
+    if (word === "elseif" && now.branches && condition) return "branch";
+    if (head === "else" && now.branches) {
+      now.branches.other = true;
+      return "branch";
+    }
+    now.branches = null;
+    return "plain";
+  }
+
+  /** Reads the start of a POSIX shell's word: one of its own, or an assignment. */
+  word() {
+    const { text } = this.command;
+    const [word] = this.ahead(/[^\s;|&()<>]*/y);
+    const { now } = this.here;
+    if (now.begun || !/^(?:[a-z]+|!)$/.test(word)) {
+      const assignment = now.runs ? null : /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/.exec(word);
+      if (assignment) {
+        now.begun = true;
+        now.word = assignment[0] === `${this.name}=` ? "own" : "other";
+        this.i += assignment[0].length;
+      } else if (/^[0-9]+$/.test(word) && /[<>]/.test(text[this.i + word.length] ?? "")) {
+        this.i += word.length;
+      } else {
+        this.openWord();
+        this.i += 1;
+      }
+      return null;
+    }
+    if (Object.hasOwn(CLOSERS, word)) {
+      this.openWord();
+      this.endWord();
+      const loop = this.ahead(LOOP);
+      this.i += loop ? loop[0].length : word.length;
+      this.open(CLOSERS[word], "plain");
+      const { here } = this;
+      here.loops = loop !== null && (loop[1] ?? (this.plain ? null : loop[2])) === this.name;
+      // Its words name no command.
+      here.now.begun = here.now.runs = ["for", "select", "case"].includes(word);
+      return null;
+    }
+    this.i += word.length;
+    if (Object.values(CLOSERS).includes(word)) {
+      if (this.here.closer !== word) return this.lose();
+      if (word === "fi" || this.here.branches.open) this.endBranch();
+      const { all, other } = this.blocks.pop().branches;
+      this.here.now.given ||= word !== "done" && all && other;
+    } else if (word === "else" || word === "elif") {
+      this.endBranch();
+      this.here.branches.other ||= word === "else";
+      this.branch();
+    } else if (word === "do") {
+      this.here.sure ||= this.here.loops;
+    } else if (!["then", "time", "!"].includes(word)) {
+      now.begun = true;
+      now.declares = DECLARERS.includes(word);
+      now.runs = !now.declares;
+      now.word = now.declares ? null : "plain";
+    }
+    return null;
+  }
 }
 
 /** The words of `text` as a shell may name a command: letters, digits, `-`, `_` and `$`. */
@@ -634,31 +1135,6 @@ function lastBefore(list, at) {
 }
 
 /**
- * Where `text`, a PowerShell command, surely has the inside of a quoted string. It stops at the first
- * it can't be sure of, as every quote after it may then open or close another string (as
- * quoted_strings in src/llm/policy.rs).
- */
-function quotedStrings(text) {
-  const found = [];
-  if (CURLY_QUOTES.test(text) || ["<#", "--%", "${"].some((s) => text.includes(s))) return found;
-  let open = null;
-  let quote = null;
-  for (let at = 0; at < text.length; at += 1) {
-    const c = text[at];
-    if (quote === null) {
-      if (c === "`") break;
-      if (c === "'" || c === '"') [open, quote] = [at + 1, c];
-    } else if (c === quote) {
-      found.push({ start: open, end: at });
-      quote = null;
-    } else if (c === "\n" || c === "\r" || (quote === '"' && (c === "`" || text.startsWith("$(", at)))) {
-      break;
-    }
-  }
-  return found;
-}
-
-/**
  * Where `text`, a shell command, has the lines of a here-string (`@'` … `'@`) or a here-document
  * (`<<EOF`), and whether the shell leaves each as it is (`literal`). Not one that a comment may open,
  * or that runs a command of its own (`$(...)`).
@@ -730,13 +1206,28 @@ export class Places {
       ...this.bodies.filter((it) => it.literal),
     ];
     this.regexes = likelyRegexes(text, ps);
+    // Where a PowerShell command has a `..` that it only shows.
+    this.shown = ps && !this.runsText ? shown(text, this.strings) : [];
     this.makesDrives = DRIVE_MAKERS.some((name) => names.includes(name))
       || names.includes("mount")
       || (names.includes("net") && names.includes("use"));
     this.setsTemp = TEMP_SET.test(text);
     this.dotnet = ps && usesDotnet(text, this.runsText ? [] : [...this.strings, ...this.bodies]);
     this.held = heldFrom(text, this.strings);
+    // Where a POSIX shell's command has what it only prints.
+    this.printed = ps ? [] : printed(text, prints);
+    // Where it has the folders that a `mkdir` makes.
+    this.made = ps ? [] : madeFolders(text);
     this.lookups = newLookups();
+    this.variables = newVariables();
+    // The first thing in PowerShell after which no quote is sure: a curly one, or `--%`.
+    const ends = [[text.search(CURLY_QUOTES), 1], [text.indexOf("--%"), 3]]
+      .filter(([at]) => ps && at !== -1)
+      .map(([at, length]) => at + length);
+    this.command = {
+      text, ps, runsText: this.runsText, bodies: this.bodies,
+      unsure: ends.length > 0 ? Math.min(...ends) : null,
+    };
     const changers = names.filter((name) => CHANGERS.includes(name)).length;
     const lower = text.toLowerCase();
     const hidden = HIDDEN_CHANGERS.some((name) => lower.includes(name) && !names.includes(name));
@@ -753,8 +1244,9 @@ export class Places {
     return Object.assign(places, {
       root, text, ps, gitBash: WINDOWS && !ps, profiles: folders,
       bodies: [{ start: 0, end: text.length }], literal: [{ start: 0, end: text.length }],
-      strings: [], regexes: [], runsText: false, makesDrives: false, setsTemp: true,
-      dotnet: false, held: [{ at: 0, held: false }], lookups: newLookups(),
+      strings: [], regexes: [], shown: [], runsText: false, makesDrives: false, setsTemp: true,
+      dotnet: false, held: [{ at: 0, held: false }], printed: [], made: [], lookups: newLookups(),
+      variables: newVariables(), command: { text, ps, runsText: false, bodies: [], unsure: null },
       moves: [{ at: 0, folder: root }], folders: null,
     });
   }
@@ -999,6 +1491,46 @@ export class Places {
     return this.matching(root, names.length > 1 ? names.slice(0, -1) : names).length > 0;
   }
 
+  /**
+   * Whether the full path `path` is there, by the lists of the folders on its way from the workspace,
+   * each read once whatever number of words leads through it. Null where they don't tell: outside the
+   * workspace, past a link, or for a name that a file system may know by another (`PROGRA~1`).
+   */
+  inLists(path) {
+    const names = namesFrom(this.root, path);
+    if (!names || names.some((name) => /[^\x20-\x7d]/.test(name))) return null;
+    let at = this.root;
+    for (const [n, name] of names.entries()) {
+      if (noName(name)) return false;
+      let list;
+      try {
+        list = this.once("entries", at, () => this.kinds(at));
+      } catch (error) {
+        if (error instanceof Doubt && error.error !== TOO_MANY) return null;
+        throw error;
+      }
+      const kind = list.get(name.toLowerCase());
+      if (kind === undefined || (kind === "file" && n < names.length - 1)) return false;
+      if (kind === "link") return null;
+      at = join(at, name);
+    }
+    return true;
+  }
+
+  /** What each name in the folder `dir` is, in lowercase: "folder", "file", or "link" if it may be one. */
+  kinds(dir) {
+    const found = new Map();
+    for (const entry of looked(() => readdirSync(dir, { withFileTypes: true }), [])) {
+      const name = entry.name.toLowerCase();
+      let kind = "link";
+      if (entry.isDirectory()) kind = "folder";
+      else if (entry.isFile()) kind = "file";
+      // Two names that differ only by case.
+      found.set(name, found.has(name) && found.get(name) !== kind ? "link" : kind);
+    }
+    return found;
+  }
+
   /** Whether a name in `root` starts with `start`. */
   hasName(root, start) {
     const names = this.once("lists", root, () => entries(root).map((name) => name.toLowerCase()));
@@ -1009,10 +1541,10 @@ export class Places {
    * Whether a name in `root` starts with `name`, the only one of the word `path`, and may be what the
    * command makes of it: one that goes on with `next`, where the scan ended the word (`C:\Program` of
    * `C:\Program Files`), or any for an argument (`joinable`), which the shell may join to what comes
-   * next (`'C:\Us' + 'ers'`, `p=/et; cat ${p}c`). Not an escape such as `\n`.
+   * next (`'C:\Us' + 'ers'`, `p=/et; cat ${p}c`). Not an escape such as `\n` (see `escapes`).
    */
   goesOn(root, name, path, joinable, next) {
-    const escape = WINDOWS && isSlash(path[0]) && [...name].length === 1;
+    const escape = WINDOWS && isSlash(path[0]) && escapes(name, next);
     if (joinable && !escape && !isSlash(path.at(-1)) && this.hasName(root, name)) return true;
     return next !== undefined && " (){},;=&'`".includes(next) && this.hasName(root, `${name}${next}`);
   }
@@ -1021,13 +1553,13 @@ export class Places {
    * The folder the command is in from the start and after each command that surely changes it, to a
    * folder that is there and in the workspace. Null if one goes where this can't tell: also into a
    * folder that a command before it may have put elsewhere or made a link (`mv ui u2; cd ui`), or if
-   * the folder it went into may be moved or removed after that (`cd ui; mv ../ui ../../u2`). The
-   * workspace's root stays.
+   * the folder it went into may be moved or removed after that (`cd ui; mv ../ui ../../u2`), or if it
+   * may be skipped where what comes after it isn't (`x && cd ui; y`). The workspace's root stays.
    */
   follow() {
     const moves = [{ at: 0, folder: this.root }];
     const pushed = [];
-    for (const { words, end, kept } of plainCommands(this.text, this.ps, keepsFolders)) {
+    for (const { words, end, kept, skippable } of plainCommands(this.text, this.ps, keepsFolders)) {
       if (words.length === 0) return null;
       // A POSIX shell tells `CD` from `cd`, and has none of PowerShell's names for it.
       const name = this.ps ? words[0].toLowerCase() : words[0];
@@ -1043,7 +1575,7 @@ export class Places {
       } else if (this.ps && args.length === 2 && ["-path", "-literalpath"].includes(args[0].toLowerCase())) {
         folder = this.folder(here, args[1]);
       }
-      if (!folder || (!kept && folder !== this.root)) return null;
+      if (!folder || skippable || (!kept && folder !== this.root)) return null;
       if (name === "pushd" || name === "push-location") pushed.push(here);
       moves.push({ at: end, folder });
     }
@@ -1052,7 +1584,10 @@ export class Places {
     return displaced ? null : moves;
   }
 
-  /** The folder `word` names from `here`, if it is there, in the workspace and on no link's way. */
+  /**
+   * The folder `word` names from `here`, if it is there, in the workspace and on no link's way, but for one
+   * above the workspace.
+   */
   folder(here, word) {
     // Not the temp folder either (see `expanded`).
     if (/^[-~@]/.test(word) || wild(word) || /[$%]/.test(word)) return null;
@@ -1064,12 +1599,29 @@ export class Places {
     else return null;
     if (kind === "drive" && !this.local(place)) return null;
     try {
+      // A script's every word may be asked for here: most are in no list.
+      if (!rest.split(SLASH).includes("..") && this.inLists(place) === false) return null;
       const { found, links } = this.walked(place);
-      if (found === null || links > 0 || !statSync(found).isDirectory()) return null;
-      return namesFrom(this.root, this.real(place)) ? place : null;
+      if (found === null || !statSync(found).isDirectory() || !namesFrom(this.root, this.real(place))) return null;
+      return links === 0 ? place : this.ownName(place);
     } catch {
       return null;
     }
+  }
+
+  /**
+   * The folder in the workspace that `path` names past a link above it, by its own name: macOS's `/tmp` is a
+   * link, so the workspace `/private/tmp/ws` is `/tmp/ws` too. Null if another link is on its way.
+   */
+  ownName(path) {
+    let own = path;
+    while (this.real(own) !== this.root) {
+      if (dirname(own) === own) return null;
+      own = dirname(own);
+    }
+    const place = joined(this.root, namesIn(path).slice(namesIn(own).length));
+    const { found, links } = this.walked(place);
+    return place !== path && found !== null && links === 0 ? place : null;
   }
 
   /** The workspace's root and every folder the command names, from there or from another one. */
@@ -1178,6 +1730,26 @@ export class Places {
   }
 
   /**
+   * `path`, at `span`, with the text that the command surely gave the variable at its start, if it has a `..`,
+   * which that text may hold or lose: `$ui='ui'; node $ui\..\tools\check.js`. Null if not, also if another
+   * variable in it may lead anywhere too, or the variable may keep a value of its own
+   * (`[ -n "$ui" ] || ui=ui`).
+   */
+  filled(span, path) {
+    const name = /^\$(\w+)(?=[/\\])/.exec(path)?.[1];
+    if (name === undefined || !isSlash(path[name.length + 1])) return null;
+    const rest = path.slice(name.length + 1);
+    if (!rest.split(SLASH).includes("..") || rest.includes("$") || AUTOMATIC.includes(name.toLowerCase())
+      || span.end === span.start || this.runsText || !this.expands(span)) {
+      return null;
+    }
+    const { literal } = this.variables;
+    if (!literal.has(name)) literal.set(name, literalValue(this.text, name, this.ps));
+    const value = literal.get(name);
+    return value !== null && this.assigned(name, span.start, true) ? value + rest : null;
+  }
+
+  /**
    * `path`, at `span`, from the folder that a variable at its start may hold (`$PWD`), if a `..` leads
    * out of that folder.
    */
@@ -1188,25 +1760,75 @@ export class Places {
     return holds && end !== -1 && leavesItsFolder(rest) ? rest.replace(WINDOWS ? /^[/\\]+/ : /^\/+/, "") : path;
   }
 
-  /** Whether the variable `name` surely has a value at `span`: from the command, or the shell's own. */
-  given(name, span) {
+  /**
+   * Whether the variable `name` surely has a value at `span`: from the command, or the shell's own.
+   * `loose`: whether one that gets an argument of the shell's (`d="$1"`) does. One that a part of another's or a
+   * command's output may leave empty (`d=${x%/*}`, `d=$(x)`) has one only from a plain assignment, and where no
+   * other variable takes it (`strict`).
+   */
+  given(name, span, loose, strict) {
     if (this.ps && name.toLowerCase() === "pwd") return true;
-    if (emptied(this.text, name, this.ps)) return false;
     // A path that the text doesn't have as it is may be anywhere in it.
     const at = span.end > span.start ? span.start : this.text.length;
-    return name === "PWD" || assigned(this.text, name, this.ps, at, this.bodies, this.runsText);
+    // What isn't strictly empty isn't empty at all.
+    if (!this.mayBeEmpty(name, loose, true)) return name === "PWD" || this.assigned(name, at, false);
+    return !this.mayBeEmpty(name, loose, false) && (name === "PWD" || (!strict && this.assigned(name, at, true)));
+  }
+
+  /**
+   * Whether the command surely gives the variable `name` a value before `at`, by a plain assignment if `plain`
+   * (see `Scan`).
+   */
+  assigned(name, at, plain) {
+    const { scans } = this.variables;
+    const asked = `${name} ${plain}`;
+    if (!scans.has(asked)) scans.set(asked, new Scan(this.command, name, plain));
+    return scans.get(asked).setAt(at);
+  }
+
+  /**
+   * Whether the command may give the variable `name` no value, as one that is set from itself may have none, and
+   * one at the end of a long chain (`a=x; b=$a; c=$b; ...`).
+   */
+  mayBeEmpty(name, loose, strict) {
+    const { variables } = this;
+    const { empty } = variables;
+    const asked = `${name} ${loose} ${strict}`;
+    if (!empty.has(asked)) {
+      if (variables.depth >= MOST_VARIABLES) return true;
+      empty.set(asked, true);
+      variables.depth += 1;
+      empty.set(asked, emptied(this.text, name, this.ps, strict, (from, at) => this.has(from, at, loose)));
+      variables.depth -= 1;
+    }
+    return empty.get(asked);
+  }
+
+  /**
+   * Whether the variable `name`, from which another one gets its value at `at`, has one: an argument of the
+   * shell's (if `loose`), the task's own temp folder, or one that is `given`.
+   */
+  has(name, at, loose) {
+    if (!this.ps && /^[1-9]/.test(name)) return loose && !givesArguments(this.text);
+    if (!this.setsTemp && inTemp(`$${name}`, this.ps) === "") return true;
+    return /^\w+$/.test(name) && this.given(name, { start: at, end: at + 1 }, loose, true);
   }
 
   /**
    * Whether something is where `path`, an argument at `span`, leads if the variables it starts with
    * have no value: `$x/etc/passwd` is then `/etc/passwd`. Not one that the command surely gives a
-   * value before it.
+   * value before it. One that gets an argument of the shell's, which may be none, has a value only where that
+   * matters little: in `mkdir $d/bin`, which then makes a folder of the root and reads nothing. Any other command
+   * may read `$d/etc`, and `$d/etc/x` or `$d/*` is in the system's folders.
    */
   unset(span, path) {
     const found = (this.ps ? /^((?:\$(?:env:)?\w+)+)([/\\][^]*)$/i : /^((?:\$\w+)+)([/\\][^]*)$/).exec(path);
     if (!found || !isSlash(found[2][0]) || onlySlashes(found[2]) || !this.expands(span)) return false;
     const names = found[1].split("$").slice(1);
-    if (names.some((name) => this.given(name, span))) return false;
+    const only = withoutSlashes(found[2]);
+    const loose = !SLASH.test(only) && !wild(only) && !/^\.+$/.test(only)
+      && this.made.some((it) => it.start <= span.start && span.end <= it.end);
+    if (names.some((name) => this.given(name, span, loose, false))) return false;
     try {
       return this.starts(span.start, "argument", found[2])?.some(({ root, names: from }) => (
         !within(joined(root, from), this.root) && this.search(root, from))) ?? true;
@@ -1345,7 +1967,8 @@ export class Places {
    * where each starts; a word in one of `skipped` is no path.
    */
   refusal(spans, skipped) {
-    const skips = (start, end) => skipped.some((s) => s.start < end && start < s.end);
+    const unread = [...skipped, ...this.shown];
+    const skips = (start, end) => unread.some((s) => s.start < end && start < s.end);
     const words = spans.filter(([at, word]) => !skips(at, at + word.length));
     return first(words, ([at, word]) => this.word(at, word))
       ?? first(
@@ -1353,10 +1976,35 @@ export class Places {
         ([span, word]) => this.judge(span, word, "text"),
       )
       ?? first(
-        this.quotedPaths().filter(([span]) => !skips(span.start, span.end)),
+        [...this.quotedPaths(), ...this.joinedTexts()].filter(([span]) => !skips(span.start, span.end)),
         ([span, path]) => this.judge(span, path, "argument"),
       )
       ?? this.tooMany();
+  }
+
+  /**
+   * The texts that PowerShell puts together from quoted ones, each where the first of them is:
+   * `'\W' + 'indows\win.ini'`. Only those that may lead out of the folder they count from, of which the scan
+   * has the parts.
+   */
+  joinedTexts() {
+    const found = [];
+    // Where the one before ends, if it is known.
+    let before = null;
+    for (const span of this.ps ? this.strings : []) {
+      const text = this.text.slice(span.start, span.end);
+      const known = this.text[span.start - 1] === "'" || !text.includes("$");
+      const added = before !== null && /^[ \t]*\+[ \t]*$/.test(this.text.slice(before + 1, span.start - 1));
+      if (known && added) found.at(-1)[1] += text;
+      else if (known) found.push([span, text]);
+      before = known ? span.end : null;
+    }
+    return found.filter(([first, text]) => {
+      const { kind } = this.start(text);
+      // A switch, as for a word.
+      const leads = kind === "here" ? text.includes("..") : kind !== "root" || !text.startsWith("/");
+      return leads && text.length > first.end - first.start;
+    });
   }
 
   /**
@@ -1384,7 +2032,17 @@ export class Places {
     // The sandbox keeps the network off, not files.
     if (link?.machine) return this.outside(word);
     if (link) return link.file ? this.judge(span, link.path, "argument", next) : null;
-    if (onlySlashes(word) && (used === "argument" ? this.glued(at) : divides(this.text, span))) return null;
+    if (onlySlashes(word)) {
+      const holds = (spans) => spans.some((it) => it.start <= at && at < it.end);
+      let noPath;
+      if (used === "text") noPath = divides(this.text, span) || separates(this.text, span);
+      else if (this.glued(at)) noPath = true;
+      else if (this.runsText) noPath = false;
+      // PowerShell finds nothing by `\\` anywhere, but may put another text after it.
+      else if (this.ps) noPath = takesApart(this.text, span) || (namesNothing(word) && holds(this.regexes));
+      else noPath = word.length > 1 && holds(this.printed);
+      if (noPath) return null;
+    }
     if (WINDOWS && used === "argument") {
       // `cd..` and `cd\` need no space.
       const glued = /^(?:cd|chdir)(?=[\\/]|\.\.)/i.exec(word);
@@ -1394,6 +2052,9 @@ export class Places {
       && !(this.gitBash ? this.inRoot(word, used) : this.noSwitch(at, word, used))) {
       return null;
     }
+    // PowerShell's own name for the file system before a path: `FileSystem::\\server\share`.
+    const provider = this.ps ? /^(?:microsoft\.powershell\.core[\\/])?filesystem::(?=.)/i.exec(word) : null;
+    if (provider) return this.judge(span, word.slice(provider[0].length), used, next);
     // A POSIX shell's list of paths: `/a:/b`.
     const paths = !this.ps && word.startsWith("/") ? word.split(/:(?=\/)/) : [word];
     return first(paths, (path) => this.judge(span, path, used, next));
@@ -1482,7 +2143,7 @@ export class Places {
     const at = span.start;
     let path = this.expanded(word);
     if (path !== word && leavesItsFolder(inTemp(word, this.ps))) return this.outside(word);
-    path = this.led(span, path);
+    path = this.led(span, this.filled(span, path) ?? path);
     if (used === "argument" && this.unset(span, path)) return this.outside(word);
     let { kind, rest } = this.start(path);
     if (used === "text" && kind === "network" && !this.namesMachine(at, rest)) {
@@ -1510,7 +2171,7 @@ export class Places {
       }
     }
     const starts = this.starts(at, used, path);
-    if (!starts) return this.outside(word);
+    if (!starts) return this.tooMany() ?? this.outside(word);
     const climbs = kind === "root"
       ? leavesItsFolder(path)
       : (kind === "here" || kind === "drive-folder") && path.split(SLASH).includes("..");
@@ -1530,8 +2191,10 @@ export class Places {
   /** Why `word` is refused for one of the places it may lead to, whose names are surely `known`. */
   placed(word, used, next, { root, names, known, climbs, last, path, joinable }) {
     const place = joined(root, names);
-    this.walked(place);
-    const resolved = this.real(place);
+    // Where no link is on the way, the path is what it leads to.
+    const direct = !path.split(SLASH).includes("..") && this.inLists(place) !== null;
+    if (!direct) this.walked(place);
+    const resolved = direct ? place : this.real(place);
     const secret = `${word} may contain credentials`;
     const profile = inProfile(this.root, resolved, this.profiles);
     const own = namesFrom(this.root, resolved);

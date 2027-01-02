@@ -5,7 +5,7 @@
 // is `{ start, end }`, in UTF-16 units.
 
 // PowerShell's operators whose right operand is a regex.
-const OPERATORS = ["replace", "match", "notmatch", "split"].flatMap((name) => [`-${name}`, `-c${name}`, `-i${name}`]);
+export const OPERATORS = ["replace", "match", "notmatch", "split"].flatMap((name) => [`-${name}`, `-c${name}`, `-i${name}`]);
 // PowerShell's assignments, which an expression may start with (`$y = $x -replace ...`).
 const ASSIGNMENTS = ["=", "+=", "-=", "*=", "/=", "%=", "??="];
 // The commands whose pattern `spans` finds.
@@ -158,12 +158,53 @@ export function likelyRegexes(text, ps) {
 }
 
 /**
+ * Where `text`, a PowerShell command, surely has the inside of a quoted string. It stops at the first
+ * it can't be sure of, as every quote after it may then open or close another string (as
+ * quoted_strings in src/llm/policy.rs).
+ */
+export function quotedStrings(text) {
+  const found = [];
+  if (CURLY_QUOTES.test(text) || ["<#", "--%", "${"].some((s) => text.includes(s))) return found;
+  let open = null;
+  let quote = null;
+  for (let at = 0; at < text.length; at += 1) {
+    const c = text[at];
+    if (quote === null) {
+      if (c === "`") break;
+      if (c === "'" || c === '"') [open, quote] = [at + 1, c];
+    } else if (c === quote) {
+      found.push({ start: open, end: at });
+      quote = null;
+    } else if (c === "\n" || c === "\r" || (quote === '"' && (c === "`" || text.startsWith("$(", at)))) {
+      break;
+    }
+  }
+  return found;
+}
+
+/**
+ * Whether the shell command `text` may have a here-document: a `<<` that isn't surely in quotes
+ * (`grep '^<<<<<<<' x`).
+ */
+function readsLines(text, ps) {
+  if (!text.includes("<<")) return false;
+  // A POSIX shell's escaped quotes may open and close other strings than these.
+  const strings = !ps && /\\['"]/.test(text) ? [] : quotedStrings(text);
+  let outside = 0;
+  for (const { start, end } of strings) {
+    if (text.slice(outside, start).includes("<<")) return true;
+    outside = end;
+  }
+  return text.slice(outside).includes("<<");
+}
+
+/**
  * The parts of the shell command `text`, and whether `git` surely runs git in them. Null if a
  * search may run something else, or the command has a here-document, whose lines are what a command
  * reads, not commands of their own.
  */
 function commands(text, ps) {
-  if (text.includes("<<")) return null;
+  if (readsLines(text, ps)) return null;
   const segments = split(text, ps);
   const runsGit = (segment) => !segment.opaque && invoked(segment, text) === "git";
   const gitIsGit = !redefines(segments, namesGit, runsGit, ps);
@@ -191,8 +232,8 @@ export function rangeOperator(text, span, strings) {
     if (c === ")") depth += 1;
     else if (c === "(") depth -= 1;
     else if (depth === 0) return false;
-    // Only names, numbers and arithmetic: a quote may hold a parenthesis of its own.
-    else if (!/[A-Za-z0-9$_.+\-*/ ]/.test(c)) return false;
+    // Only names, numbers, indexes and arithmetic: a quote may hold a parenthesis of its own.
+    else if (!/[A-Za-z0-9$_.+\-*/[\] ]/.test(c)) return false;
     if (depth === 0) {
       group = at;
       break;
@@ -219,36 +260,371 @@ export function rangeOperator(text, span, strings) {
 }
 
 /**
- * The commands of the shell command `text` that surely run, one after the other, each with its
- * `words` without their quotes and where it ends: those in no group or block, that nothing before
- * them may skip and nothing after them puts in a shell of their own. Up to the first thing that this
- * may read otherwise than the shell. `kept`: whether nothing before it may rename, remove or replace
- * a folder, which `keeps(name, args)` says of a command.
+ * Where the PowerShell command `text` has a quoted `..` that is a statement of its own and that it surely only
+ * shows: at its top or in a `ForEach-Object` block there, whose output nothing takes
+ * (`1 | % { $_; '..' }`). Not where a pipe, an assignment, a redirection or a value in parentheses may hand it
+ * on (`1 | % { '..' } | ls`, `$x = 1 | % { '..' }`), nor in any other block, nor where the command may make
+ * `ForEach-Object` something else. `strings`: its quoted ones.
+ */
+export function shown(text, strings) {
+  const dots = strings.filter((s) => text.slice(s.start, s.end) === "..");
+  if (dots.length === 0) return [];
+  // The command without what its quotes hold.
+  let bare = "";
+  let from = 0;
+  for (const { start, end } of strings) {
+    bare += text.slice(from, start - 1) + "_".repeat(end - start + 2);
+    from = end + 1;
+  }
+  bare += text.slice(from);
+  const names = (word) => word.split(/[\\/:]/).some((name) => has(["%", "foreach-object", "out-default"], name));
+  if (/['"`#]/.test(bare) || /psdefaultparametervalues/i.test(text)
+    || redefines(split(text, true), names, () => false, true)) {
+    return [];
+  }
+  const goesNowhere = (end) => {
+    let at = end;
+    while (at < bare.length && isBlank(bare[at])) at += 1;
+    return at === bare.length || ";}".includes(bare[at]);
+  };
+  const before = (end) => {
+    let at = end;
+    while (at > 0 && isBlank(bare[at - 1])) at -= 1;
+    return at;
+  };
+  const inEach = (end) => {
+    const to = before(end);
+    const name = ["%", "foreach-object"].find((it) => bare.slice(Math.max(0, to - it.length), to).toLowerCase() === it);
+    return name !== undefined && bare[before(to - name.length) - 1] === "|";
+  };
+  const found = [];
+  // What is open, the command itself first: how many were found before it, whether only `shows` what it
+  // puts out, and whether the statement so far assigns something.
+  const open = [{ opener: null, first: 0, shows: true, assigns: false }];
+  let next = 0;
+  for (let at = 0; at < bare.length; at += 1) {
+    const c = bare[at];
+    const inner = open.at(-1);
+    if (at === dots[next]?.start - 1) {
+      const last = before(at);
+      if ((last === 0 || ";{".includes(bare[last - 1])) && goesNowhere(dots[next].end + 1)) found.push(dots[next]);
+      next += 1;
+    } else if (c === ";") {
+      inner.assigns = false;
+    } else if (c === "=") {
+      inner.assigns = true;
+    } else if ("({[".includes(c)) {
+      open.push({ opener: c, first: found.length, shows: c === "{" && !inner.assigns && inEach(at), assigns: false });
+    } else if (")}]".includes(c)) {
+      open.pop();
+      if (inner.opener !== { ")": "(", "}": "{", "]": "[" }[c]) return [];
+      if (!(inner.shows && goesNowhere(at + 1))) found.length = inner.first;
+    }
+  }
+  if (open.length > 1) found.length = open[1].first;
+  return found;
+}
+
+/**
+ * What joins `segments[i]` to what comes before it. "start": nothing, as it starts a list of commands, the
+ * first or after a `;` or a line end. "apart": a single `&`, which ends a list, or PowerShell's call
+ * operator. "and", "or", "pipe". "redirect": it is a redirection's target. "group": a parenthesis or a
+ * brace. A line end after an `&&`, `||` or `|` goes on with it.
+ */
+function joint(segments, i) {
+  const empty = ({ args, redirect }) => args.length === 0 && !redirect;
+  const lineEnd = ({ opener }) => opener === "\n" || opener === "\r";
+  let at = i;
+  if (lineEnd(segments[at])) {
+    while (at > 0 && lineEnd(segments[at]) && empty(segments[at - 1])) at -= 1;
+    if (!["&", "|"].includes(segments[at].opener)) return "start";
+  }
+  const { opener, redirect, at: from } = segments[at];
+  const before = segments[at - 1];
+  const after = (c) => before !== undefined && empty(before) && before.opener === c && before.at + 1 === from;
+  if (redirect) return "redirect";
+  if (opener === null || opener === ";") return "start";
+  if (opener === "&") {
+    if (after("&")) return "and";
+    return after("|") ? "pipe" : "apart";
+  }
+  if (opener === "|") return after("|") ? "or" : "pipe";
+  return "group";
+}
+
+/**
+ * Whether a command ends with `segments[i]` and hands nothing on: nothing comes after it, or a `;`, a line
+ * end, `&&` or `||`.
+ */
+function ends(segments, i) {
+  const next = segments[i + 1];
+  if (next === undefined || next.opener === null || ";\n\r".includes(next.opener)) return true;
+  const after = segments[i + 2];
+  return "&|".includes(next.opener) && next.args.length === 0
+    && after?.opener === next.opener && after.at === next.at + 1;
+}
+
+/**
+ * Whether the `&` that opens `segments[i]` puts the list before it in a shell of its own: not one of an
+ * `&&`, a `|&` or a redirection (`&>x`), nor PowerShell's call operator, which has nothing or a `=` before
+ * it. In a POSIX shell, what comes before it may end in `=` (`x= &`).
+ */
+function inBackground(segments, i, ps) {
+  const { args, opener, at } = segments[i];
+  const before = segments[i - 1];
+  if (opener !== "&" || before === undefined || joint(segments, i) !== "apart") return false;
+  const next = segments[i + 1];
+  if (args.length === 0 && next && "&>".includes(next.opener) && next.at === at + 1) return false;
+  const last = before.args.at(-1);
+  return last ? !(ps && last.text.endsWith("=")) : [")", "}"].includes(before.opener);
+}
+
+/**
+ * Where the shell command `text` has the first thing that `split` may read otherwise than the shell: a
+ * comment, a here-document, PowerShell's `--%` or a curly quote. Its end if it has none.
+ */
+function readUpTo(text) {
+  const unread = ["#", "<<", "--%"].map((it) => text.indexOf(it));
+  return Math.min(text.length, ...[...unread, text.search(CURLY_QUOTES)].filter((at) => at !== -1));
+}
+
+/**
+ * Where what a shell reads as one piece, opened at `at` in `text`, ends: past the quote or the
+ * parenthesis or brace that closes it, also where it holds others (`"$(x "y")"`).
+ */
+export function past(text, at, ps) {
+  const open = [];
+  for (let i = at; i < text.length; i += 1) {
+    const c = text[i];
+    const inside = open.at(-1);
+    if (inside !== undefined && c === inside.at(-1)) {
+      open.pop();
+      if (open.length === 0) return i + 1;
+    } else if (inside === "'") {
+      continue;
+    } else if (c === (ps ? "`" : "\\")) {
+      i += 1;
+    } else if (inside === '"') {
+      if (c === "(" && text[i - 1] === "$") open.push(")");
+      else if (c === "`") open.push("`");
+    } else if (inside !== "$'") {
+      // A POSIX shell reads escapes in `$'...'`.
+      if (c === "'") open.push(!ps && text[i - 1] === "$" ? "$'" : "'");
+      else if (c === '"' || c === "`") open.push(c);
+      else if (c === "(") open.push(")");
+      else if (c === "{") open.push("}");
+    }
+  }
+  return text.length;
+}
+
+// What starts and what ends a POSIX shell's compound commands.
+const OPENERS = ["if", "while", "until", "for", "select", "case"];
+const CLOSERS = ["fi", "done", "esac"];
+
+/**
+ * Notes in `compounds`, for each compound command of a POSIX shell still open, how many parentheses and braces
+ * were open where it started: those that `segment`, `depth` deep, starts are added, and the one it ends is
+ * taken out.
+ */
+function compound(segment, text, depth, compounds) {
+  if (segment.redirect) return;
+  for (const [n, arg] of segment.args.entries()) {
+    const word = text.slice(arg.span.start, arg.span.end);
+    const closes = n === 0 && !segment.opaque && CLOSERS.includes(word);
+    if (OPENERS.includes(word)) compounds.push(depth);
+    else if (closes && compounds.at(-1) === depth) compounds.pop();
+    if (!BEFORE_COMMANDS.includes(word)) return;
+  }
+}
+
+/**
+ * Where the list of commands that `rest` is in ends, outside any quotes and groups, and whether by a single
+ * `&` (`apart`). Null where this can't tell.
+ */
+function listEnd(rest, ps) {
+  // The last character before `i` that is no blank, comments left out.
+  let last = "";
+  for (let i = 0; i < rest.length; i += 1) {
+    const c = rest[i];
+    const before = rest[i - 1] ?? " ";
+    if (c === (ps ? "`" : "\\")) {
+      i += ps && rest.startsWith("\r\n", i + 1) ? 2 : 1;
+    } else if ("'\"`({".includes(c)) {
+      const end = past(rest, i, ps);
+      const piece = rest.slice(i, end);
+      // A comment or a here-document in a command of its own may hold a quote that opens nothing.
+      const unread = piece.includes("<<") || (piece.includes("#") && /[({`]/.test(piece));
+      if (end === rest.length || unread) return null;
+      i = end - 1;
+    } else if (c === ")" || c === "}") {
+      return null;
+    } else if (c === "#" && " \t\r\n;&|".includes(before)) {
+      const end = rest.indexOf("\n", i);
+      i = (end === -1 ? rest.length : end) - 1;
+      continue;
+    } else if (c === "&" && rest[i + 1] === "&") {
+      i += 1;
+    } else if (c === "&") {
+      // One of a redirection or a `|&`, or PowerShell's call operator.
+      const joins = rest[i + 1] === ">" || "<>|".includes(before) || (ps && "&|=".includes(last));
+      if (!joins) return { at: i, apart: true };
+    } else if (c === ";" || (c === "\n" && last !== "&" && last !== "|")) {
+      return { at: i, apart: false };
+    }
+    if (!" \t\r\n".includes(c)) last = c;
+  }
+  return { at: rest.length, apart: false };
+}
+
+/**
+ * Whether a single `&` may end the list of commands that `rest` is in, which starts at something that `split`
+ * may read otherwise than the shell. `top`: whether that is in no group and no compound command.
+ */
+function mayRunApart(rest, top, ps) {
+  const unread = ps && (/@['"]|<#|--%/.test(rest) || CURLY_QUOTES.test(rest));
+  const end = top && !unread ? listEnd(rest, ps) : null;
+  if (end && !/\b(?:if|while|until|for|select|case)\b/.test(rest.slice(0, end.at))) return end.apart;
+  return /(?:^|[^&<>|])&(?:[^&>]|$)/.test(rest);
+}
+
+/**
+ * The commands of the shell command `text` that surely run, one after the other, or with all that comes
+ * before them in a list of `&&` (`x && cd y`): those in no group or block, that no `||` before them may
+ * skip and nothing after them puts in a shell of their own (`cd x | y`, `cd x &`, `cd x && y &`,
+ * `cd x && (y) &`). Up to the first thing that this may read otherwise than the shell. Each with its `words`
+ * without their quotes and where it ends. `kept`: whether nothing before it may rename, remove or replace a
+ * folder, which `keeps(name, args)` says of a command. `skippable`: whether a command after it may run
+ * although it didn't (`x && cd y; z`).
  */
 export function plainCommands(text, ps, keeps) {
-  const unread = ["#", "<<", "--%"].map((it) => text.indexOf(it));
-  unread.push(text.search(CURLY_QUOTES));
-  const limit = Math.min(text.length, ...unread.filter((at) => at !== -1));
+  const limit = readUpTo(text);
   const segments = split(text, ps);
   const found = [];
   let depth = 0;
   let kept = true;
-  for (let i = 0; i < segments.length; i += 1) {
-    const segment = segments[i];
-    if (segment.opener === "(" || segment.opener === "{") depth += 1;
-    else if (segment.opener === ")" || segment.opener === "}") depth -= 1;
+  // The first of `found` in this list, all of which a `&` at its end puts in a shell of its own.
+  let list = 0;
+  // Whether only `&&` and pipes joined the commands so far of this part of the list, which a `||` or a group
+  // ends too, and the first of `found` in it.
+  let joined = true;
+  let part = 0;
+  const endPart = () => {
+    // What starts a list surely runs.
+    for (const command of found.slice(part)) command.skippable = command.chained;
+  };
+  // The compound commands still open: a `;` in one ends no list around it.
+  const compounds = [];
+  for (const [i, segment] of segments.entries()) {
+    if ("({".includes(segment.opener ?? " ")) depth += 1;
+    else if (")}".includes(segment.opener ?? " ")) depth -= 1;
+    const outside = compounds.length === 0;
+    if (inBackground(segments, i, ps)) {
+      // A `&` in a group may have taken some of this list already.
+      found.length = Math.min(found.length, depth <= 0 && outside ? list : part);
+      part = Math.min(part, found.length);
+      list = Math.min(list, found.length);
+    } else if (depth === 0 && outside && joint(segments, i) === "start") {
+      list = found.length;
+    }
+    const last = segment.args.at(-1);
+    if (!last) {
+      // A `;` or a line end before a comment or the command's end.
+      if ("(){}".includes(segment.opener ?? " ")) joined = false;
+      continue;
+    }
+    const join = joint(segments, i);
+    const goesOn = ["and", "pipe", "redirect"].includes(join);
+    if (!goesOn) {
+      endPart();
+      part = found.length;
+    }
+    joined = join === "start" || (joined && goesOn);
+    if (!ps) compound(segment, text, depth, compounds);
+    if (last.span.end > limit || segment.args.some((arg) => arg.unsure)) {
+      endPart();
+      const top = depth === 0 && compounds.length === 0;
+      if (mayRunApart(text.slice(segment.args[0].span.start), top, ps)) found.length = list;
+      break;
+    }
+    const chained = joined && join === "and";
+    if (depth === 0 && (join === "start" || chained) && ends(segments, i) && !segment.opaque) {
+      const words = segment.args.map((arg) => arg.text);
+      found.push({ words, end: last.span.end, kept, chained, skippable: false });
+    }
+    kept &&= keepsFolders(segment, text, ps, keeps);
+  }
+  return found;
+}
+
+// What may make a command another one.
+export const DEFINES = /\b(?:alias|function|eval|source|enable)\b|\(\s*\)|(?:^|[;\n&|({])\s*\.\s/;
+// The last argument of the command before it, in a POSIX shell: `$_`, `${_}`.
+export const LAST = /\$\{?_(?!\w)/;
+
+/**
+ * Where the POSIX shell command `text` has the arguments that a command at its top only prints, and that no
+ * other command is handed: `echo '///'`, but not `echo '///' | xargs ls`, `x=$(echo '///')`,
+ * `printf -v x '///'` or `echo '///'; ls $_`. Nor in an `if`, a loop or a `case`, whose output may go on as a
+ * whole, nor what it writes in a file that a command after it may read, or where `echo` may be a command of its
+ * own or `exec` may send what it prints to a file. `prints(name)`: whether a command prints its arguments.
+ */
+export function printed(text, prints) {
+  const limit = readUpTo(text);
+  const read = text.slice(0, limit);
+  if (DEFINES.test(read) || LAST.test(text) || /\bexec\b[^;]*[<>]/.test(read)) return [];
+  const segments = split(text, false);
+  const found = [];
+  const compounds = [];
+  let depth = 0;
+  for (const [i, segment] of segments.entries()) {
+    if ("({".includes(segment.opener ?? " ")) depth += 1;
+    else if (")}".includes(segment.opener ?? " ")) depth -= 1;
+    const [, ...args] = segment.args;
     const last = segment.args.at(-1);
     if (!last) continue;
     if (last.span.end > limit || segment.args.some((arg) => arg.unsure)) break;
-    const next = segments[i + 1];
-    // `&&` and `||` go on in this shell; a single `&` or `|` may not.
-    const doubled = next?.args.length === 0 && segments[i + 2]?.opener === next.opener;
-    const line = (opener) => opener === null || opener === undefined || ";\n\r".includes(opener);
-    const ends = line(next?.opener) || ("&|".includes(next.opener) && doubled);
-    if (depth === 0 && line(segment.opener) && ends && !segment.opaque) {
-      found.push({ words: segment.args.map((arg) => arg.text), end: last.span.end, kept });
+    compound(segment, text, depth, compounds);
+    const name = invoked(segment, text);
+    if (name === null || !prints(name)) continue;
+    // Where its output goes is past its redirections: `echo x 2>/dev/null | y`.
+    let end = i;
+    while (segments[end + 1]?.redirect) end += 1;
+    // `2>&1` goes to another stream, `> 1` to a file.
+    const file = ({ args: [to], opener }) => to !== undefined
+      && !(opener === "&" && /^[12-]$/.test(to.text)) && !/^\/dev\/(?:null|stdout|stderr|tty)$/.test(to.text);
+    const readLater = segments.slice(i + 1, end + 1).some(file)
+      && segments.slice(end + 1).some((it) => it.args.length > 0);
+    const sets = name === "printf" && args[0]?.text.startsWith("-");
+    const starts = ["start", "and", "or"].includes(joint(segments, i));
+    const handsOn = sets || readLater || !ends(segments, end);
+    if (depth === 0 && compounds.length === 0 && starts && !segment.opaque && !handsOn) {
+      found.push(...args.map((arg) => arg.span));
     }
-    kept &&= keepsFolders(segment, text, ps, keeps);
+  }
+  return found;
+}
+
+/**
+ * Where the POSIX shell command `text` has the arguments of a `mkdir` at its top, which makes folders and reads
+ * nothing. None where `mkdir` may be a command of its own, or another may take its last argument (`$_`).
+ */
+export function madeFolders(text) {
+  const limit = readUpTo(text);
+  if (DEFINES.test(text.slice(0, limit)) || LAST.test(text)) return [];
+  const segments = split(text, false);
+  const found = [];
+  let depth = 0;
+  for (const [i, segment] of segments.entries()) {
+    if ("({".includes(segment.opener ?? " ")) depth += 1;
+    else if (")}".includes(segment.opener ?? " ")) depth -= 1;
+    const last = segment.args.at(-1);
+    if (!last) continue;
+    if (last.span.end > limit || segment.args.some((arg) => arg.unsure)) break;
+    const starts = ["start", "and", "or"].includes(joint(segments, i));
+    if (depth === 0 && starts && !segment.opaque && invoked(segment, text) === "mkdir") {
+      found.push(...segment.args.slice(1).map((arg) => arg.span));
+    }
   }
   return found;
 }
@@ -414,10 +790,15 @@ function split(text, ps) {
   }
   for (const each of segments.flatMap((segment) => segment.args)) {
     const raw = text.slice(each.span.start, each.span.end);
-    each.moves ||= ps && each.text === "";
-    each.unsure ||= /[`\n\r]/.test(raw)
+    // Windows PowerShell puts a quote after an argument with a blank in it, which a backslash escapes.
+    const escapesEnd = each.text.endsWith("\\") && /\p{White_Space}/u.test(each.text);
+    each.moves ||= ps && (each.text === "" || escapesEnd);
+    // To PowerShell itself a backslash before a quote is one like any other: `'\\'`, or `"\\"` alone.
+    const escaped = ps ? raw.includes('\\"') && !/^"[^"]*"$/.test(raw) : /\\['"]/.test(raw);
+    each.unsure ||= escaped
+      || /[`\n\r]/.test(raw)
       || CURLY_QUOTES.test(raw)
-      || ['\\"', "\\'", "$(", "${", '""'].some((s) => raw.includes(s))
+      || ["$(", "${", '""'].some((s) => raw.includes(s))
       || each.text.includes('"');
   }
   return segments;
