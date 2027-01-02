@@ -532,7 +532,11 @@ impl AttemptLog {
 
     pub(crate) fn check(&self, result: &crate::evidence::CheckResult, how: &str) {
         let mut log = self.0.lock().unwrap();
-        let text = format!("check {} {how}", result.name);
+        let mut text = format!("check {} {how}", result.name);
+        if let Some(note) = crate::changed_tests::unmapped_note(result) {
+            text.push_str("; ");
+            text.push_str(note);
+        }
         log.push(EventKind::Check, Some(result.passed), &text);
         if let Some(line) = log.lines.last_mut() {
             line.toolchain.clone_from(&result.toolchain);

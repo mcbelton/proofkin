@@ -5,7 +5,7 @@
 //! effort, as the check it serves: the sandbox is what keeps a command in its workspace.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -88,8 +88,45 @@ const MOST_LISTS: usize = 256;
 /// How many places one command may have looked up ([`Lookups`]): a script's words may each count
 /// from many folders.
 const MOST_LOOKUPS: usize = 10_000;
+
+/// How many variables may take their value from one another before the last may have none.
+const MOST_VARIABLES: usize = 50;
 const TOO_MANY: &str = "this command names too many places for Proofkin to look each one up: \
      write a long text with your file tools, or split the command";
+
+/// The variables that a shell sets itself, or lets no command set, in lowercase.
+const AUTOMATIC: &[&str] = &[
+    "_",
+    "args",
+    "error",
+    "event",
+    "executioncontext",
+    "false",
+    "foreach",
+    "home",
+    "host",
+    "input",
+    "lineno",
+    "matches",
+    "myinvocation",
+    "null",
+    "oldpwd",
+    "optarg",
+    "pid",
+    "ppid",
+    "profile",
+    "pshome",
+    "pwd",
+    "random",
+    "reply",
+    "seconds",
+    "shellid",
+    "switch",
+    "this",
+    "true",
+    "uid",
+    "euid",
+];
 
 /// What uses a path in PowerShell's own process, whose folder `cd` doesn't change: a type's method
 /// (`[IO.File]::ReadAllText`, `$file::Exists`) or a new object. The name of a plain type is in the
@@ -246,10 +283,19 @@ struct Lookups {
     resolved: Seen<Option<PathBuf>>,
     /// The places that names with wildcards lead to.
     matches: Seen<Vec<Match>>,
-    /// The names in each folder, in lowercase.
-    lists: Seen<Vec<String>>,
+    /// What each name in each folder is, in lowercase.
+    lists: Seen<BTreeMap<String, Entry>>,
     /// Whether Proofkin's profiles are anywhere below a place ([`Places::below`]).
     below: Seen<bool>,
+}
+
+/// What a folder's list says of a name in it.
+#[derive(Clone, Copy, PartialEq)]
+enum Entry {
+    Folder,
+    File,
+    /// It is a link, or may be one.
+    Link,
 }
 
 /// A place that names with wildcards lead to, and the last name it was found by, which a link may
@@ -367,6 +413,157 @@ fn url(word: &str) -> Option<Link> {
     )
 }
 
+/// Whether `name`, what a `\` has after it and before `next`, is an escape and not the start of a
+/// folder's name (`'\U' + 'sers'`): one character that is no letter (`\.`, `\$`, `\0`), or a letter
+/// that a regex (`\b`, `\d`, `\p{L}`, `\k<name>`) or a text (`\n`, `\t`) has there.
+fn escapes(name: &str, next: Option<char>) -> bool {
+    let mut chars = name.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    !c.is_alphabetic()
+        || "bBdDsSwWAzZGnrtfvae".contains(c)
+        || ("pPkux".contains(c) && matches!(next, Some('{' | '<')))
+}
+
+/// Whether `word` is two or more slashes of one kind and nothing else, by which PowerShell finds
+/// nothing: `\\` and `//`, but not `\` or `\/`, the drive's root.
+fn names_nothing(word: &str) -> bool {
+    word.len() > 1
+        && ['/', '\\']
+            .iter()
+            .any(|one| word.chars().all(|c| c == *one))
+}
+
+/// Where the value or the word that ends at `end` of the PowerShell command `text` starts, its type,
+/// indexes and methods with it: `$x.Trim()`, `[string]$x`, `(gc a.txt).Length`.
+fn value_from(text: &str, end: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = end;
+    while let Some(&last) = at.checked_sub(1).map(|before| &bytes[before]) {
+        let open = match last {
+            b')' => b'(',
+            b']' => b'[',
+            b'}' => b'{',
+            b'\'' | b'"' => last,
+            _ if last.is_ascii_alphanumeric() || b"_.:$@-".contains(&last) || !last.is_ascii() => {
+                at -= 1;
+                continue;
+            }
+            _ => break,
+        };
+        let mut inner = 0;
+        let opened = bytes[..at - 1].iter().rposition(|&c| {
+            let found = c == open && inner == 0;
+            inner += i32::from(c == last) - i32::from(c == open);
+            found
+        });
+        match opened {
+            Some(opened) => at = opened,
+            None => break,
+        }
+    }
+    at
+}
+
+/// Whether PowerShell reads the value that ends at `end` of `text` in an expression, and not as an
+/// argument of a command: `$y = $x -replace ...`, but not `rg $x -replace ...`.
+fn in_expression(text: &str, mut end: usize) -> bool {
+    let mut read = false;
+    loop {
+        let before = text[..end].trim_end_matches([' ', '\t']);
+        match before.chars().next_back() {
+            None | Some(';' | '\n' | '\r' | '{' | '(' | '|') => return read,
+            Some('&') => return read && before.ends_with("&&"),
+            Some(',' | '+') => {
+                end = before.len() - 1;
+                continue;
+            }
+            Some('=') => {
+                let set = &before[..before.len() - 1];
+                end = set.trim_end_matches(['+', '-', '*', '/', '%', '?']).len();
+                continue;
+            }
+            Some(_) => {}
+        }
+        let from = value_from(text, before.len());
+        let word = &before[from..];
+        let named = |word: &str| !word.is_empty() && word.bytes().all(|c| c.is_ascii_alphabetic());
+        let value = word.starts_with(['$', '\'', '"', '(', '[', '@'])
+            || (!word.is_empty() && word.bytes().all(|c| c.is_ascii_digit()));
+        let operator = read && word.strip_prefix('-').is_some_and(named);
+        if !(value || operator) {
+            return read && ["return", "in"].contains(&word.to_lowercase().as_str());
+        }
+        read = true;
+        end = from;
+    }
+}
+
+/// Whether the quoted `\` or `\\` at `span` in the PowerShell command `text` is what another text is
+/// only searched, split or trimmed by, or has replaced: `$x -replace '\\', '/'`, `$x.Split('\')`. Not
+/// where a command takes it: `rg x -replace '\'` and `ls a.Split('\')` look in the drive's root. What a
+/// method takes may have other values before it (`$x.Replace($root + '\', '')`), and an operator's text
+/// may be escaped (`$x -replace [regex]::Escape('\')`).
+fn takes_apart<'a>(text: &'a str, span: &Range<usize>) -> bool {
+    const ESCAPE: &str = "[regex]::escape";
+    const METHODS: &[&str] = &[
+        "contains",
+        "endswith",
+        "indexof",
+        "lastindexof",
+        "replace",
+        "split",
+        "startswith",
+        "trim",
+        "trimend",
+        "trimstart",
+    ];
+    let (before, after) = (&text[..span.start], &text[span.end..]);
+    let quoted = ["'", "\""].iter().find_map(|quote| {
+        before
+            .strip_suffix(quote)
+            .filter(|_| after.starts_with(quote))
+    });
+    let trimmed = |it: &'a str| it.trim_end_matches([' ', '\t']);
+    let Some(mut before) = quoted.map(trimmed) else {
+        return false;
+    };
+    // Where the last name of a text starts, with the `.`, `-` or `:` before it.
+    let last = |it: &str| it.rfind(|c: char| !c.is_ascii_alphanumeric());
+    let operates = |it: &str| {
+        last(it).is_some_and(|from| {
+            patterns::OPERATORS.contains(&it[from..].to_lowercase().as_str())
+                && in_expression(text, from)
+        })
+    };
+    let added = before.ends_with('+');
+    while let Some(values) = before.strip_suffix('+').map(trimmed) {
+        let from = value_from(text, values.len());
+        if !values[from..].starts_with(['$', '\'', '"', '(', '[']) {
+            return false;
+        }
+        before = trimmed(&values[..from]);
+    }
+    let Some(call) = before.strip_suffix('(') else {
+        return !added && operates(before);
+    };
+    let split = call.len().checked_sub(ESCAPE.len());
+    if let Some((before, name)) = split.and_then(|at| call.split_at_checked(at))
+        && name.eq_ignore_ascii_case(ESCAPE)
+    {
+        return operates(trimmed(before));
+    }
+    last(call).is_some_and(|from| {
+        // Among a command's arguments, only a variable and what is in parentheses have methods.
+        let value = &text[value_from(text, from)..from];
+        let name = call[from..].to_lowercase();
+        name.strip_prefix('.')
+            .is_some_and(|method| METHODS.contains(&method))
+            && (value.starts_with(['$', '(', '@']) || in_expression(text, from))
+    })
+}
+
 /// Whether the `/` or `//` at `span` in `text`, code in a string or a script, divides two values
 /// rather than names the root: `print(10 / 3)`, `x = total / n`. Not in a command of its own
 /// (`ls / x`).
@@ -386,14 +583,219 @@ fn divides(text: &str, span: &Range<usize>) -> bool {
         && BEFORE.is_match(&text[line..span.start])
 }
 
+/// Whether the quoted slashes at `span` of a script `text` are a text it works with, not a path:
+/// what a method splits, joins or replaces by or looks for (`s.split('/')`, `'/'.join(names)`,
+/// `s.replace('/', '-')`), what a value is compared with or looked for in (`c == '/'`, `'/' in s`),
+/// or what comes after another text (`a + '/' + b`). Not what another function takes, which may
+/// list the root (`os.listdir('/')`, `os.path.join('/', 'etc')`), nor what may start a path: a text
+/// before a name (`'/' + name`, `a + '/' + 'etc'`), or one joined after an empty one
+/// (`'/'.join(['', 'etc'])`).
+fn separates(text: &str, span: &Range<usize>) -> bool {
+    /// How much of the line before a slash is read.
+    const MOST: usize = 200;
+    static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+        let methods = "split|rsplit|partition|rpartition|strip|lstrip|rstrip|count|find|rfind|\
+                       index|rindex|startswith|endswith|startsWith|endsWith|indexOf|lastIndexOf|\
+                       includes";
+        let replaced = r"\.(?:replace|replaceAll)\([^()\n]*,\s*";
+        Regex::new(&format!(
+            r"(?:\.(?:{methods})\(\s*|{replaced}|[=!]=\s*|\bsep\s*=\s*)$"
+        ))
+        .expect("valid regex")
+    });
+    static ADDED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[0-9A-Za-z_)\]]\s*\+\s*$").expect("valid regex"));
+    static REPLACED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\.(?:replace|replaceAll)\(\s*$").expect("valid regex"));
+    static JOINED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\.join\(\s*$").expect("valid regex"));
+    // What moves a file or puts a path together, and a text or a list that is written out there:
+    // `'a'.replace('a', '/')`, `['', 'etc'].join('/')`.
+    static PATHS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?i)(?:(?:\bos|['"])\.replace(?:all)?\([^()\n]*|(?:path|posix|win32|file)\.join\(\s*"#,
+            r#"|\[\s*(?:''|"")\s*,[^\[\]\n]*\]\s*\.join\(\s*)$"#,
+        ))
+        .expect("valid regex")
+    });
+    static AFTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[ \t]*[=!]=|[ \t]+(?:not[ \t]+)?in\b|\.join\()").expect("valid regex")
+    });
+    static TEXT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^\+[ \t]*['"]"#).expect("valid regex"));
+    static ROOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^\.join\(\s*[\[(]*\s*(?:''|"")\s*,"#).expect("valid regex"));
+    let (before, after) = (&text[..span.start], &text[span.end..]);
+    let quoted = ["'", "\""]
+        .iter()
+        .find_map(|quote| before.strip_suffix(quote).zip(after.strip_prefix(quote)));
+    let Some((before, after)) = quoted else {
+        return false;
+    };
+    let from = before
+        .char_indices()
+        .rev()
+        .take(MOST)
+        .take_while(|&(_, c)| c != '\n')
+        .last()
+        .map_or(before.len(), |(at, _)| at);
+    let before = &before[from..];
+    let next = after.trim_start_matches([' ', '\t']);
+    !PATHS.is_match(before)
+        && !ROOTED.is_match(after)
+        && (BEFORE.is_match(before)
+            || (ADDED.is_match(before) && !TEXT.is_match(next))
+            || (REPLACED.is_match(before) && next.starts_with(','))
+            || (JOINED.is_match(before) && next.starts_with(')'))
+            || AFTER.is_match(after))
+}
+
+/// Whether arithmetic in the POSIX shell command `text` may set the variable `name`:
+/// `(( x = 0 ))`, `$((x++))`.
+fn calculates(text: &str, name: &str) -> bool {
+    // Where a shell may read arithmetic: also `$[x++]`, `${a[x++]}` and `[[ x++ -eq 0 ]]`.
+    static ARITHMETIC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\(\(|\$\[|\[\[|\$\{|\w\[").expect("valid regex"));
+    ARITHMETIC.is_match(text) && {
+        let name = regex::escape(name);
+        let sets = Regex::new(&format!(
+            concat!(
+                r"(?:^|[^\w$]){name}(?:\[[^\]]*\])?",
+                r"(?:\s*(?:\+\+|--|(?:[-+*/%&^|]|<<|>>)=)|\s+=(?:[^=]|$))",
+                r"|(?:\+\+|--)\s*{name}\b",
+            ),
+            name = name
+        ));
+        sets.expect("valid regex").is_match(text)
+    }
+}
+
+/// The text that the shell command `text`, PowerShell's (`ps`) or a POSIX shell's, gives the
+/// variable `name`, if it does so once, as it is written there, and nothing else in the command
+/// may change it. Whether that runs before a word is for [`Scan`].
+fn literal_value<'t>(text: &'t str, name: &str, ps: bool) -> Option<&'t str> {
+    // What may change any variable: code from elsewhere, and in PowerShell a function's own ones.
+    static CHANGES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:eval|source|trap|alias|IFS)\b|(?:^|[;\n&|({])\s*\.\s")
+            .expect("valid regex")
+    });
+    static PS_CHANGES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:param|function|filter|import-module|ipmo)\b|variable|\[ref\]|<#|--%",
+            r"|(?:^|[;\n&|({])\s*\.\s",
+        ))
+        .expect("valid regex")
+    });
+    static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        let value = "[0-9A-Za-z_./-]+";
+        Regex::new(&format!(
+            r#"^(?:'({value})'|"({value})"|({value}))[ \t]*(?:[;\n]|&&|$)"#
+        ))
+        .expect("valid regex")
+    });
+    static PS_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        let value = r"(?:[A-Za-z]:)?[0-9A-Za-z_./\\ -]+";
+        Regex::new(&format!(
+            r#"^[ \t]*(?:'({value})'|"({value})")[ \t]*(?:[;\r\n]|&&|$)"#
+        ))
+        .expect("valid regex")
+    });
+    let changes = if ps { &PS_CHANGES } else { &CHANGES };
+    if changes.is_match(text) || text.contains(patterns::CURLY_QUOTES) {
+        return None;
+    }
+    // A line that goes on in the next one may part a name from what sets it, or cut it in two.
+    let goes_on = if ps {
+        ["`\n", "`\r\n"]
+    } else {
+        ["\\\n", "\\\r\n"]
+    };
+    if goes_on.iter().any(|it| text.contains(it)) || (!ps && calculates(text, name)) {
+        return None;
+    }
+    let escaped = regex::escape(name);
+    let (case, sets) = match ps {
+        // Also as one of several (`$x, $y = ...`), in a scope (`$script:x = ...`), by a loop
+        // (`$x in`, `$x++`), and by a command that names it (`sv x ..`, `-OutVariable +x`).
+        true => (
+            "(?i)",
+            vec![
+                format!(r"(?:--|\+\+)\$\{{?{escaped}\b"),
+                format!(r"\$\{{?(?:\w+:)?{escaped}\}}?[\s)\]]*(?:[-+*/%?]*=|,|--|\+\+|in\b)"),
+                format!(r"\b(?:sv|nv|gv|clv|rv|si|set)\b[^;\n]*[^\w$]{escaped}\b"),
+                format!(r#"-\w*v\w*[ \t:]+['"]?\+?{escaped}\b"#),
+            ],
+        ),
+        // Also where it has no value (`${x:=...}`), and by a command that names it (`read x`).
+        false => {
+            let setters = "for|select|read|mapfile|readarray|unset|declare|typeset|local|readonly|\
+                           let|getopts|coproc|printf|wait";
+            (
+                "",
+                vec![
+                    format!(r"\$\{{{escaped}:?="),
+                    format!(r"\b{escaped}(?:\[[^\]]*\])?\+?="),
+                    format!(r"\b(?:{setters})\b[^;\n]*[^\w$]{escaped}\b"),
+                ],
+            )
+        }
+    };
+    let sets = Regex::new(&format!("{case}(?:{})", sets.join("|"))).expect("valid regex");
+    let mut found = sets.find_iter(text);
+    let (Some(only), None) = (found.next(), found.next()) else {
+        return None;
+    };
+    let named = only.as_str().strip_suffix('=')?;
+    let (named, value) = match ps {
+        true => {
+            let named = named.trim_end_matches([' ', '\t']).strip_prefix('$')?;
+            (named.eq_ignore_ascii_case(name), &PS_VALUE)
+        }
+        false => (named == name, &VALUE),
+    };
+    // A type before it may make another value of the text: `[int]$x = '007'`.
+    let before = text[..only.start()].trim_end();
+    let typed = before.ends_with(']') && !before.to_lowercase().ends_with("[string]");
+    if typed || !named {
+        return None;
+    }
+    let found = value.captures(&text[only.end()..])?;
+    Some(found.iter().skip(1).flatten().next()?.as_str())
+}
+
 /// Whether the shell command `text`, PowerShell's (`ps`) or a POSIX shell's, may give the variable
-/// `name` (`x`, `env:x`) no value: it unsets it, or sets it to an empty text or another variable's
-/// (`x=`, `$x = $y`).
-fn emptied(text: &str, name: &str, ps: bool) -> bool {
+/// `name` (`x`, `env:x`) no value: it unsets it, or sets it to an empty text or to that of other
+/// variables (`x=`, `$x = $y`), none of which has one there as `has` says of its name and place.
+/// `strict`: also to a part of another's that may be empty (`${y%/*}`, `$@`, `$y.z`, `$args[0]`), or
+/// to what a command prints ([`before_output`]).
+fn emptied(
+    text: &str,
+    name: &str,
+    ps: bool,
+    strict: bool,
+    has: &dyn Fn(&str, usize) -> bool,
+) -> bool {
     static VALUES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\$[\w:]+|\$\{\w+\}").expect("valid regex"));
+        LazyLock::new(|| Regex::new(r"\$([\w:]+)|\$\{(\w+)\}").expect("valid regex"));
     static WORKING: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\$(?:PWD\b|\{PWD\})").expect("valid regex"));
+    static PARTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\$\{[^{}]*\}|\$[@*!-]|\$[\w:]+(?:\.\w+|\[[^\]]*\])*").expect("valid regex")
+    });
+    // All of another's value, the text it gets where that has none (`${y:-build}`), and a number.
+    static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\$(?:[\w:]+|\{\w+\}|\{\w+:[-=?][^$]+\}|\{#\w+\})$").expect("valid regex")
+    });
+    // What clears or removes a variable of PowerShell's may name it by a pattern (`clv *`).
+    static CLEARS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:(?:clear|remove)-variable|clv|rv)\b|(?:^|[^\w${])(?:variable|(env)):")
+            .expect("valid regex")
+    });
+    let environment = name.to_lowercase().starts_with("env:");
+    let clears = |it: Captures<'_>| environment || it.get(1).is_none();
+    if ps && CLEARS.captures_iter(text).any(clears) {
+        return true;
+    }
     let case = if ps { "(?i)" } else { "" };
     let regex = |pattern: String| Regex::new(&format!("{case}{pattern}")).expect("valid regex");
     // What names the working folder's variable beside a `read` rarely sets it: `read x < $PWD/y`.
@@ -405,56 +807,96 @@ fn emptied(text: &str, name: &str, ps: bool) -> bool {
     if regex(format!(r"\b{unsets}{name}\b")).is_match(text) {
         return true;
     }
+    // What a command that is given the variable's name sets it to may be empty.
+    let gives = match ps {
+        true => format!(
+            concat!(
+                r"\b(?:set-variable|new-variable|sv|nv|set)[ \t](?:[^;\n]*[^\w${{])?{name}\b",
+                r"|-(?:(?:out|error|warning|information|pipeline|session)v\w*|[oewip]v)",
+                r#"[ \t:]+['"]?\+?{name}\b"#,
+            ),
+            name = name
+        ),
+        false => format!(
+            concat!(
+                r#"\bprintf[ \t]+-v[ \t]*['"]?{name}\b"#,
+                r"|\b(?:mapfile|readarray)\b[^;\n]*[^\w${{]{name}\b",
+            ),
+            name = name
+        ),
+    };
+    if regex(gives).is_match(text) {
+        return true;
+    }
+    // Not with what closes the block or the list that it is in: `param($x = $y)`.
     let sets = regex(match ps {
-        true => format!(r"\${name}[ \t]*=[ \t]*([^\s;|&]*)"),
-        false => format!(r"(?:^|[^\w$]){name}=([^\s;|&]*)"),
+        true => format!(r"\${name}[ \t]*=[ \t]*((?:\$\{{\w+\}}|[^\s;|&),}}])*)"),
+        false => format!(r"(?:^|[^\w$]){name}=([^\s;|&)]*)"),
     });
     sets.captures_iter(text).any(|found| {
-        let value = found.get(1).expect("a group that always matches").as_str();
-        let bare = value.replace(['\'', '"'], "");
-        VALUES
-            .replace_all(&WORKING.replace_all(&bare, "/"), "")
-            .is_empty()
+        let value = found.get(1).expect("a group that always matches");
+        let sure = match strict {
+            true => before_output(text, value.range(), ps),
+            false => value.as_str(),
+        };
+        let bare = sure.replace(['\'', '"'], "");
+        let mut bare = WORKING.replace_all(&bare, "/").into_owned();
+        if strict {
+            let whole = |part: &Captures<'_>| match WHOLE.is_match(&part[0]) {
+                true => part[0].to_owned(),
+                false => String::new(),
+            };
+            bare = PARTS.replace_all(&bare, whole).into_owned();
+        }
+        VALUES.replace_all(&bare, "").is_empty()
+            && !VALUES.captures_iter(&bare).any(|from| {
+                let from = from.get(1).or(from.get(2)).map_or("", |it| it.as_str());
+                has(from, value.start())
+            })
     })
 }
 
-/// Where what a shell reads as one piece, opened at `at` in `text`, ends: past the quote or the
-/// parenthesis or brace that closes it, also where it holds others (`"$(x "y")"`).
-fn past(text: &str, at: usize, ps: bool) -> usize {
-    /// Stands for the quote of a POSIX shell's `$'...'`, in which it reads escapes.
-    const ESCAPED: u8 = b'$';
-    let bytes = text.as_bytes();
-    let escape = if ps { b'`' } else { b'\\' };
-    let mut open: Vec<u8> = Vec::new();
-    let mut i = at;
-    while let Some(&c) = bytes.get(i) {
-        let dollar = i > 0 && bytes[i - 1] == b'$';
-        match open.last() {
-            Some(&inside) if c == inside || (inside == ESCAPED && c == b'\'') => {
-                open.pop();
-                if open.is_empty() {
-                    return i + 1;
-                }
-            }
-            Some(b'\'') => {}
-            _ if c == escape => i += 1,
-            Some(b'"') => match c {
-                b'(' if dollar => open.push(b')'),
-                b'`' => open.push(c),
-                _ => {}
-            },
-            Some(&ESCAPED) => {}
-            _ => match c {
-                b'\'' if !ps && dollar => open.push(ESCAPED),
-                b'\'' | b'"' | b'`' => open.push(c),
-                b'(' => open.push(b')'),
-                b'{' => open.push(b'}'),
-                _ => {}
-            },
-        }
-        i += 1;
+/// The start of a variable's value, at `value` in the shell command `text`, up to what a command
+/// prints there, which may be nothing: `$(x)`, or PowerShell's `gc x`. All of it where that is
+/// surely something, as a new temp folder is.
+fn before_output(text: &str, value: Range<usize>, ps: bool) -> &str {
+    static PRINTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^"?(?:\$\(|`)(?:mktemp(?:[ \t]+-d)?|pwd(?:[ \t]+-P)?)[)`]"#)
+            .expect("valid regex")
+    });
+    let found = &text[value.clone()];
+    if ps {
+        let text = found.starts_with(|c: char| "'\"$".contains(c) || c.is_ascii_digit());
+        let end = found.find('(').unwrap_or(found.len());
+        return match text {
+            true => found[..end].trim_end_matches('$'),
+            false => "",
+        };
     }
-    text.len()
+    let outputs = [found.find("$("), found.find('`')];
+    let Some(end) = outputs.into_iter().flatten().min() else {
+        return found;
+    };
+    let other = || patterns::DEFINES.is_match(text) || sets_temp(text);
+    if PRINTS.is_match(&text[value.start..]) && !other() {
+        return found;
+    }
+    let sure = &found[..end];
+    // Where it is another's default: `${x:-$(y)}`.
+    match sure.rfind("${") {
+        Some(open) if !sure[open..].contains('}') => &sure[..open],
+        _ => sure,
+    }
+}
+
+/// Whether the POSIX shell command `text` may change the shell's arguments (`$1`), and so leave
+/// one without a value: `shift`, `set --`, but not `set -e`.
+fn gives_arguments(text: &str) -> bool {
+    static GIVES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bshift\b|\bset[ \t]+(?:[^-+\s]|[^;&|\n]*--(?:[\s;&|]|$))")
+            .expect("valid regex")
+    });
+    GIVES.is_match(text)
 }
 
 /// What closes the POSIX shell's compound command that `word` opens.
@@ -479,6 +921,35 @@ struct List {
     /// Whether what comes may be skipped, also after a command that ran.
     skipped: bool,
     either: bool,
+    /// Whether the next command is skipped only where the variable has a value: `[ -n "$x" ] ||`.
+    tested: bool,
+}
+
+/// The branches of an `if`, a `case` or a `switch` so far.
+#[derive(Clone, Copy)]
+struct Branches {
+    /// Whether each of them gives the variable a value, and whether one of them surely runs:
+    /// `else`, `*)` or `default`.
+    all: bool,
+    other: bool,
+    /// Whether one of a `case` has begun that no `;;` has ended.
+    open: bool,
+}
+
+impl Default for Branches {
+    fn default() -> Self {
+        Self {
+            all: true,
+            other: false,
+            open: false,
+        }
+    }
+}
+
+impl Branches {
+    fn given(self) -> bool {
+        self.all && self.other
+    }
 }
 
 /// A statement so far, and the kind of word it is in.
@@ -488,12 +959,16 @@ struct Statement {
     /// Whether it has more than assignments, and is one of [`DECLARERS`].
     runs: bool,
     declares: bool,
-    /// Whether it sets the variable.
+    /// Whether it sets the variable, or a compound command in it does whichever branch runs.
     sets: bool,
+    given: bool,
     /// Whether it takes a pipe, and has a redirection's target next.
     piped: bool,
     target: bool,
     word: Option<Word>,
+    /// The branches of PowerShell's `if` in it, and where what follows its last block starts.
+    branches: Option<Branches>,
+    after: usize,
 }
 
 #[derive(PartialEq)]
@@ -505,10 +980,23 @@ enum Word {
     Plain,
 }
 
+/// What a block of PowerShell's is.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Kind {
+    #[default]
+    Plain,
+    /// What an `if` or a `switch` runs in one case.
+    Branch,
+    Switch,
+    /// A `param(...)`.
+    Parameters,
+}
+
 /// A block of a command, or all of it.
 #[derive(Default)]
 struct Block {
     closer: Option<&'static str>,
+    kind: Kind,
     /// Whether the variable surely has a value where it starts, and after its lists so far.
     entry: bool,
     sure: bool,
@@ -516,55 +1004,97 @@ struct Block {
     loops: bool,
     list: List,
     statement: Statement,
+    /// Its branches, if it is a POSIX shell's `if` or `case`, or a `switch`.
+    branches: Branches,
     /// Where the statement starts.
     from: usize,
 }
 
-/// A command as [`assigned`] reads it, up to `i`.
-struct Scan<'a> {
+/// A shell command as [`Scan`] reads it.
+#[derive(Clone)]
+struct Command<'a> {
     text: &'a str,
-    name: &'a str,
     ps: bool,
     /// Whether a shell may run its quoted text.
     runs_text: bool,
     /// Its here-strings and here-documents ([`bodies`]).
-    bodies: Vec<(Range<usize>, bool)>,
+    bodies: Rc<[(Range<usize>, bool)]>,
+    /// Past the first thing in PowerShell after which no quote is sure: a curly one, or `--%`.
+    unsure: Option<usize>,
+}
+
+/// Where a shell command gives the variable `name` a value, read up to `i`.
+struct Scan<'a> {
+    command: Command<'a>,
+    name: String,
+    /// Where it starts to read.
+    first: usize,
+    /// Whether only a plain assignment counts and the variable of a loop over words, and not what
+    /// the branches of an `if` and the like, a test, a parameter's default or a counter give it.
+    plain: bool,
     /// The blocks that are open: the first is never closed.
     blocks: Vec<Block>,
     i: usize,
-    /// Whether the lines after this one are a here-document's.
+    /// Whether the lines after this one are a here-document's, and whether they start here.
     awaits: bool,
+    lines: bool,
+    /// Whether it may have read the command otherwise than its shell.
+    lost: bool,
+    /// Where the last quoted or comment text that it read starts and ends.
+    piece: Option<(usize, usize)>,
+    /// The last quoted text that it read as the command of a shell of its own.
+    inner: Option<Box<Self>>,
 }
 
-/// Whether the shell command `text` surely gives the variable `name` a value before `at`, and in the
-/// same shell: by an assignment that nothing skips and no block holds that ends before `at`
-/// (`x=build; `, `a && x=build && `), or as the variable of the loop that `at` is in. False where this
-/// may read `text` otherwise than its shell. Text that another shell may run (`runs_text`) knows only
-/// what is set there.
-fn assigned(text: &str, name: &str, ps: bool, at: usize, runs_text: bool) -> bool {
-    let before = &text[..at];
-    if ps && (before.contains(patterns::CURLY_QUOTES) || before.contains("--%")) {
-        return false;
+impl<'a> Scan<'a> {
+    fn new(command: Command<'a>, name: &str, first: usize, plain: bool) -> Self {
+        let mut scan = Self {
+            command,
+            name: name.to_owned(),
+            first,
+            plain,
+            blocks: Vec::new(),
+            i: first,
+            awaits: false,
+            lines: false,
+            lost: false,
+            piece: None,
+            inner: None,
+        };
+        scan.restart();
+        scan
     }
-    let mut scan = Scan {
-        text,
-        name,
-        ps,
-        runs_text,
-        bodies: bodies(text),
-        blocks: vec![Block::default()],
-        i: 0,
-        awaits: false,
-    };
-    while scan.i < at {
-        if let Some(set) = scan.read(at) {
-            return set;
+
+    fn restart(&mut self) {
+        self.i = self.first;
+        self.blocks = vec![Block {
+            from: self.first,
+            ..Block::default()
+        }];
+        (self.awaits, self.lines, self.lost) = (false, false, false);
+    }
+
+    /// Whether the command surely gives the variable a value before `at`, and in the same shell: by an
+    /// assignment that nothing skips and no block holds that ends before `at` (`x=build; `,
+    /// `a && x=build && `), by one in each branch of an `if`, a `case` or a `switch`, or as the variable
+    /// of the loop that `at` is in. False where this may read the command otherwise than its shell. Text
+    /// that another shell may run knows only what is set there. Each call goes on from where the one
+    /// before it stopped, so that a command with many words is read once.
+    fn set_at(&mut self, at: usize) -> bool {
+        if self.command.unsure.is_some_and(|end| end <= at) {
+            return false;
         }
+        if at < self.i {
+            self.restart();
+        }
+        while (self.i < at || self.lines) && !self.lost {
+            if let Some(set) = self.read(at) {
+                return set;
+            }
+        }
+        !self.lost && self.set()
     }
-    scan.set()
-}
 
-impl Scan<'_> {
     fn here(&mut self) -> &mut Block {
         self.blocks.last_mut().expect("the first block stays")
     }
@@ -582,15 +1112,88 @@ impl Scan<'_> {
         *sure || list.ran || list.chained || before
     }
 
-    fn open(&mut self, closer: &'static str, loops: bool) {
+    /// Gives up: what comes may not be what it seems.
+    fn lose(&mut self) -> Option<bool> {
+        self.lost = true;
+        Some(false)
+    }
+
+    /// Where the piece that starts here ends, as `end` finds it, once for all of the words in it.
+    fn piece(&mut self, end: impl FnOnce(&str) -> usize) -> usize {
+        match self.piece {
+            Some((from, to)) if from == self.i => to,
+            _ => {
+                let to = end(self.command.text);
+                self.piece = Some((self.i, to));
+                to
+            }
+        }
+    }
+
+    /// Whether the variable surely has a value at `at` in the text from `from` on, which a shell of
+    /// its own reads.
+    fn inner(&mut self, from: usize, at: usize) -> bool {
+        if self.inner.as_ref().is_none_or(|it| it.first != from) {
+            let inner = Scan::new(self.command.clone(), &self.name, from, self.plain);
+            self.inner = Some(Box::new(inner));
+        }
+        self.inner.as_mut().is_some_and(|it| it.set_at(at))
+    }
+
+    fn open(&mut self, closer: &'static str, kind: Kind, loops: bool) {
         let set = self.set() || loops;
         self.blocks.push(Block {
             closer: Some(closer),
+            kind,
             entry: set,
             sure: set,
             from: self.i,
             ..Block::default()
         });
+    }
+
+    /// Ends the block that the `)` or `}` here closes.
+    fn close(&mut self) {
+        // What comes last in it needs no separator.
+        self.end("");
+        let set = self.set();
+        let block = self.blocks.pop().expect("a block is open");
+        self.i += 1;
+        let (i, plain) = (self.i, self.plain);
+        let here = self.here();
+        if block.closer == Some("}") {
+            here.statement.after = i;
+        }
+        match (block.kind, &mut here.statement.branches) {
+            (Kind::Plain, _) => {}
+            (Kind::Parameters, _) => here.sure |= set && !plain,
+            (Kind::Switch, _) => here.statement.given |= block.branches.given(),
+            (Kind::Branch, _) if here.kind == Kind::Switch => here.branches.all &= set,
+            (Kind::Branch, Some(branches)) => {
+                branches.all &= set;
+                here.statement.given |= branches.given();
+            }
+            (Kind::Branch, None) => {}
+        }
+    }
+
+    /// Whether PowerShell's `break` or `continue` is here, first in its statement.
+    fn leaves(&mut self) -> bool {
+        static LEAVES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^(?:break|continue)\b").expect("valid regex"));
+        let (text, i) = (self.command.text, self.i);
+        let here = self.here();
+        let from = here.from.max(here.statement.after);
+        text[from..i].trim().is_empty() && LEAVES.is_match(&text[i..])
+    }
+
+    /// Ends the branch that PowerShell's `break` or `continue` here leaves: no later one in it sets
+    /// the variable.
+    fn leave(&mut self) {
+        let set = self.set();
+        for block in self.blocks.iter_mut().filter(|it| it.kind == Kind::Switch) {
+            block.branches.all &= set;
+        }
     }
 
     /// Starts another branch of the block: what the one before it set may not be.
@@ -601,13 +1204,27 @@ impl Scan<'_> {
         here.statement = Statement::default();
     }
 
-    /// Reads the text from `at` as a shell of its own does.
-    fn restart(&mut self, at: usize) {
-        self.i = at;
-        self.blocks = vec![Block {
-            from: at,
-            ..Block::default()
-        }];
+    /// Ends a branch of a POSIX shell's `if` or `case`.
+    fn end_branch(&mut self) {
+        let set = self.set();
+        let branches = &mut self.here().branches;
+        branches.all &= set;
+        branches.open = false;
+    }
+
+    /// Starts the branch of a `case` whose pattern's `)` is right before here.
+    fn pattern(&mut self) {
+        let from = self.here().from;
+        let pattern = self.command.text[from..self.i - 1].trim_end();
+        let any = pattern.strip_suffix('*').is_some_and(|before| {
+            before.is_empty() || before.ends_with(|c: char| c.is_whitespace() || "(|".contains(c))
+        });
+        let branches = &mut self.here().branches;
+        // The one before it may go on here (`;&`).
+        branches.all &= !branches.open;
+        branches.other |= any;
+        branches.open = true;
+        self.branch();
     }
 
     fn end_word(&mut self) {
@@ -616,7 +1233,7 @@ impl Scan<'_> {
     }
 
     fn open_word(&mut self) {
-        let ps = self.ps;
+        let ps = self.command.ps;
         let now = &mut self.here().statement;
         now.begun = true;
         if ps || now.word.is_some() {
@@ -630,6 +1247,8 @@ impl Scan<'_> {
     /// Ends the statement with `separator`.
     fn end(&mut self, separator: &str) {
         self.end_word();
+        let plain = self.plain;
+        let tested = !plain && self.tests(separator);
         self.i += separator.len();
         let from = self.i;
         let Block {
@@ -643,11 +1262,14 @@ impl Scan<'_> {
         let piped = separator == "|";
         let now = std::mem::take(statement);
         statement.piped = piped;
-        if now.sets && !now.runs && !now.piped && !piped {
-            list.ran |= !list.skipped;
+        let given = now.given && !plain;
+        if ((now.sets && !now.runs) || given) && !now.piped && !piped {
+            list.ran |= !list.skipped || list.tested;
             list.chained |= list.skipped && !list.either;
         }
+        list.tested = tested && !list.skipped && !now.piped;
         match separator {
+            // What comes before it may fail, also a `cd` to a folder that is there.
             "&&" => list.skipped = true,
             "||" => {
                 list.skipped = true;
@@ -663,29 +1285,58 @@ impl Scan<'_> {
         }
     }
 
-    /// Reads what is next, or says whether the variable surely has a value at `at`.
+    /// Whether the POSIX shell's statement that `separator` ends has the next one run only where the
+    /// variable has no value: `[ -n "$x" ] ||`, `[ -z "$x" ] &&`.
+    fn tests(&mut self, separator: &str) -> bool {
+        static TEST: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r#"^(\[\[?|test)[ \t]+-([nz])[ \t]+("?)\$(?:(\w+)|\{(\w+)(?::?-)?\})("?)(?:[ \t]+\]\]?)?$"#,
+            )
+            .expect("valid regex")
+        });
+        let test = match separator {
+            "||" => "n",
+            "&&" => "z",
+            _ => return false,
+        };
+        let from = self.here().from;
+        let found = TEST.captures(self.command.text[from..self.i].trim());
+        found.is_some_and(|found| {
+            // Without its quotes `[ -n $x ]` holds where the variable has no value.
+            let whole = &found[1] == "[[" || (!found[3].is_empty() && !found[6].is_empty());
+            let name = found.get(4).or(found.get(5)).map(|it| it.as_str());
+            !self.command.ps && whole && &found[2] == test && name == Some(self.name.as_str())
+        })
+    }
+
+    /// Reads what is next, or says whether the variable surely has a value at `at`, if that is in it.
     fn read(&mut self, at: usize) -> Option<bool> {
-        let (text, i, ps) = (self.text, self.i, self.ps);
+        let (text, i, ps) = (self.command.text, self.i, self.command.ps);
+        if self.lines {
+            return self.body(i, at, 0);
+        }
         let bytes = text.as_bytes();
         let c = text[i..].chars().next()?;
         let next = bytes.get(i + 1).copied();
         let last = i.checked_sub(1).map(|before| bytes[before]);
         let quote = matches!(c, '\'' | '"') || (!ps && c == '`');
         match c {
-            '\n' => return self.line(at),
+            '\n' => self.line(),
             _ if c.is_whitespace() => {
                 self.end_word();
                 self.i += c.len_utf8();
             }
             '#' if last.is_none_or(|c| c.is_ascii_whitespace() || b";|&(){}".contains(&c)) => {
-                match text[i..at].find('\n') {
-                    Some(line) => self.i += line,
-                    None => return Some(self.set()),
+                let line = |text: &str| text[i..].find('\n').map_or(text.len(), |end| i + end);
+                let end = self.piece(line);
+                if at <= end {
+                    return Some(self.set());
                 }
+                self.i = end;
             }
             '<' if ps && next == Some(b'#') => {
                 let Some(close) = text[i..].find("#>") else {
-                    return Some(false);
+                    return self.lose();
                 };
                 self.i += close + 2;
                 let from = self.i;
@@ -699,12 +1350,13 @@ impl Scan<'_> {
                 return self.body(start, at, 2);
             }
             _ if quote || (c == '$' && next == Some(b'{')) => {
-                let close = past(text, if quote { i } else { i + 1 }, ps);
+                let close =
+                    self.piece(|text| patterns::past(text, if quote { i } else { i + 1 }, ps));
                 if at >= close {
                     self.open_word();
                     self.i = close;
-                } else if c == '\'' && self.runs_text {
-                    self.restart(i + 1);
+                } else if c == '\'' && self.command.runs_text {
+                    return Some(self.inner(i + 1, at));
                 } else {
                     return Some(self.set());
                 }
@@ -719,9 +1371,11 @@ impl Scan<'_> {
                 self.end(";");
                 // The end of one of a `case`'s branches.
                 if !ps && next == Some(b';') {
+                    self.end_branch();
                     self.branch();
                 }
             }
+            ',' if ps && self.here().kind == Kind::Parameters => self.end(","),
             '&' if next == Some(b'&') => self.end("&&"),
             // `2>&1`, `&>x` and `|&`.
             '&' if matches!(last, Some(b'<' | b'>' | b'|')) || next == Some(b'>') => self.i += 1,
@@ -730,33 +1384,37 @@ impl Scan<'_> {
             '|' if ps || last == Some(b'>') => self.i += 1,
             '|' => self.end("|"),
             '(' => {
-                let loops = ps && self.each();
+                let loops = ps && self.counts();
                 self.here().loops |= loops;
+                let kind = match ps && self.follows("param") {
+                    true => Kind::Parameters,
+                    false => Kind::Plain,
+                };
                 self.open_word();
                 self.i += 1;
-                self.open(")", false);
+                self.open(")", kind, false);
             }
-            ')' => {
-                self.i += 1;
-                match self.here().closer {
-                    Some(")") => drop(self.blocks.pop()),
-                    Some("esac") => self.branch(),
-                    _ => return Some(false),
+            ')' => match self.here().closer {
+                Some(")") => self.close(),
+                Some("esac") => {
+                    self.i += 1;
+                    self.pattern();
                 }
-            }
+                _ => return self.lose(),
+            },
             '{' if ps || self.opens_group(last, next) => {
                 self.open_word();
                 self.end_word();
                 let loops = std::mem::take(&mut self.here().loops);
+                let kind = if ps { self.kind() } else { Kind::Plain };
                 self.i += 1;
-                self.open("}", loops);
+                self.open("}", kind, loops);
             }
             '}' if ps || (self.here().closer == Some("}") && !self.here().statement.begun) => {
                 if self.here().closer != Some("}") {
-                    return Some(false);
+                    return self.lose();
                 }
-                self.i += 1;
-                self.blocks.pop();
+                self.close();
             }
             '<' | '>' => {
                 self.end_word();
@@ -767,6 +1425,9 @@ impl Scan<'_> {
                 self.i += if string { 3 } else { 1 + usize::from(document) };
             }
             _ if ps => {
+                if matches!(c, 'b' | 'B' | 'c' | 'C') && self.leaves() {
+                    self.leave();
+                }
                 let sets = c == '$' && self.sets();
                 let now = &mut self.here().statement;
                 now.sets |= sets;
@@ -785,44 +1446,53 @@ impl Scan<'_> {
         None
     }
 
-    /// Reads the end of a line, and the here-document after it.
-    fn line(&mut self, at: usize) -> Option<bool> {
+    /// Reads the end of a line, after which a here-document may start.
+    fn line(&mut self) {
+        static ELSE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)^\s*else(?:if)?\b").expect("valid regex"));
         let start = self.i + 1;
-        if self.here().statement.begun {
+        let now = &self.here().statement;
+        let (begun, branches) = (now.begun, now.branches.is_some());
+        if begun && branches && ELSE.is_match(&self.command.text[start..]) {
+            // PowerShell's `if` goes on there.
+            self.i = start;
+        } else if begun {
             self.end("\n");
         } else {
             self.i = start;
             self.here().from = start;
         }
-        match std::mem::take(&mut self.awaits) {
-            true => self.body(start, at, 0),
-            false => None,
-        }
+        self.lines = std::mem::take(&mut self.awaits);
     }
 
     /// Reads the here-string or here-document whose lines start at `start`, and the `quotes` after
     /// them.
     fn body(&mut self, start: usize, at: usize, quotes: usize) -> Option<bool> {
-        let found = self.bodies.iter().find(|(body, _)| body.start == start);
+        let found = self
+            .command
+            .bodies
+            .iter()
+            .find(|(body, _)| body.start == start);
         let Some((end, literal)) = found.map(|(body, literal)| (body.end, *literal)) else {
-            return Some(false);
+            return self.lose();
         };
-        if quotes > 0 {
-            self.open_word();
-        }
         if at >= end {
+            if quotes > 0 {
+                self.open_word();
+            }
+            self.lines = false;
             self.i = end + quotes;
-        } else if self.runs_text && literal {
-            self.restart(start);
-        } else {
-            return Some(self.set());
+            return None;
         }
-        None
+        Some(match self.command.runs_text && literal {
+            true => self.inner(start, at),
+            false => self.set(),
+        })
     }
 
     /// Whether the quote after an `@` opens a here-string: nothing else is on its line.
     fn opens_lines(&self) -> bool {
-        let line = self.text[self.i + 2..].split_once('\n');
+        let line = self.command.text[self.i + 2..].split_once('\n');
         line.is_some_and(|(rest, _)| {
             let rest = rest.strip_suffix('\r').unwrap_or(rest);
             rest.chars().all(|c| matches!(c, ' ' | '\t'))
@@ -835,16 +1505,70 @@ impl Scan<'_> {
             && next.is_none_or(|c| c.is_ascii_whitespace())
     }
 
-    /// Whether the parenthesis here has PowerShell's `foreach` give the variable its values.
-    fn each(&mut self) -> bool {
-        static VALUES: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)^\(\s*\$([\w:]+)\s+in\b").expect("valid regex"));
-        static BEFORE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\bforeach\s*$").expect("valid regex"));
-        let named = VALUES
-            .captures(&self.text[self.i..])
-            .is_some_and(|found| found[1].eq_ignore_ascii_case(self.name));
-        named && BEFORE.is_match(&self.text[self.here().from..self.i])
+    /// Whether `word` comes right before here in its statement.
+    fn follows(&mut self, word: &str) -> bool {
+        let from = self.here().from;
+        let before = self.command.text[from..self.i].trim_end();
+        before.len().checked_sub(word.len()).is_some_and(|at| {
+            let same = |it: &str| it.eq_ignore_ascii_case(word);
+            before.get(at..).is_some_and(same)
+                && !before[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+    }
+
+    /// Whether the parenthesis here has PowerShell's `foreach` or `for` give the variable its
+    /// values: `foreach ($x in ...)`, `for ($x=0; ...)`.
+    fn counts(&mut self) -> bool {
+        static VALUES: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^\(\s*\$([\w:]+)\s*(in\b|=\s*[0-9])").expect("valid regex")
+        });
+        let Some(found) = VALUES.captures(&self.command.text[self.i..]) else {
+            return false;
+        };
+        let counter = found[2].starts_with('=');
+        found[1].eq_ignore_ascii_case(&self.name)
+            && !(counter && self.plain)
+            && self.follows(if counter { "for" } else { "foreach" })
+    }
+
+    /// What PowerShell's block that starts here is, by what comes before it in its statement: one
+    /// of an `if`'s or a `switch`'s, or the `switch` itself. One on what may be an empty list runs
+    /// no branch, `default` neither.
+    fn kind(&mut self) -> Kind {
+        static SWITCH: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?i)^switch\s*(?:-(?:regex|wildcard|exact|casesensitive)\s+)*",
+                r#"\(\s*(?:'[^']*'|"[^"`]*"|[0-9]+|\$env:\w+)\s*\)$"#,
+            ))
+            .expect("valid regex")
+        });
+        let (text, i) = (self.command.text, self.i);
+        let here = self.here();
+        let first = here.statement.after <= here.from;
+        let head = text[here.from.max(here.statement.after)..i].trim();
+        if here.kind == Kind::Switch {
+            here.branches.other |= head.eq_ignore_ascii_case("default");
+            return Kind::Branch;
+        }
+        let word = head.split(|c: char| !c.is_ascii_alphanumeric()).next();
+        let word = word.unwrap_or_default().to_lowercase();
+        let condition = head.ends_with(')');
+        match (word.as_str(), &mut here.statement.branches) {
+            ("switch", _) if first && SWITCH.is_match(head) => Kind::Switch,
+            ("if", branches) if first && condition => {
+                *branches = Some(Branches::default());
+                Kind::Branch
+            }
+            ("elseif", Some(_)) if condition => Kind::Branch,
+            ("else", Some(branches)) if head.len() == word.len() => {
+                branches.other = true;
+                Kind::Branch
+            }
+            (_, branches) => {
+                *branches = None;
+                Kind::Plain
+            }
+        }
     }
 
     /// Whether the `$` here starts PowerShell's assignment of the variable: first in its statement,
@@ -853,27 +1577,32 @@ impl Scan<'_> {
         static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^(?:\s|\[[\w.\[\]]+\]|\$[\w:]+\s*=)*$").expect("valid regex")
         });
-        let rest = &self.text[self.i + 1..];
+        let rest = &self.command.text[self.i + 1..];
         let named = rest
             .get(..self.name.len())
-            .is_some_and(|name| name.eq_ignore_ascii_case(self.name));
+            .is_some_and(|name| name.eq_ignore_ascii_case(&self.name));
         named && {
             let rest = rest[self.name.len()..].trim_start_matches([' ', '\t']);
             rest.starts_with('=')
                 && !rest.starts_with("==")
-                && BEFORE.is_match(&self.text[self.here().from..self.i])
+                && BEFORE.is_match(&self.command.text[self.here().from..self.i])
         }
     }
 
     /// Reads the start of a POSIX shell's word: one of its own, or an assignment.
     fn word(&mut self) -> Option<bool> {
+        // `for x in a b`, and `for ((x=0; x<3; x++))`, whose variable always has a number.
         static LOOP: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(?:for|select)[ \t]+(\w+)\s+in\b").expect("valid regex")
+            Regex::new(concat!(
+                r"^(?:for|select)[ \t]+(?:(\w+)\s+in\b",
+                r"|\(\([ \t]*(\w+)[ \t]*=[ \t]*[0-9][^()\n]*\)\))",
+            ))
+            .expect("valid regex")
         });
         static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=").expect("valid regex")
         });
-        let rest = &self.text[self.i..];
+        let rest = &self.command.text[self.i..];
         let ends = |c: char| c.is_whitespace() || ";|&()<>".contains(c);
         let (word, after) = rest.split_at(rest.find(ends).unwrap_or(rest.len()));
         let own = word == "!" || word.bytes().all(|c| c.is_ascii_lowercase());
@@ -881,7 +1610,7 @@ impl Scan<'_> {
         if now.begun || !own {
             let assignment = ASSIGNMENT.find(word).filter(|_| !now.runs);
             if let Some(assignment) = assignment.map(|it| it.as_str()) {
-                let own = assignment.strip_suffix('=') == Some(self.name);
+                let own = assignment.strip_suffix('=') == Some(self.name.as_str());
                 let now = &mut self.here().statement;
                 now.begun = true;
                 now.word = Some(if own { Word::Own } else { Word::Other });
@@ -899,8 +1628,10 @@ impl Scan<'_> {
             self.end_word();
             let each = LOOP.captures(rest);
             self.i += each.as_ref().map_or(word.len(), |it| it[0].len());
-            self.open(closer, false);
-            let loops = each.is_some_and(|it| it[1] == *self.name);
+            self.open(closer, Kind::Plain, false);
+            let counter = |it: &Captures<'a>| it.get(2).filter(|_| !self.plain);
+            let named = each.and_then(|it| it.get(1).or(counter(&it)));
+            let loops = named.is_some_and(|it| it.as_str() == self.name);
             let here = self.here();
             here.loops = loops;
             // Its words name no command.
@@ -912,11 +1643,20 @@ impl Scan<'_> {
         match word {
             "fi" | "done" | "esac" => {
                 if self.here().closer != Some(word) {
-                    return Some(false);
+                    return self.lose();
                 }
+                if word == "fi" || self.here().branches.open {
+                    self.end_branch();
+                }
+                let given = word != "done" && self.here().branches.given();
                 self.blocks.pop();
+                self.here().statement.given |= given;
             }
-            "else" | "elif" => self.branch(),
+            "else" | "elif" => {
+                self.end_branch();
+                self.here().branches.other |= word == "else";
+                self.branch();
+            }
             "do" => {
                 let here = self.here();
                 here.sure |= here.loops;
@@ -1060,6 +1800,9 @@ fn step(dir: &Path, name: &str, links: &mut usize) -> Result<Option<PathBuf>, Do
         return Ok(None);
     }
     let path = dir.join(name);
+    if !super::may_look(&path) {
+        return Err(Doubt::Network);
+    }
     let unknown = |error: std::io::Error| Doubt::Unknown(error.to_string());
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -1140,7 +1883,7 @@ fn matching(from: &Path, names: &[String]) -> Result<Vec<Match>, Doubt> {
                 continue;
             }
             let pattern = name.to_lowercase();
-            for entry in entries(dir)? {
+            for (entry, _) in entries(dir)? {
                 left = left
                     .checked_sub(1)
                     .ok_or_else(|| Doubt::Unknown("its wildcard has too much to match".into()))?;
@@ -1176,7 +1919,7 @@ fn profiles_below(mut folders: Vec<PathBuf>) -> Result<bool, Doubt> {
                 && (kind.is_symlink()
                     || entries(&entry.path())?
                         .iter()
-                        .any(|name| named(name, super::PROFILES_DIR)))
+                        .any(|(name, _)| named(name, super::PROFILES_DIR)))
             {
                 return Ok(true);
             }
@@ -1188,16 +1931,27 @@ fn profiles_below(mut folders: Vec<PathBuf>) -> Result<bool, Doubt> {
     Ok(false)
 }
 
-/// The names in the folder `dir`: none if it is no folder.
-fn entries(dir: &Path) -> Result<Vec<String>, Doubt> {
+/// The names in the folder `dir`, and what each is: none if it is no folder.
+fn entries(dir: &Path) -> Result<Vec<(String, Entry)>, Doubt> {
+    if !super::may_look(dir) {
+        return Err(Doubt::Network);
+    }
     let unknown = |error: std::io::Error| Doubt::Unknown(error.to_string());
     let list = match std::fs::read_dir(dir) {
         Ok(list) => list,
         Err(error) if nothing(&error) => return Ok(Vec::new()),
         Err(error) => return Err(unknown(error)),
     };
-    list.map(|entry| Ok(entry.map_err(unknown)?.file_name().to_string_lossy().into()))
-        .collect()
+    list.map(|entry| {
+        let entry = entry.map_err(unknown)?;
+        let kind = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => Entry::Folder,
+            Ok(kind) if kind.is_file() => Entry::File,
+            _ => Entry::Link,
+        };
+        Ok((entry.file_name().to_string_lossy().into(), kind))
+    })
+    .collect()
 }
 
 /// The words of `text` as a shell may name a command, each with where it starts: letters, digits,
@@ -1309,6 +2063,12 @@ pub(super) struct Places<'a> {
     literal: Vec<Range<usize>>,
     /// Where it likely has a search's regex.
     regexes: Vec<Range<usize>>,
+    /// Where a PowerShell command has a `..` that it only shows ([`patterns::shown`]).
+    shown: Vec<Range<usize>>,
+    /// Where a POSIX shell's command has what it only prints ([`patterns::printed`]).
+    printed: Vec<Range<usize>>,
+    /// Where it has the folders that a `mkdir` makes ([`patterns::made_folders`]).
+    made: Vec<Range<usize>>,
     /// Whether it names a shell, which may run any text in it.
     runs_text: bool,
     /// Whether it may make a drive.
@@ -1320,6 +2080,33 @@ pub(super) struct Places<'a> {
     /// From each of these places on, whether what a word says may be used only later ([`held`]).
     held: Vec<(usize, bool)>,
     lookups: Lookups,
+    variables: Variables<'a>,
+}
+
+/// What is known of the variables that a command names, each asked once.
+struct Variables<'a> {
+    command: Command<'a>,
+    /// Where each has a value, and where only a plain assignment gives it one ([`Scan::plain`]).
+    scans: RefCell<HashMap<(String, bool), Scan<'a>>>,
+    /// Whether each may have none ([`emptied`]), where an argument of the shell's counts as one and
+    /// where it doesn't, and strictly or not.
+    empty: RefCell<HashMap<(String, bool, bool), bool>>,
+    /// How many of those questions, each asked by the one before, are open.
+    depth: Cell<usize>,
+    /// The text that each has ([`literal_value`]).
+    literal: RefCell<HashMap<String, Option<&'a str>>>,
+}
+
+impl<'a> Variables<'a> {
+    fn new(command: Command<'a>) -> Self {
+        Self {
+            command,
+            scans: RefCell::default(),
+            empty: RefCell::default(),
+            depth: Cell::default(),
+            literal: RefCell::default(),
+        }
+    }
 }
 
 /// From where on in `text` a word is in a block, in parentheses or in what a statement assigns, so
@@ -1406,16 +2193,38 @@ impl<'a> Places<'a> {
             .filter(|_| !runs_text)
             .collect();
         let dotnet = cfg!(windows) && uses_dotnet(text, &quoted);
+        // Each is three bytes long.
+        let unsure = [text.find(patterns::CURLY_QUOTES), text.find("--%")];
+        let unsure = unsure.into_iter().flatten().min().map(|at| at + 3);
+        let command = Command {
+            text,
+            ps: cfg!(windows),
+            runs_text,
+            bodies: scripts.into(),
+            unsure: unsure.filter(|_| cfg!(windows)),
+        };
         let mut places = Self {
             workspace,
             text,
             root: plain(&workspace.root),
             folders: Folders::Unknown(Vec::new()),
             held: held(text, &strings),
+            shown: match cfg!(windows) && !runs_text {
+                true => patterns::shown(text, &strings),
+                false => Vec::new(),
+            },
             bodies,
             strings,
             literal,
             regexes: patterns::likely_regexes(text),
+            printed: match cfg!(windows) {
+                true => Vec::new(),
+                false => patterns::printed(text),
+            },
+            made: match cfg!(windows) {
+                true => Vec::new(),
+                false => patterns::made_folders(text),
+            },
             runs_text,
             makes_drives: DRIVE_MAKERS.iter().any(|name| names(name))
                 || names("mount")
@@ -1423,6 +2232,7 @@ impl<'a> Places<'a> {
             sets_temp: sets_temp(text),
             dotnet,
             lookups: Lookups::default(),
+            variables: Variables::new(command),
         };
         let changers = named(&commands)
             .filter(|(_, word)| CHANGERS.contains(word))
@@ -1453,12 +2263,22 @@ impl<'a> Places<'a> {
             strings: Vec::new(),
             literal: std::iter::once(0..text.len()).collect(),
             regexes: Vec::new(),
+            shown: Vec::new(),
+            printed: Vec::new(),
+            made: Vec::new(),
             runs_text: false,
             makes_drives: false,
             sets_temp: true,
             dotnet: false,
             held: Vec::new(),
             lookups: Lookups::default(),
+            variables: Variables::new(Command {
+                text,
+                ps: cfg!(windows),
+                runs_text: false,
+                bodies: Rc::default(),
+                unsure: None,
+            }),
         };
         super::command_words(text)
             .into_iter()
@@ -1538,7 +2358,8 @@ impl<'a> Places<'a> {
     /// to a folder that is there and in the workspace: a plain one, at the top of the command.
     /// `None` if one goes where this can't tell: also into a folder that a command before it may
     /// have put elsewhere or made a link (`mv ui u2; cd ui`), or if the folder it went into may be
-    /// moved or removed after that (`cd ui; mv ../ui ../../u2`). The workspace's root stays.
+    /// moved or removed after that (`cd ui; mv ../ui ../../u2`), or if a command after it may run
+    /// without it (`x && cd ui; y`). The workspace's root stays.
     fn follow(&self) -> Option<Vec<(usize, PathBuf)>> {
         let changers = if cfg!(windows) {
             CHANGERS
@@ -1572,7 +2393,7 @@ impl<'a> Places<'a> {
                 }
                 _ => return None,
             };
-            if !command.kept && folder != self.root {
+            if command.skippable || (!command.kept && folder != self.root) {
                 return None;
             }
             if ["pushd", "push-location"].contains(&name.as_str()) {
@@ -1591,7 +2412,7 @@ impl<'a> Places<'a> {
     }
 
     /// The folder `word` names from `here`, if it is there, in the workspace or a folder reads
-    /// may be in, and on no link's way.
+    /// may be in, and on no link's way, but for one above the workspace.
     fn folder(&self, here: &Path, word: &str) -> Option<PathBuf> {
         if word.starts_with(['-', '~', '@']) || wild(word) {
             return None;
@@ -1610,15 +2431,37 @@ impl<'a> Places<'a> {
             (Start::DriveFolder(_) | Start::Network(_), _) => return None,
         };
         let path = joined(&root, &names);
-        // A look on another machine's drive would contact it.
-        if local(&root) != Some(true) {
+        // A look on another machine's drive would contact it. A script's every word may be asked for
+        // here: most are in no list.
+        let climbs = word.split(slash).any(|name| name == "..");
+        if local(&root) != Some(true) || (!climbs && self.in_lists(&path) == Some(false)) {
             return None;
         }
         let walked = self.walk(&path).ok()?;
-        let (Some(found), 0) = &*walked else {
+        let (Some(found), links) = &*walked else {
             return None;
         };
-        (found.is_dir() && self.allows(&path)).then_some(path)
+        if !found.is_dir() || !self.allows(&path) {
+            return None;
+        }
+        match links {
+            0 => Some(path),
+            _ => self.own_name(&path),
+        }
+    }
+
+    /// The folder in the workspace that `path` names past a link above it, by its own name: macOS's
+    /// `/tmp` is a link, so the workspace `/private/tmp/ws` is `/tmp/ws` too. `None` if another link is
+    /// on its way.
+    fn own_name(&self, path: &Path) -> Option<PathBuf> {
+        let is_root = |it: &&Path| {
+            let real = self.resolve(it);
+            real.is_ok_and(|real| real.as_ref().as_ref() == Some(&self.workspace.root))
+        };
+        let own = path.ancestors().find(is_root)?;
+        let own = joined(&self.root, &names_in(path)[names_in(own).len()..]);
+        let plain = own != path && matches!(&*self.walk(&own).ok()?, (Some(_), 0));
+        plain.then_some(own)
     }
 
     /// The workspace's root and every folder the command names, from there or from another one.
@@ -1756,6 +2599,34 @@ impl<'a> Places<'a> {
         span.is_empty() || variables.any(|(at, _)| expanded(span.start + at))
     }
 
+    /// `path`, at `span`, with the text that the command surely gave the variable at its start, if
+    /// it has a `..`, which that text may hold or lose: `$ui='ui'; node $ui\..\tools\check.js`.
+    /// Not if another variable in it may lead anywhere too, nor where the variable may keep a value
+    /// of its own (`[ -n "$ui" ] || ui=ui`).
+    fn filled(&self, span: &Range<usize>, path: &str) -> Option<String> {
+        let (name, rest) = path.strip_prefix('$')?.split_at(path.find(slash)? - 1);
+        let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !plain
+            || !rest.split(slash).any(|name| name == "..")
+            || rest.contains('$')
+            || AUTOMATIC.contains(&name.to_lowercase().as_str())
+            || span.is_empty()
+            || self.runs_text
+            || !self.expands(span)
+        {
+            return None;
+        }
+        let known = self.variables.literal.borrow().get(name).copied();
+        let value = known.unwrap_or_else(|| {
+            let value = literal_value(self.text, name, cfg!(windows));
+            let mut literal = self.variables.literal.borrow_mut();
+            literal.insert(name.to_owned(), value);
+            value
+        })?;
+        self.assigned(name, span.start, true)
+            .then(|| format!("{value}{rest}"))
+    }
+
     /// `path`, at `span`, from the folder that a variable at its start may hold (`$PWD`), if a `..`
     /// leads out of that folder.
     fn led<'p>(&self, span: &Range<usize>, path: &'p str) -> &'p str {
@@ -1772,9 +2643,11 @@ impl<'a> Places<'a> {
     }
 
     /// Whether the variable `name` surely has a value at `span`: from the command, or the shell's own.
-    fn given(&self, name: &str, span: &Range<usize>) -> bool {
-        let ps = cfg!(windows);
-        if ps && name.eq_ignore_ascii_case("pwd") {
+    /// `loose`: whether one that gets an argument of the shell's (`d="$1"`) does. One that a part of
+    /// another's or a command's output may leave empty (`d=${x%/*}`, `d=$(x)`) has one only from a
+    /// plain assignment, and where no other variable takes it (`strict`).
+    fn given(&self, name: &str, span: &Range<usize>, loose: bool, strict: bool) -> bool {
+        if cfg!(windows) && name.eq_ignore_ascii_case("pwd") {
             return true;
         }
         // A path that the text doesn't have as it is may be anywhere in it.
@@ -1782,13 +2655,66 @@ impl<'a> Places<'a> {
             true => self.text.len(),
             false => span.start,
         };
-        !emptied(self.text, name, ps)
-            && (name == "PWD" || assigned(self.text, name, ps, at, self.runs_text))
+        // What isn't strictly empty isn't empty at all.
+        if !self.may_be_empty(name, loose, true) {
+            return name == "PWD" || self.assigned(name, at, false);
+        }
+        !self.may_be_empty(name, loose, false)
+            && (name == "PWD" || (!strict && self.assigned(name, at, true)))
+    }
+
+    /// Whether the command surely gives the variable `name` a value before `at` ([`Scan::set_at`]),
+    /// by a plain assignment if `plain`.
+    fn assigned(&self, name: &str, at: usize, plain: bool) -> bool {
+        let Variables { command, scans, .. } = &self.variables;
+        let mut scans = scans.borrow_mut();
+        let scan = scans
+            .entry((name.to_owned(), plain))
+            .or_insert_with(|| Scan::new(command.clone(), name, 0, plain));
+        scan.set_at(at)
+    }
+
+    /// Whether the command may give the variable `name` no value ([`emptied`]), as one that is set
+    /// from itself may have none, and one at the end of a long chain (`a=x; b=$a; c=$b; ...`).
+    fn may_be_empty(&self, name: &str, loose: bool, strict: bool) -> bool {
+        let Variables { empty, depth, .. } = &self.variables;
+        let asked = (name.to_owned(), loose, strict);
+        if let Some(&known) = empty.borrow().get(&asked) {
+            return known;
+        }
+        if depth.get() >= MOST_VARIABLES {
+            return true;
+        }
+        empty.borrow_mut().insert(asked.clone(), true);
+        depth.set(depth.get() + 1);
+        let has = |from: &str, at| self.has(from, at, loose);
+        let found = emptied(self.text, name, cfg!(windows), strict, &has);
+        depth.set(depth.get() - 1);
+        empty.borrow_mut().insert(asked, found);
+        found
+    }
+
+    /// Whether the variable `name`, from which another one gets its value at `at`, has one: an
+    /// argument of the shell's (if `loose`), the step's own temp folder, or one that is
+    /// [`Self::given`].
+    fn has(&self, name: &str, at: usize, loose: bool) -> bool {
+        let ps = cfg!(windows);
+        if !ps && name.starts_with(|c| matches!(c, '1'..='9')) {
+            return loose && !gives_arguments(self.text);
+        }
+        if !self.sets_temp && in_temp(&format!("${name}"), ps) == Some("") {
+            return true;
+        }
+        let plain = name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        plain && self.given(name, &(at..at + 1), loose, true)
     }
 
     /// Whether something is where `path`, an argument at `span`, leads if the variables it starts
     /// with have no value: `$x/etc/passwd` is then `/etc/passwd`. Not one that the command surely
-    /// gives a value before it.
+    /// gives a value before it. One that gets an argument of the shell's, which may be none, has a
+    /// value only where that matters little: in `mkdir $d/bin`, which then makes a folder of the root
+    /// and reads nothing. Any other command may read `$d/etc`, and `$d/etc/x` or `$d/*` is in the
+    /// system's folders.
     fn unset(&self, span: &Range<usize>, path: &str) -> bool {
         static VARIABLES: LazyLock<Regex> = LazyLock::new(|| {
             let environment = if cfg!(windows) { "(?i:env:)?" } else { "" };
@@ -1801,8 +2727,14 @@ impl<'a> Places<'a> {
         if !rest.starts_with(slash) || rest.chars().all(slash) || !self.expands(span) {
             return false;
         }
+        let only = rest.trim_matches(slash);
+        let made = |it: &Range<usize>| it.start <= span.start && span.end <= it.end;
+        let loose = !only.contains(slash)
+            && !wild(only)
+            && !only.chars().all(|c| c == '.')
+            && self.made.iter().any(made);
         let mut names = variables.as_str().split('$').skip(1);
-        if names.any(|name| self.given(name, span)) {
+        if names.any(|name| self.given(name, span, loose, false)) {
             return false;
         }
         let Some(places) = self.starts(span.start, Use::Argument, rest) else {
@@ -2077,17 +3009,56 @@ impl<'a> Places<'a> {
 
     /// Whether a name in `root` starts with `start`.
     fn has_name(&self, root: &Path, start: &str) -> Result<bool, Doubt> {
-        let list = self.lookups.once(&self.lookups.lists, root, || {
-            Ok(entries(root)?.iter().map(|it| it.to_lowercase()).collect())
-        })?;
         let start = start.to_lowercase();
-        Ok(list.iter().any(|name| name.starts_with(&start)))
+        let list = self.list(root)?;
+        let first = list.range(start.clone()..).next();
+        Ok(first.is_some_and(|(name, _)| name.starts_with(&start)))
+    }
+
+    /// What each name in the folder `folder` is, in lowercase.
+    fn list(&self, folder: &Path) -> Result<Rc<BTreeMap<String, Entry>>, Doubt> {
+        self.lookups.once(&self.lookups.lists, folder, || {
+            let mut list = BTreeMap::new();
+            for (name, kind) in entries(folder)? {
+                // Two names may differ only by case.
+                list.entry(name.to_lowercase())
+                    .and_modify(|it| *it = if *it == kind { kind } else { Entry::Link })
+                    .or_insert(kind);
+            }
+            Ok(list)
+        })
+    }
+
+    /// Whether something is at the full path `path` in the workspace, by the lists of the folders on
+    /// its way, each read once whatever number of a script's words leads through it. `None` where
+    /// they don't tell: outside the workspace, past a link, or for a name that a file system may know
+    /// by another (`PROGRA~1`).
+    fn in_lists(&self, path: &Path) -> Option<bool> {
+        let names = names_in(path.strip_prefix(&self.root).ok()?);
+        let usual = |name: &String| name.bytes().all(|c| (b' '..b'~').contains(&c));
+        if !names.iter().all(usual) {
+            return None;
+        }
+        let mut at = self.root.clone();
+        for (n, name) in names.iter().enumerate() {
+            if no_name(name) {
+                return Some(false);
+            }
+            match self.list(&at).ok()?.get(&name.to_lowercase()) {
+                None => return Some(false),
+                Some(Entry::File) if n + 1 < names.len() => return Some(false),
+                Some(Entry::Link) => return None,
+                Some(_) => at = at.join(name),
+            }
+        }
+        Some(true)
     }
 
     /// Whether a name in `root` starts with `name`, the only one of the word `path`, and may be what
     /// the command makes of it: one that goes on with `next`, where the scan ended the word
     /// (`C:\Program` of `C:\Program Files`), or any for an argument, which the shell may join to
-    /// what comes next (`'C:\Us' + 'ers'`, `p=/et; cat ${p}c`). Not an escape such as `\n`.
+    /// what comes next (`'C:\Us' + 'ers'`, `p=/et; cat ${p}c`). Not an escape such as `\n`
+    /// ([`escapes`]).
     fn goes_on(
         &self,
         root: &Path,
@@ -2096,7 +3067,7 @@ impl<'a> Places<'a> {
         joinable: bool,
         next: Option<char>,
     ) -> Result<bool, Doubt> {
-        let escape = cfg!(windows) && path.starts_with(slash) && name.chars().nth(1).is_none();
+        let escape = cfg!(windows) && path.starts_with(slash) && escapes(name, next);
         if joinable && !escape && !path.ends_with(slash) && self.has_name(root, name)? {
             return Ok(true);
         }
@@ -2133,6 +3104,7 @@ impl<'a> Places<'a> {
         let skips = |span: &Range<usize>| {
             skipped
                 .iter()
+                .chain(&self.shown)
                 .any(|s| s.start < span.end && span.start < s.end)
         };
         spans
@@ -2146,12 +3118,46 @@ impl<'a> Places<'a> {
                     .find_map(|(span, word)| self.judge(span, word, Use::Text, None))
             })
             .or_else(|| {
-                self.quoted_paths()
+                [self.quoted_paths(), self.joined_texts()]
+                    .concat()
                     .iter()
                     .filter(|(span, _)| !skips(span))
                     .find_map(|(span, path)| self.judge(span, path, Use::Argument, None))
             })
             .or_else(|| self.too_many())
+    }
+
+    /// The texts that PowerShell puts together from quoted ones, each where the first of them is:
+    /// `'\W' + 'indows\win.ini'`. Only those that may lead out of the folder they count from, of
+    /// which the scan has the parts.
+    fn joined_texts(&self) -> Vec<(Range<usize>, String)> {
+        let mut found: Vec<(Range<usize>, String)> = Vec::new();
+        // Where the one before ends, if it is known.
+        let mut before: Option<usize> = None;
+        for string in self.strings.iter().filter(|_| cfg!(windows)) {
+            let text = &self.text[string.clone()];
+            let known = self.text[..string.start].ends_with('\'') || !text.contains('$');
+            let added = before.is_some_and(|end| {
+                let between = &self.text[end + 1..string.start - 1];
+                between.trim_matches([' ', '\t']) == "+"
+            });
+            match found.last_mut() {
+                Some((_, joined)) if known && added => joined.push_str(text),
+                _ if known => found.push((string.clone(), text.to_owned())),
+                _ => {}
+            }
+            before = known.then_some(string.end);
+        }
+        found.retain(|(first, joined)| {
+            let leads = match start(joined).0 {
+                Start::Here => joined.contains(".."),
+                // A switch, as for a word.
+                Start::Root => !joined.starts_with('/'),
+                _ => true,
+            };
+            leads && joined.len() > first.len()
+        });
+        found
     }
 
     /// The quoted arguments with a blank in them whose `..` leads out of the folder they count from:
@@ -2186,9 +3192,16 @@ impl<'a> Places<'a> {
             None => {}
         }
         if word.chars().all(slash) {
+            let holds = |spans: &[Range<usize>]| spans.iter().any(|it| it.contains(&at));
             let no_path = match used {
-                Use::Argument => self.glued(at),
-                Use::Text => divides(self.text, &span),
+                Use::Text => divides(self.text, &span) || separates(self.text, &span),
+                Use::Argument if self.glued(at) => true,
+                Use::Argument if self.runs_text => false,
+                // PowerShell finds nothing by `\\` anywhere, but may put another text after it.
+                Use::Argument if cfg!(windows) => {
+                    takes_apart(self.text, &span) || (names_nothing(word) && holds(&self.regexes))
+                }
+                Use::Argument => word.len() > 1 && holds(&self.printed),
             };
             if no_path {
                 return None;
@@ -2208,6 +3221,13 @@ impl<'a> Places<'a> {
                     from = end + 1;
                     self.judge(&span, path, used, next)
                 });
+        }
+        // PowerShell's own name for the file system before a path: `FileSystem::C:\x`.
+        static PROVIDER: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^(?:microsoft\.powershell\.core\\)?filesystem::").expect("valid regex")
+        });
+        if let Some(name) = PROVIDER.find(word).filter(|it| it.end() < word.len()) {
+            return self.judge(&span, &word[name.end()..], used, next);
         }
         if used == Use::Argument {
             // `cd..` and `cd\` need no space.
@@ -2310,6 +3330,7 @@ impl<'a> Places<'a> {
         let at = span.start;
         let path = self.expanded(word);
         let in_temp = path != word;
+        let path = self.filled(span, &path).unwrap_or(path);
         let path = self.led(span, &path);
         if used == Use::Argument && self.unset(span, path) {
             return Some(self.outside(word));
@@ -2338,7 +3359,7 @@ impl<'a> Places<'a> {
             return Some(self.outside(word));
         }
         let Some(starts) = self.starts(at, used, path) else {
-            return Some(self.outside(word));
+            return self.too_many().or_else(|| Some(self.outside(word)));
         };
         let from_here = in_temp || matches!(start(path).0, Start::Here | Start::DriveFolder(_));
         let climbs = (from_here && path.split(slash).any(|name| name == ".."))
@@ -2349,10 +3370,21 @@ impl<'a> Places<'a> {
         starts.iter().find_map(|from| {
             let (root, names) = (&from.root, &from.names);
             let place = joined(root, names);
+            let secret = || Some(format!("{word} may contain credentials"));
+            // What is in the workspace by its path is in it where no link is on the way.
+            if !path.split(slash).any(|name| name == "..")
+                && self.in_lists(&place).is_some()
+                && let Ok(rel) = place.strip_prefix(&self.root)
+            {
+                let profile = self.workspace.in_profile(&self.workspace.root.join(rel));
+                let sensitive = super::is_sensitive(rel) || super::is_sensitive(Path::new(last));
+                let refused = (profile || sensitive) && !self.workspace.holds_output(&place);
+                return refused.then(secret).flatten();
+            }
             if let Err(doubt) = self.walk(&place) {
                 return Some(self.doubted(word, &doubt));
             }
-            if self.workspace.in_outputs(&place.to_string_lossy()) {
+            if self.workspace.holds_output(&place) {
                 return None;
             }
             let resolved = match self.resolve(&place) {
@@ -2365,7 +3397,6 @@ impl<'a> Places<'a> {
                     .chain(&self.workspace.readable)
                     .find_map(|folder| real.strip_prefix(folder).ok())
             });
-            let secret = || Some(format!("{word} may contain credentials"));
             let profile = resolved.is_some_and(|real| self.workspace.in_profile(real));
             if let Some(rel) = within {
                 let sensitive = super::is_sensitive(rel) || super::is_sensitive(Path::new(last));
@@ -2442,12 +3473,13 @@ impl<'a> Places<'a> {
 
     /// Why `path`, which the Copilot CLI lists as one the command may read or write, is refused:
     /// from where the command names it, or from any folder the command may be in. Not one of the
-    /// command's `words`, which [`Self::refusal`] judges, but for one it takes for a switch. Two or
-    /// more slashes alone are neither: `Select-String '///'` looks for a comment.
+    /// command's `words`, which [`Self::refusal`] judges, but for one it takes for a switch. To
+    /// PowerShell two or more slashes are neither: `Select-String '///'` looks for a comment. To a
+    /// POSIX shell they are the root.
     pub(super) fn listed(&self, path: &str, words: &[&str]) -> Option<String> {
-        let only_slashes = path.len() > 1 && path.chars().all(slash);
-        let switch = cfg!(windows) && path.starts_with('/') && !only_slashes;
-        if path.is_empty() || (words.contains(&path) && !switch) {
+        let nothing = cfg!(windows) && names_nothing(path);
+        let switch = cfg!(windows) && path.starts_with('/');
+        if path.is_empty() || nothing || (words.contains(&path) && !switch) {
             return None;
         }
         let found = self.text.find(path);
@@ -2546,11 +3578,19 @@ pub(super) fn stays_here(root: &Path, path: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Lines of a here-string that has `words` words, each twice.
-    fn script(words: usize) -> String {
+    /// Lines of a here-string that has `words` words, each twice and with `before` in front.
+    fn script(before: &str, words: usize) -> String {
         (0..words)
-            .map(|n| format!("(word{n}) {{ word{n} }}\n"))
+            .map(|n| format!("({before}word{n}) {{ {before}word{n} }}\n"))
             .collect()
+    }
+
+    /// How many places the check of `text`, which it lets run, looks up.
+    fn lookups(workspace: &Workspace, text: &str) -> usize {
+        let places = Places::new(workspace, text);
+        let words = super::super::command_words(text);
+        assert_eq!(places.refusal(&words, &[]), None);
+        places.lookups.count.get()
     }
 
     /// #4822: where no one can tell which folder a command goes to, a long text in it has each of
@@ -2562,20 +3602,443 @@ mod tests {
             std::fs::create_dir(dir.path().join(folder)).unwrap();
         }
         let workspace = Workspace::new(dir.path()).unwrap();
-        let command =
-            |script: &str| format!("cd $dir; ls src, ui; @'\n{script}'@ | Set-Content a.txt; .\\b");
-        let count = |text: &str| {
-            let places = Places::new(&workspace, text);
-            let words = super::super::command_words(text);
-            assert_eq!(places.refusal(&words, &[]), None);
-            places.lookups.count.get()
+        let command = |script: &str| match cfg!(windows) {
+            true => format!("cd $dir; ls src, ui; @'\n{script}'@ | Set-Content a.txt; .\\b"),
+            false => format!("cd $dir; ls src ui; cat > a.txt <<'EOF'\n{script}EOF\n./b"),
         };
-        let few = count(&command(&script(100)));
-        let more = count(&command(&script(1_100)));
+        let count = |text: &str| lookups(&workspace, text);
+        // A name below a folder that is there needs a look of its own.
+        let few = count(&command(&script("src/../", 100)));
+        let more = count(&command(&script("src/../", 1_100)));
         // One in each of the three folders the command may be in.
         assert_eq!(more - few, 1_000 * 3);
 
-        let long = command(&script(MOST_LOOKUPS));
+        let long = command(&script("src/../", MOST_LOOKUPS));
         assert_eq!(workspace.check_command(&long).as_deref(), Some(TOO_MANY));
+    }
+
+    /// #4926: a variable whose value comes through more than [`MOST_VARIABLES`] others may have none,
+    /// as asking each for the one before would overflow the stack.
+    #[test]
+    fn a_long_chain_of_variables_may_leave_the_last_without_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let secret = plain(dir.path()).join("secret.txt");
+        std::fs::write(&secret, "x").unwrap();
+        let workspace = Workspace::new(&root).unwrap();
+        // From the root of its drive.
+        let secret = secret.to_string_lossy();
+        let secret = &secret[secret.find(slash).unwrap()..];
+        let (sign, read) = if cfg!(windows) {
+            ("$", "gc")
+        } else {
+            ("", "cat")
+        };
+        let refusal = |length: usize| {
+            let sets: String = (1..length)
+                .map(|n| format!("; {sign}v{n}=$v{}", n - 1))
+                .collect();
+            let last = length - 1;
+            workspace.check_command(&format!("{sign}v0='a'{sets}; {read} $v{last}{secret}"))
+        };
+        assert_eq!(refusal(20), None);
+        let why = refusal(3_000).unwrap_or_default();
+        assert!(why.contains("is outside the workspace"), "{why}");
+    }
+
+    /// #4926: a script's words that start with no name in a folder the command may be in need no
+    /// look each, after a `cd` or where no one can tell the folder, so a long script runs. What a
+    /// word leads to is still looked at, and a credential file is refused though it isn't there.
+    #[test]
+    fn plain_words_of_a_long_script_add_no_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        for folder in ["src", "ui"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        super::super::tests::link_dir(&outside, &root.join("ui").join("link"));
+        let workspace = Workspace::new(&root).unwrap();
+        for changes in ["cd ui", "cd $dir; ls src, ui"] {
+            let command = |script: &str| match cfg!(windows) {
+                true => format!("{changes}; @'\n{script}'@ | python -"),
+                false => format!("{changes}; python - <<'EOF'\n{script}EOF\n"),
+            };
+            let long = script("", MOST_LOOKUPS * 2);
+            let few = lookups(&workspace, &command(&script("", 10)));
+            assert_eq!(lookups(&workspace, &command(&long)), few, "{changes}");
+            assert_eq!(workspace.check_command(&command(&long)), None);
+            for word in ["link/x", "nothing/.env"] {
+                let why = workspace.check_command(&command(&format!("{long}{word}\n")));
+                assert!(why.is_some(), "{changes}: {word}");
+            }
+        }
+    }
+
+    /// #4926: an argument of the shell's and the step's own temp folder are values, and nothing or
+    /// another variable may be none.
+    #[test]
+    fn an_argument_or_the_temp_folder_is_no_empty_value() {
+        // Which other variable has a value, as `Places::has` says where none is the command's own.
+        let empty = |text: &str, ps: bool| {
+            let has = |from: &str, _: usize| match from.starts_with(|c: char| c.is_ascii_digit()) {
+                true => !ps && !gives_arguments(text),
+                false => !sets_temp(text) && in_temp(&format!("${from}"), ps) == Some(""),
+            };
+            emptied(text, "d", ps, true, &has)
+        };
+        for (text, ps) in [
+            (r#"d="$1"; mkdir $d/bin"#, false),
+            ("d=$1; mkdir $d/bin", false),
+            (r#"set -eu; d="${2}"; mkdir $d/bin"#, false),
+            (r#"d="$1$x"; mkdir $d/bin"#, false),
+            ("d=$TMPDIR; mkdir $d/bin", false),
+            (r#"d="$TMPDIR"; mkdir $d/bin"#, false),
+            ("d=${x:-build}; mkdir $d/bin", false),
+            ("d=$(mktemp -d); mkdir $d/bin", false),
+            ("d=`pwd`; mkdir $d/bin", false),
+            ("d=src/$(x); mkdir $d/bin", false),
+            (r"$d = $env:TEMP; mkdir $d\bin", true),
+            (r#"$d = "a$(x)"; mkdir $d\bin"#, true),
+            // What only reads it, or sets another.
+            ("d=a; mapfile -t x < $d/y; mkdir $d/bin", false),
+            ("d=a; printf -v x '%s' $d; mkdir $d/bin", false),
+            (r"$d = 'a'; Set-Variable x $d; mkdir $d\bin", true),
+            (r"$d = 'a'; rg -v d; mkdir $d\bin", true),
+        ] {
+            assert!(!empty(text, ps), "{text}");
+        }
+        for (text, ps) in [
+            ("d=; mkdir $d/bin", false),
+            (r#"d=""; mkdir $d/bin"#, false),
+            ("d=$x; mkdir $d/bin", false),
+            (r#"d="$1"; d=; mkdir $d/bin"#, false),
+            (r#"d="$y$x"; mkdir $d/bin"#, false),
+            ("shift; d=$1; mkdir $d/bin", false),
+            ("set --; d=$1; mkdir $d/bin", false),
+            ("TMPDIR=; d=$TMPDIR; mkdir $d/bin", false),
+            ("unset TMPDIR; d=$TMPDIR; mkdir $d/bin", false),
+            ("d=$tmp; mkdir $d/bin", false),
+            (r"$d = $1; mkdir $d\bin", true),
+            (r"$env:TEMP = ''; $d = $env:TEMP; mkdir $d\bin", true),
+            // A part of another's may be nothing, whatever that one is.
+            ("d=${1%/*}; mkdir $d/bin", false),
+            ("d=${x:-}; mkdir $d/bin", false),
+            ("d=$@; mkdir $d/bin", false),
+            (r"$d = $x.y; mkdir $d\bin", true),
+            (r"$d = $args[0]; mkdir $d\bin", true),
+            // So may what a command prints.
+            ("d=$(true); mkdir $d/bin", false),
+            (r#"d="`x`"; mkdir $d/bin"#, false),
+            ("d=${x:-$(y)}; mkdir $d/bin", false),
+            ("mktemp() { :; }; d=$(mktemp -d); mkdir $d/bin", false),
+            (r"$d = gc a.txt; mkdir $d\bin", true),
+            (r#"$d = "$(x)"; mkdir $d\bin"#, true),
+            (r"$d = $env:TEMP.Trim('a'); mkdir $d\bin", true),
+            // One that the command clears has none, whatever names it.
+            (r"$d = 'a'; Clear-Variable d; mkdir $d\bin", true),
+            (r"$d = 'a'; Remove-Variable -Name d; mkdir $d\bin", true),
+            (r"$d = 'a'; clv *; mkdir $d\bin", true),
+            (r"$d = 'a'; rv d; mkdir $d\bin", true),
+            (r"$d = 'a'; Remove-Item variable:d; mkdir $d\bin", true),
+            // What a command that is given its name sets it to may be nothing.
+            ("d=a; printf -v d ''; mkdir $d/bin", false),
+            ("d=a; printf -v 'd' ''; mkdir $d/bin", false),
+            ("d=a; mapfile -t d < x; mkdir $d/bin", false),
+            ("d=a; readarray d < x; mkdir $d/bin", false),
+            (r"$d = 'a'; Set-Variable d ''; mkdir $d\bin", true),
+            (r"$d = 'a'; sv -Name d -Value ''; mkdir $d\bin", true),
+            (r"$d = 'a'; New-Variable d '' -Force; mkdir $d\bin", true),
+            (r"$d = 'a'; nv 'd' '' -Force; mkdir $d\bin", true),
+            (r"$d = 'a'; x -OutVariable d; mkdir $d\bin", true),
+            (r"$d = 'a'; x -ov:d; mkdir $d\bin", true),
+        ] {
+            assert!(empty(text, ps), "{text}");
+        }
+    }
+
+    /// #4926: a variable has a value where every branch gives it one, a test that it has none does,
+    /// or a counter or a parameter's default. Not where one of them may not, nor for a plain
+    /// assignment's sake alone.
+    #[test]
+    fn a_variable_has_a_value_where_every_branch_gives_it_one() {
+        let gives = |text: &str, ps: bool, plain: bool| {
+            let command = Command {
+                text,
+                ps,
+                runs_text: false,
+                bodies: bodies(text).into(),
+                unsure: None,
+            };
+            let at = text.rfind("$d").unwrap();
+            Scan::new(command, "d", 0, plain).set_at(at)
+        };
+        for (text, ps) in [
+            ("if a; then d=a; else d=b; fi; ls $d/bin", false),
+            (
+                "if a\nthen d=a\nelif b\nthen d=b\nelse d=c\nfi\nls $d/bin",
+                false,
+            ),
+            ("case $x in a) d=a;; *) d=b;; esac; ls $d/bin", false),
+            (r#"[ -n "$d" ] || d=$(mktemp -d); ls $d/bin"#, false),
+            (r#"[ -z "$d" ] && d=a; ls $d/bin"#, false),
+            (r#"[ -n "${d:-}" ] || d=a; ls $d/bin"#, false),
+            ("[[ -n $d ]] || d=a; ls $d/bin", false),
+            ("for ((d=0; d<3; d++)); do ls $d/bin; done", false),
+            (r"if ($x) { $d = 'a' } else { $d = 'b' }; gc $d\src", true),
+            (
+                "if ($x) {\n  $d = 'a'\n}\nelse {\n  $d = 'b'\n}\ngc $d\\src",
+                true,
+            ),
+            (
+                r#"switch ("$x") { 1 { $d = 'a' } default { $d = 'b' } }; gc $d\src"#,
+                true,
+            ),
+            (
+                r"switch -Regex ($env:X) { a { $d = 'a' } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
+            (r"for ($d=0; $d -lt 3; $d++) { gc $d\src }", true),
+            (
+                r"switch ('x') { x { $d = 'a'; break } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
+            (r"param($d = 'a'); gc $d\src", true),
+        ] {
+            assert!(gives(text, ps, false), "{text}");
+            assert!(!gives(text, ps, true), "{text}");
+        }
+        for (text, ps) in [
+            ("if a; then d=a; fi; ls $d/bin", false),
+            ("if a; then d=a; elif b; then d=b; fi; ls $d/bin", false),
+            ("if a; then d=a; else e=b; fi; ls $d/bin", false),
+            ("case $x in a) d=a;; b) d=b;; esac; ls $d/bin", false),
+            ("[ -n $d ] || d=a; ls $d/bin", false),
+            (r#"[ -n "$e" ] || d=a; ls $d/bin"#, false),
+            (r#"[ -n "$d-" ] || d=a; ls $d/bin"#, false),
+            (r#"[ -n "$d:-" ] || d=a; ls $d/bin"#, false),
+            (
+                r"switch ('x') { x { break; $d = 'a' } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
+            (
+                r"switch ('x') { x { if ($y) { continue } $d = 'a' } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
+            (
+                r"switch ('x') { x { if ($y) { } break; $d = 'a' } default { $d = 'b' } }; gc $d\src",
+                true,
+            ),
+            (r#"[ -n "$d" ] && d=a; ls $d/bin"#, false),
+            ("a || d=a; ls $d/bin", false),
+            ("cd a && d=a; ls $d/bin", false),
+            ("for ((e=0; e<3; e++)); do ls $d/bin; done", false),
+            (r"if ($x) { $d = 'a' }; gc $d\src", true),
+            (
+                r"if ($x) { $d = 'a' } elseif ($y) { $d = 'b' }; gc $d\src",
+                true,
+            ),
+            (r#"switch ("$x") { 1 { $d = 'a' } }; gc $d\src"#, true),
+            (r"switch (@()) { default { $d = 'a' } }; gc $d\src", true),
+            (r"switch ($x) { default { $d = 'a' } }; gc $d\src", true),
+            (r"param($d); gc $d\src", true),
+        ] {
+            assert!(!gives(text, ps, false), "{text}");
+        }
+        // `$'...'` ends at its own quote, whatever `$` is in it.
+        for text in [
+            "echo $'cost $5'; d=a; ls $d/lib",
+            r"echo $'it\'s'; d=a; ls $d/lib",
+        ] {
+            assert!(gives(text, false, true), "{text}");
+        }
+        assert!(!gives(r"echo $'x\'; d=a; ls $d/lib", false, false));
+    }
+
+    /// #4926: a quoted backslash is what an expression takes a text apart by, or the drive's root
+    /// where a command takes it: PowerShell hands `rg x -replace '\'` three arguments.
+    #[test]
+    fn a_backslash_takes_a_text_apart_only_in_an_expression() {
+        let apart = |text: &str| {
+            let at = text.rfind(r"'\").unwrap() + 1;
+            let rest = &text[at..];
+            takes_apart(
+                text,
+                &(at..at + rest.len() - rest.trim_start_matches('\\').len()),
+            )
+        };
+        for text in [
+            r"$x -replace '\\','/'",
+            r"$y = $x.Trim() -replace 'a','b' -replace '\\','/'",
+            r"ls | % { $_.FullName -replace '\\','/' }",
+            r"Write-Host ((gc a.txt) -split '\\')",
+            r"[string]$x -split '\\'",
+            r"return $x -split '\\'",
+            r"$x.Replace('\','/')",
+            r"node x.js $x.Replace('\','/')",
+            r"Write-Host (gc a.txt).Split('\')",
+            r"$y = 'a/b'.Split('\')",
+            r"$x.Replace((Get-Location).Path + '\','')",
+            r"$x.Split($a + 'b' + '\')",
+            r"$x -replace [regex]::Escape((Get-Location).Path + '\'), ''",
+            r"$x -split [Regex]::Escape('\')",
+        ] {
+            assert!(apart(text), "{text}");
+        }
+        for text in [
+            r"gc '\'",
+            r"rg x -replace '\'",
+            r"rg $x -split '\'",
+            r"$y = rg $x -split '\'",
+            r"& $rg $x -split '\'",
+            r"rg (gc a.txt) -replace '\'",
+            r"ls (-split '\')",
+            r"ls a.Split('\')",
+            r"ls 'a'.Split('\')",
+            r"ls $x.Replace('a','\')",
+            r"ls ($x + '\')",
+            r"ls a.Replace($x + '\','')",
+            r"ls $x.Replace('a', $y + '\')",
+            r"$x.Insert(0, $y + '\')",
+            r"ls ([regex]::Escape($x + '\'))",
+            r"rg x -replace [regex]::Escape('\')",
+        ] {
+            assert!(!apart(text), "{text}");
+        }
+    }
+
+    /// #4926: PowerShell joins quoted texts to one path, whose first part may look like an escape.
+    #[cfg(windows)]
+    #[test]
+    fn quoted_texts_that_powershell_joins_are_read_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        for (text, joined) in [
+            (r"gc ('\W' + 'indows\win.ini')", r"\Windows\win.ini"),
+            (r"gc ('\s' +'r' + 'c\x')", r"\src\x"),
+            (r"gc ('\\server' + '\share\x')", r"\\server\share\x"),
+            (r"gc ('.' + '.\x')", r"..\x"),
+        ] {
+            let places = Places::new(&workspace, text);
+            let found = places.joined_texts();
+            let found: Vec<_> = found.iter().map(|(_, it)| it.as_str()).collect();
+            assert_eq!(found, [joined], "{text}");
+        }
+        let apart = r"gc '\W'; gc 'indows\win.ini'; echo 'a' + 'b'";
+        assert_eq!(Places::new(&workspace, apart).joined_texts(), []);
+    }
+
+    /// #4926: a quoted `/` that a script splits, joins or compares by is no path, and one that it
+    /// may open or list is.
+    #[test]
+    fn a_slash_that_a_script_works_with_is_no_path() {
+        let separates = |text: &str| {
+            let at = text.find("'/").or(text.find("\"/")).unwrap() + 1;
+            let len = text[at..].find(['\'', '"']).unwrap();
+            separates(text, &(at..at + len))
+        };
+        for text in [
+            "s.split('/')",
+            r#"s.rsplit("/", 1)"#,
+            "s.replace('/', '-')",
+            r"s.replace('\\', '/')",
+            "'/'.join(names)",
+            "names.join('/')",
+            "s.startswith('//')",
+            "if c == '/':",
+            "if (c !== '/') {}",
+        ] {
+            assert!(separates(text), "{text}");
+        }
+        for text in [
+            "os.listdir('/')",
+            "open('/')",
+            "os.path.join('/', 'etc')",
+            "path.join('/')",
+            "os.replace('/', 'x')",
+            "x = '/'",
+            "print('/')",
+        ] {
+            assert!(!separates(text), "{text}");
+        }
+    }
+
+    /// #4926: only the letters of a regex's escapes and a character's are escapes.
+    #[test]
+    fn only_the_letters_of_regexes_and_line_ends_are_escapes() {
+        for (name, next) in [
+            ("n", None),
+            ("r", Some('\'')),
+            ("W", Some('\'')),
+            ("0", None),
+            ("p", Some('{')),
+            ("k", Some('<')),
+        ] {
+            assert!(escapes(name, next), "{name}");
+        }
+        for (name, next) in [
+            ("U", Some('\'')),
+            ("U", Some('{')),
+            ("P", Some('\'')),
+            ("p", None),
+            ("k", Some(' ')),
+            ("e\u{301}", None),
+            ("nt", None),
+            ("", None),
+        ] {
+            assert!(!escapes(name, next), "{name}");
+        }
+    }
+
+    /// #4926: a variable's text is known where the command gives it once, as written, and nothing
+    /// else may change it.
+    #[test]
+    fn a_variables_text_is_known_only_where_one_assignment_writes_it() {
+        for (text, ps, value) in [
+            (r"$ui='ui'; node $ui\..\x.js", true, "ui"),
+            ("$UI = \"my ui\"\nnode $ui\\..\\x.js", true, "my ui"),
+            ("ui=ui; node $ui/../x.js", false, "ui"),
+            ("ui='a/b' && node $ui/../x.js", false, "a/b"),
+            // An option of its name, and arithmetic that only reads it.
+            ("ui=ui; x --ui; node $ui/../x.js", false, "ui"),
+            ("ui=ui; (( $ui == 1 )); node $ui/../x.js", false, "ui"),
+            ("ui=ui; (( ui <= 1 )); node $ui/../x.js", false, "ui"),
+        ] {
+            assert_eq!(literal_value(text, "ui", ps), Some(value), "{text}");
+        }
+        for (text, ps) in [
+            (r"$ui='ui'; $ui='..'; node $ui\..\x.js", true),
+            (r"$ui='ui'; $ui += '\..'; node $ui\..\x.js", true),
+            (r"$ui='ui'; $ui, $b = '..', 1; node $ui\..\x.js", true),
+            (r"$ui='ui'; ($b, $ui) = 1, '..'; node $ui\..\x.js", true),
+            (r"$ui='ui'; $script:ui='..'; node $ui\..\x.js", true),
+            (r"$ui='ui'; sv ui ..; node $ui\..\x.js", true),
+            (r"$ui='ui'; gi . -OutVariable ui; node $ui\..\x.js", true),
+            (r"$ui='ui' + $x; node $ui\..\x.js", true),
+            (r#"$ui="$x"; node $ui\..\x.js"#, true),
+            (r"$ui=$x; node $ui\..\x.js", true),
+            (r"[IO.FileInfo]$ui='ui'; node $ui\..\x.js", true),
+            (r"foreach ($ui in $x) { }; $ui='ui'; node $ui\..\x.js", true),
+            ("ui=ui; ui=..; node $ui/../x.js", false),
+            ("ui=ui; ui+=/..; node $ui/../x.js", false),
+            ("ui=ui; read ui < x; node $ui/../x.js", false),
+            ("ui=ui; . ./x; node $ui/../x.js", false),
+            ("ui=~; node $ui/../x.js", false),
+            ("ui=ui\"$x\"; node $ui/../x.js", false),
+            ("ui=$(x); node $ui/../x.js", false),
+            ("ui=ui node $ui/../x.js", false),
+            ("ui=ui; u\\\ni=.; node $ui/../x.js", false),
+            ("$ui='ui'; $ui `\n= '.'; node $ui\\..\\x.js", true),
+            ("ui=ui; (( ui = 0 )); node $ui/../x.js", false),
+            ("ui=ui; ((ui++)); node $ui/../x.js", false),
+            ("ui=ui; (( -- ui )); node $ui/../x.js", false),
+            ("ui=ui; x $((ui *= 2)); node $ui/../x.js", false),
+            ("ui=ui; x $[ui <<= 2]; node $ui/../x.js", false),
+            ("ui=ui; x ${a[ui++]}; node $ui/../x.js", false),
+        ] {
+            assert_eq!(literal_value(text, "ui", ps), None, "{text}");
+        }
     }
 }

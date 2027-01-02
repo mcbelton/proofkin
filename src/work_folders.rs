@@ -65,6 +65,9 @@ pub struct Volume {
     pub root: PathBuf,
     /// Its file system, such as `NTFS`, `ReFS` or `apfs`, where known.
     pub file_system: Option<String>,
+    /// On Windows its own name, `\\?\Volume{…}\`, which it keeps whatever its letter, where
+    /// known.
+    pub id: Option<String>,
 }
 
 /// How much processor time a running process has used.
@@ -88,6 +91,8 @@ pub trait OsFacts {
     fn real_path(&self, path: &Path) -> Option<PathBuf>;
     /// The volume that holds `path`, which exists.
     fn volume(&self, path: &Path) -> Option<Volume>;
+    /// The Windows folder, as Windows itself says, not the environment; none elsewhere.
+    fn windows_folder(&self) -> Option<PathBuf>;
     /// Runs `program` (fsutil, mdutil or tmutil) with `args`: what it printed, or why it
     /// couldn't run or failed.
     fn run(&self, program: &str, args: &[&str]) -> Result<String, ToolError>;
@@ -1268,8 +1273,15 @@ pub(crate) mod fake {
             let volume = Volume {
                 root: PathBuf::from(root),
                 file_system: Some(file_system.to_owned()),
+                id: None,
             };
             self.volumes.push((prefix.to_owned(), volume));
+            self
+        }
+
+        /// Gives the volume added last this ID.
+        pub(crate) fn volume_id(mut self, id: &str) -> Self {
+            self.volumes.last_mut().unwrap().1.id = Some(id.to_owned());
             self
         }
 
@@ -1337,6 +1349,10 @@ pub(crate) mod fake {
                 .filter(|(prefix, _)| within(&text, prefix))
                 .max_by_key(|(prefix, _)| key(prefix).len())
                 .map(|(_, volume)| volume.clone())
+        }
+
+        fn windows_folder(&self) -> Option<PathBuf> {
+            self.var("SystemRoot").map(PathBuf::from)
         }
 
         fn run(&self, program: &str, args: &[&str]) -> Result<String, ToolError> {
