@@ -1502,7 +1502,8 @@ proofkin inbox action add pr-review --builtin pr-review --profile alice
   default), counting the reviews started that day, failed ones too. Past that, a new head waits
   until midnight: the request waits, read no more, with no run kept and no call made.
 - **Re-reviews.** The review of a new head also gets the handler's own threads still open on
-  the pull request, with what others replied there since, in an envelope of its own, as data,
+  the pull request, with what others replied there since and, on GitHub, the end of the code
+  they are about (at most 30 lines and 2,000 characters), in an envelope of its own, as data,
   and says for each whether the head fixed it. Those it fixed are resolved, saying so in the
   thread first (on GitHub, a reply, then the thread resolved; on Azure Repos, a comment, then
   the thread's status `fixed`), and those that still hold are answered there, saying why, with

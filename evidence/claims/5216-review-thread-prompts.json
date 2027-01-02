@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-THREAD-PROMPTS-5216",
+      "area": "pull-requests",
+      "claim": "The models that check a fix, answer review comments, judge a declined one, or review a new head for the Inbox read a review thread's comments in order, then the end of the code they are about: at most its last 30 lines and 2,000 characters, cut between characters, so the commented line is always there. Where a thread's text has a limit, its first and last comments stay whole, and it says how many between are left out (issue #5216).",
+      "tests": [
+        "lib::pulls::reviews::a_threads_code_is_the_hunks_end_within_both_limits",
+        "lib::pulls::reviews::a_short_discussion_is_whole_and_comes_before_its_code",
+        "lib::pulls::reviews::a_long_discussion_keeps_its_ends_whole_and_counts_what_it_leaves_out",
+        "lib::pulls::reviews::a_discussion_of_exactly_the_limit_is_whole",
+        "lib::pulls::reviews::a_rounds_prompt_has_the_comments_in_order_then_the_end_of_the_code",
+        "lib::pulls::peer_review::a_fix_check_reads_the_commented_code_and_one_that_cant_tell_leaves_the_thread",
+        "lib::signoff::a_declined_threads_prompt_has_the_reply_then_the_end_of_the_code",
+        "lib::inbox::actions::pr_review::task::every_open_thread_keeps_its_ends_and_its_code_in_a_new_heads_review"
+      ]
+    },
+    {
+      "id": "FIX-CHECK-CANT-TELL-5216",
+      "area": "pull-requests",
+      "claim": "A reviewer that can't tell whether the fix of its finding is right says so, with the reason: its thread stays open as the round answered it, with no reply and no new round, and the step's card says that the fix wasn't checked, and why. An answer that says nothing of the fix, or gives no reason, can't be read (issue #5216).",
+      "tests": [
+        "lib::pulls::peer_review::a_review_that_checks_fixes_needs_one_verdict_for_each_thread",
+        "lib::pulls::peer_review::a_fix_check_reads_the_commented_code_and_one_that_cant_tell_leaves_the_thread",
+        "lib::pulls::reviews::a_thread_whose_fix_was_looked_at_stays_answered_and_starts_no_round",
+        "pull_reviews::a_fix_the_reviewer_couldnt_check_stays_open_and_the_card_says_so",
+        "ui::the_pull_request_card_shows_its_peer_reviewer_and_the_reviews_state"
+      ]
+    }
+  ]
+}
