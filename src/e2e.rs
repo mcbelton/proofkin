@@ -31,6 +31,8 @@ const FILES_DIR: &str = "e2e";
 pub(crate) const LOCKFILE: &str = "e2e/package-lock.json";
 /// The script that runs only a change's browser tests (#5195).
 const CHANGED_SCRIPT: &str = "e2e-changed.mjs";
+/// The environment variable that tells [`CHANGED_SCRIPT`] the commit a step started from.
+const BASE_ENV: &str = "E2E_BASE";
 
 const MAX_LOCKFILE: u64 = 8 << 20;
 const MAX_SCREENSHOT: u64 = 2 << 20;
@@ -211,6 +213,18 @@ pub(crate) fn changed_script(command: &str) -> Option<&str> {
         .split_whitespace()
         .map(|word| word.trim_matches(['"', '\'']))
         .find(|word| word.rsplit(['/', '\\']).next() == Some(CHANGED_SCRIPT))
+}
+
+/// What a step's check `command` runs with when the step started from commit `start`: a run of
+/// [`CHANGED_SCRIPT`] is told it, so that it runs the browser tests of the step's own change, not
+/// those of the steps it continues too. Any other check gets nothing, as its own tests may run
+/// that script in other repositories.
+pub(crate) fn step_environment(command: &str, start: Option<&str>) -> Vec<(String, String)> {
+    start
+        .filter(|_| changed_script(command).is_some())
+        .map(|start| (BASE_ENV.to_owned(), start.to_owned()))
+        .into_iter()
+        .collect()
 }
 
 /// The exact Playwright version [`LOCKFILE`] of `folder` asks for, or what is wrong with the

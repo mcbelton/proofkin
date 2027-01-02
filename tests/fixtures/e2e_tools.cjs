@@ -6,8 +6,11 @@
 // E2E_TOOLS names the folder of a case. Each tool appends {tool, args, cwd, env} to calls.jsonl
 // there, then does what plan.json says for it, by tool (npm, launch, install, cargo, test):
 //   {"missing": true}              it can't be started (cargo)
-//   {"hang": true}                 it never ends, and a program it starts (held.pid) holds its output
-//   {"exit": 1, "stderr": "..."}   it writes that and fails; a test run writes its report first
+//   {"hang": true}                 it never ends, and a program it starts (held.pid) holds its output;
+//                                  with "stubborn", that program ignores an interrupt
+//   {"exit": 1, "stderr": "..."}   it writes that, or the parts of a list one after the other, and
+//                                  fails, unless exit is 0; a test run writes its report first
+//   {"omits": ["a"]}               npm: packages it leaves out, though it passes
 //   {"noReport": true}             test: it writes no report
 //   {"inNoProject": ["a"]}         test: specs the report leaves out
 // PLAYWRIGHT_BROWSERS_PATH is the machine's browser cache: one folder for each version.
@@ -15,6 +18,7 @@ const childProcess = require("node:child_process");
 const fs = require("node:fs");
 const { syncBuiltinESMExports } = require("node:module");
 const path = require("node:path");
+const { setTimeout: sleep } = require("node:timers/promises");
 const { pathToFileURL } = require("node:url");
 
 const CLI = path.join("node_modules", "@playwright", "test", "cli.js");
@@ -30,15 +34,22 @@ function record(tool, args) {
 }
 
 /** Does what the plan says for `tool`; `work` is what it does when it succeeds. */
-function act(tool, work) {
+async function act(tool, work) {
   const plan = planned(tool);
   if (plan.hang) {
-    const held = childProcess.spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });
+    const ignores = plan.stubborn ? "process.on('SIGINT', () => {}); " : "";
+    const held = childProcess.spawn(process.execPath, ["-e", `${ignores}setTimeout(() => {}, 60000)`], { stdio: "inherit" });
     fs.writeFileSync(path.join(process.env.E2E_TOOLS, "held.pid"), String(held.pid));
     setInterval(() => {}, 1000);
     return;
   }
-  if (plan.stderr) process.stderr.write(`${plan.stderr}\n`);
+  if (plan.stderr) {
+    for (const part of [plan.stderr].flat()) {
+      process.stderr.write(part);
+      await sleep(50);
+    }
+    process.stderr.write("\n");
+  }
   if (plan.exit) process.exitCode = plan.exit;
   else work();
 }
@@ -48,14 +59,22 @@ function write(file, text) {
   fs.writeFileSync(file, text);
 }
 
-/** `npm ci`: empties node_modules, then writes a Playwright of the lockfile's version. */
+/** `npm ci`: empties node_modules, then writes a Playwright of the lockfile's version and the other
+ * devDependencies, all of which it leaves out in production unless told otherwise. */
 function npm(args) {
   record("npm", args);
   act("npm", () => {
     const { version } = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
     fs.rmSync("node_modules", { recursive: true, force: true });
+    fs.mkdirSync("node_modules");
+    const production = process.env.NODE_ENV === "production" || process.env.npm_config_omit === "dev";
+    if (production && !args.includes("--include=dev")) return;
+    const { devDependencies } = JSON.parse(fs.readFileSync("package.json", "utf8"));
+    const omits = planned("npm").omits ?? [];
+    for (const name of Object.keys(devDependencies)) {
+      if (!omits.includes(name)) write(path.join("node_modules", name, "package.json"), JSON.stringify({ name, version, exports: "./index.mjs" }));
+    }
     const folder = path.dirname(CLI);
-    write(path.join(folder, "package.json"), JSON.stringify({ name: "@playwright/test", version, exports: "./index.mjs" }));
     write(path.join(folder, "index.mjs"), `import tools from ${JSON.stringify(pathToFileURL(__filename).href)};\n`
       + `export const chromium = tools.chromium(${JSON.stringify(version)});\n`);
     write(path.join(folder, "cli.js"), `require(${JSON.stringify(__filename)}).playwright(${JSON.stringify(version)}, process.argv.slice(2));\n`);
@@ -97,7 +116,7 @@ function playwright(version, args) {
     const [suite] = report.suites;
     report.suites = ran.filter((file) => !plan.inNoProject?.includes(file)).map((file) => ({ ...suite, title: file, file }));
     const asked = args.some((arg) => /^--reporter=.*\bjson\b/.test(arg));
-    write(asked ? process.env.PLAYWRIGHT_JSON_OUTPUT_FILE : path.join("ux-report", "report.json"), JSON.stringify(report));
+    write(asked ? process.env.PLAYWRIGHT_JSON_OUTPUT_FILE : path.join(process.env.E2E_OUTPUT_DIR || ".", "ux-report", "report.json"), JSON.stringify(report));
   }
   act("test", () => {});
 }
@@ -124,6 +143,8 @@ function guard() {
     if (command === process.execPath) {
       if (path.basename(args[0]) === "npm-cli.js") return standIn("npm", args.slice(1));
       if (args[0] === CLI || args[0] === "--input-type=module") return spawn(command, args, options);
+      // The runner's own watch over a process group it started.
+      if (args[0] === "-e") return spawn(command, args, options);
     }
     throw new Error(`The stand-ins refuse to start ${command} ${args.join(" ")}`);
   };

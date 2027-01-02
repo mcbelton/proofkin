@@ -428,7 +428,9 @@ impl CheckBaseline<'_> {
                 CheckProgress::Held(why) => checking(format!("{comparison}; {why}")),
                 _ => checking(comparison.clone()),
             };
-            Ok::<_, anyhow::Error>(run_check_baseline(name, command, &dir, timeout, report).await)
+            let env = crate::e2e::step_environment(command, Some(commit));
+            let check = run_check_baseline(name, command, &dir, timeout, env, report);
+            Ok::<_, anyhow::Error>(check.await)
         }
         .await;
         let (fails_without_change, note) = match checked {
@@ -5190,6 +5192,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             let root = self.worktrees_dir.join(&share.name);
             offers =
                 crate::checks_mcp::Offers::full_access(start, &share.path, &root, &share.checks);
+            // The commit its checks after the model compare with, where they have one (below).
+            offers.step_base = match update {
+                Some(update) => Some(update.base.clone()),
+                None => matches!(work, PullTask::Ci(..) | PullTask::Reviews(..))
+                    .then(|| wt.base.clone()),
+            };
             if let Some(against) = &against {
                 claims_tests
                     .insert(crate::checks_mcp::ClaimsTests::new(against)?)
@@ -8741,6 +8749,63 @@ mod tests {
         assert!(result.line(true).contains("timed out running the tests"));
         let (build, run) = crate::llm::timing::check_split(&result.output, result.millis).unwrap();
         assert!(build > 0 && run > 0, "{result:?}");
+    }
+
+    /// A step's check of its change's browser tests is told the commit the step started from,
+    /// and so is its run without the change, so neither counts what an earlier step changed.
+    #[tokio::test]
+    async fn a_steps_e2e_check_and_its_run_without_the_change_are_told_the_steps_start() {
+        let repo = crate::worktree::tests::repo().await;
+        let dir = repo.path();
+        let says = "console.log(`base ${process.env.E2E_BASE ?? \"none\"}`);\nprocess.exit(1);\n";
+        for file in ["e2e-changed.mjs", "other.mjs"] {
+            std::fs::write(dir.join(file), says).unwrap();
+        }
+        crate::worktree::tests::commit_all(dir, &dir.join("hooks"), "an earlier step").await;
+        let (base, prefix) = Worktree::check_base(dir).await.unwrap();
+        let mut share = ci_share(&[]);
+        share.path = dir.to_owned();
+        let (agent, _events) = crate::agent::Agent::bind(crate::agent::tests::local_peer("w1"))
+            .await
+            .unwrap();
+        let commands =
+            ["e2e-changed", "other"].map(|name| (name.to_owned(), format!("node {name}.mjs")));
+        let checks = commands
+            .each_ref()
+            .map(|(name, command)| (name, Some(command)));
+        let (results, notes) = agent
+            .inner
+            .run_task_checks(
+                &SecretKey::generate().public(),
+                1,
+                dir,
+                &checks,
+                (1, 1),
+                CHECK_TIMEOUT,
+                None,
+                Some(CheckBaseline {
+                    share: &share,
+                    start: Some((&base, &prefix)),
+                    passed: None,
+                    defer_to_ci: false,
+                    pull_request_ci: false,
+                    tests_in_ci: false,
+                    timeouts_to_ci: false,
+                    comparisons: &mut CheckComparisons::default(),
+                    caused: None,
+                    limit_from_history: false,
+                    message: None,
+                }),
+            )
+            .await;
+        agent.shutdown().await;
+        for (i, said) in [format!("base {base}"), "base none".to_owned()]
+            .iter()
+            .enumerate()
+        {
+            assert!(results[i].output.contains(said), "{:?}", results[i]);
+            assert!(notes[i].ends_with(said), "{notes:?}");
+        }
     }
 
     /// A review round on `PRRT_1` whose only check is `changed`, running the test it added. This

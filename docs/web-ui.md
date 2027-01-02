@@ -3013,10 +3013,16 @@ draft doesn't add it yet.
 **What the worker needs.** Node.js 22.12 or later with `npm`, `git`, and the Rust toolchain that
 builds the test agent. The first run needs the network, to install the packages and download
 Chromium; a machine that can't reach the registry or Playwright's download host (no network, or
-a proxy that refuses) can't get them, and every later run on it works from what it keeps.
+a proxy that refuses) can't get them, and every later run on it works from what it keeps. The
+checkout of a run without `E2E_BASE` (below) needs the history it shares with `origin`'s default
+branch: in a shallow clone without it, the check can't tell what changed, so it fails and says
+which `git fetch` gets it.
 
-**What it does**, in the worktree of the step, for what differs from the commit it shares with
-`origin`'s default branch. A step that continues another's work has that step's changes too:
+**What it does**, in the worktree of the step, for what the step changed since the commit it
+started from, which the worker gives it in `E2E_BASE`. So a step that continues another's work
+runs the specs for its own change, not that step's. Run on demand or in a shell, without
+`E2E_BASE`, it takes what differs from the commit the checkout shares with `origin`'s default
+branch:
 
 1. **Chooses the specs.** It takes each spec file in `e2e/tests/` that the change adds or
    edits. For a changed file of `ui/`, it adds the specs that a small table in the script
@@ -3025,23 +3031,25 @@ a proxy that refuses) can't get them, and every later run on it works from what 
    without installing or building anything.
    `E2E_ONLY=page-scroll.spec.mjs` runs just that spec instead of the chosen ones.
 2. **Makes ready what is missing:** the packages, installed by the lockfile,
-   `e2e/package-lock.json`, with `npm ci --ignore-scripts` in `e2e/` (CI's `ux` workflow installs
+   `e2e/package-lock.json`, with `npm ci --ignore-scripts --include=dev` in `e2e/` (CI's `ux` workflow installs
    by it too, so both get the same Playwright); Chromium, for the version the lockfile asks for,
    once for the machine (`playwright install chromium`, kept in Playwright's own browser folder
    or `PLAYWRIGHT_BROWSERS_PATH`); and the test agent
    (`cargo build --features test-peers`), into the worktree's own build folder.
 3. **Runs the specs** headless, and writes Playwright's JSON report where the worker asks for
-   it, and ends with the result.
+   it, or else where `E2E_OUTPUT_DIR` says, as for the UX check, and ends with the result.
 
 **Its own agent.** The test agent has a profile and ports of its own, in a folder of the run.
 It never touches the worker's own agent, nor the test agent of another step on the machine,
 so two steps can run it at once.
 
 **Limits.** The check has 10 minutes beside the build, and one browser worker for each 4
-processors. It always takes one check slot, also when its last runs had no spec to run.
+processors. It always takes one check slot, also when its last runs had no spec to run. What
+runs past the limit is stopped with what it started.
 
-**Machine failures.** When it can't get something (no network, a proxy, a download refused),
-its last line starts with *Missing on this worker* and says that no spec ran. The check still
+**Machine failures.** When it can't get something (no network, a proxy, a download refused, no
+shared history), its last line starts with *Missing on this worker* and says that no spec ran.
+What the check writes, its tools' output too, is without the passwords of proxies. The check still
 fails, with status 75, so a step that asks for it fails too: whether the change is right is for
 the pull request's CI, which runs every spec.
 

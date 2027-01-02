@@ -5,13 +5,17 @@
 // It runs every spec the change adds or edits, and at most MAX_MAPPED more that SPECS_OF names for
 // the ui/ files it changes. With none it says why and passes, before it installs or builds
 // anything. Otherwise it sets up only what is missing: the locked packages, Playwright's Chromium
-// and the test agent. The change is what the working tree has over the commit it shares with
-// origin's default branch, with new files.
+// and the test agent. The change is what the working tree has over E2E_BASE, or else over the
+// commit it shares with origin's default branch, with new files.
 //
 // Environment:
 //   E2E_ONLY=page-scroll.spec.mjs   run this one spec of e2e/tests, whatever changed
+//   E2E_BASE=<full commit ID>       where the change starts, as a worker sets it for a step
+//                                   (src/e2e.rs), which may continue another step's work
 //   PLAYWRIGHT_JSON_OUTPUT_FILE     where the JSON report goes, as a worker sets it (src/e2e.rs);
 //                                   without it, the reports are those of e2e/playwright.config.mjs
+//   E2E_OUTPUT_DIR=runs/one         the folder for what the run writes, as that configuration takes
+//                                   it: relative to e2e/, and e2e/ itself when unset
 //
 // It exits with 0 when the specs passed or none was selected, with Playwright's own status when
 // they ran, with Cargo's when the test agent doesn't compile, and else with one of EXIT. Its last
@@ -27,10 +31,11 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const windows = process.platform === "win32";
 
 export const EXIT = {
-  /** E2E_ONLY names no spec, a selected spec is in no project, or the packages' lockfile is
-   * missing or wrong: something to fix in the repository or the command. */
+  /** E2E_ONLY names no spec, E2E_BASE no commit, a selected spec is in no project, or the
+   * packages' lockfile is missing or wrong: something to fix in the repository or the command. */
   invalid: 2,
-  /** The machine couldn't run the specs: a tool, the network or its proxy. Nothing was tested. */
+  /** The machine couldn't run the specs: a tool, the checkout's history, the network or its proxy.
+   * Nothing was tested. */
   machine: 75,
   /** The specs didn't stop by themselves at the time limit. */
   stopped: 124,
@@ -77,26 +82,44 @@ function exists(file) {
 
 // ---- Which specs ----
 
-/** Runs Git in `root` and returns what it wrote, or null if it failed. */
-async function git(run, root, ...args) {
-  const { code, stdout, error } = await run("git", args, { cwd: root, quiet: true });
+/** Runs Git in `root` and returns what it wrote, or null if it failed. `left` says how long it gets. */
+async function git({ run, root, left }, ...args) {
+  const { code, stdout, error, timedOut } = await run("git", args, { cwd: root, limitMs: left(), quiet: true, raw: true });
   if (error) throw machine(`Git couldn't start (${error.code ?? error.message})`, "Install Git on this machine and put it on PATH");
+  if (timedOut) {
+    throw machine(`Git's answer: git ${args.join(" ")} didn't finish in the check's time`,
+      "See what holds Git up in this checkout, then run the check again");
+  }
   return code === 0 ? stdout : null;
 }
 
+/** The commit `asked` (E2E_BASE) names, which must be here by its full ID. */
+async function givenBase(at, asked) {
+  const found = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(asked)
+    && await git(at, "rev-parse", "--verify", "--quiet", `${asked}^{commit}`);
+  if (!found) throw new Stop(EXIT.invalid, `E2E_BASE=${JSON.stringify(asked)} isn't the full ID of a commit in ${at.root}.`);
+  return found.trim();
+}
+
 /** The files the change adds, edits or deletes, sorted, with / between folders, and the commit it
- * is compared with. The same reading as changed_files in src/check_scope.rs. */
-export async function changedFiles(run, root) {
-  let base = null;
+ * is compared with: `asked`, if given. The same reading as changed_files in src/check_scope.rs.
+ * Without that commit, as in a shallow clone, what changed isn't known, which isn't the same as no
+ * change. */
+async function changedFiles(at, asked) {
+  let base = asked ? await givenBase(at, asked) : null;
   for (const ref of ["origin/HEAD", "origin/main"]) {
-    base ??= (await git(run, root, "merge-base", "HEAD", ref))?.trim() || null;
+    base ??= (await git(at, "merge-base", "HEAD", ref))?.trim() || null;
   }
-  base ??= (await git(run, root, "rev-parse", "--verify", "HEAD^{commit}"))?.trim() || null;
-  const edited = base && await git(run, root, "-c", "core.quotepath=off", "diff", "--name-only", "--no-renames",
+  if (!base) {
+    const shallow = (await git(at, "rev-parse", "--is-shallow-repository"))?.trim() === "true";
+    throw machine("the history that HEAD shares with origin's default branch, so what changed isn't known",
+      `Run git fetch ${shallow ? "--unshallow " : ""}origin +refs/heads/main:refs/remotes/origin/main in this checkout`);
+  }
+  const edited = await git(at, "-c", "core.quotepath=off", "diff", "--name-only", "--no-renames",
     "--no-ext-diff", "-z", base, "--", ":/");
-  const added = await git(run, root, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/");
+  const added = await git(at, "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/");
   if (edited === null || added === null) {
-    throw new Stop(EXIT.invalid, `Git couldn't list what changed in ${root}: run this check in a clone with at least one commit.`);
+    throw new Stop(EXIT.invalid, `Git couldn't list what changed in ${at.root} since ${base}: run git status there to see why.`);
   }
   return { base, files: [...new Set(`${edited}${added}`.split("\0").filter(Boolean))].sort() };
 }
@@ -145,51 +168,146 @@ export function specsNotRun(report, specs) {
 
 // ---- Running programs ----
 
-/** Stops `child` and what it started. */
-function stopTree(child) {
+/** What a stopped program gets to end by itself. */
+const STOP_MS = 10_000;
+/** What the system gets to end a killed one. */
+const KILLED_MS = 5_000;
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Stops `child` and what it started. Except on Windows, that is the process group it leads
+ * (runProgram), also when `child` itself has already ended, and this waits until the group has. */
+async function stopTree(child, stopMs) {
   if (windows) {
     spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
     child.kill();
     return;
   }
+  const signal = (name) => {
+    try {
+      process.kill(-child.pid, name);
+    } catch {
+      // The group has ended.
+    }
+  };
+  const ended = async (ms) => {
+    const until = performance.now() + ms;
+    while (alive(-child.pid)) {
+      if (performance.now() >= until) return false;
+      await sleep(50);
+    }
+    return true;
+  };
   // Playwright stops its browsers and test agents when interrupted.
-  child.kill("SIGINT");
-  setTimeout(() => child.kill("SIGKILL"), 10_000).unref();
+  signal("SIGINT");
+  if (await ended(stopMs)) return;
+  signal("SIGKILL");
+  await ended(KILLED_MS);
+}
+
+/** Kills the process group it is given once its input ends, as it does however the runner ends. */
+const WATCH = `const kill = () => {
+  try { process.kill(-Number(process.argv[1]), "SIGKILL"); } catch {}
+  process.exit();
+};
+process.stdin.on("end", kill).on("error", kill).resume();`;
+
+/** A worker stops a check by killing the check's process group, which the one `pid` leads isn't
+ * part of: this ends that one too. Kill what it returns once the group's program has ended. */
+function watchGroup(pid) {
+  const watch = spawn(process.execPath, ["-e", WATCH, String(pid)], { env: {}, detached: true, stdio: ["pipe", "ignore", "ignore"] });
+  for (const it of [watch, watch.stdin]) it?.on("error", () => {});
+  return watch;
 }
 
 /** Runs a program without a shell. Returns its exit status (`code`, null if it was stopped), what it
  * wrote, whether `limitMs` stopped it (`timedOut`), and why it couldn't start (`error`). Its output
- * also goes to this process's unless `quiet`. */
-export function runProgram(command, args, { cwd, env = process.env, limitMs = null, quiet = false }) {
+ * also goes to this process's, by whole lines, unless `quiet`. Both are without passwords
+ * (redactor) unless `raw`. A program with a limit is stopped with what it started, and gets
+ * `stopMs` to end by itself: except on Windows, it leads a process group for that. */
+export function runProgram(command, args, { cwd, env = process.env, limitMs = null, quiet = false, raw = false, stopMs = STOP_MS }) {
   return new Promise((resolve) => {
-    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    const wrote = { stdout: [], stderr: [] };
+    const leads = limitMs !== null && !windows;
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: leads });
+    const watch = leads && child.pid ? watchGroup(child.pid) : null;
+    const clean = raw ? (text) => text : redactor(env);
+    const wrote = { stdout: "", stderr: "" };
+    const rest = { stdout: "", stderr: "" };
+    const pass = (name, text) => {
+      if (!text) return;
+      const cleaned = clean(text);
+      wrote[name] += cleaned;
+      if (!quiet) process[name].write(cleaned);
+    };
     for (const name of ["stdout", "stderr"]) {
+      child[name].setEncoding("utf8");
       child[name].on("data", (chunk) => {
-        wrote[name].push(chunk);
-        if (!quiet) process[name].write(chunk);
+        // A password can be split between two chunks, but not between two lines.
+        const text = rest[name] + chunk;
+        const end = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r")) + 1;
+        rest[name] = text.slice(end);
+        pass(name, text.slice(0, end));
       });
     }
     let timedOut = false;
     let timer = null;
+    let stopping = null;
+    let signalled = null;
+    const stop = () => (stopping ??= stopTree(child, stopMs).then(() => {
+      // What left the group, or Windows's process tree, can still hold the output open.
+      timer = setTimeout(() => [child.stdout, child.stderr].forEach((stream) => stream.destroy()), 2_000);
+    }));
+    // A group of its own doesn't get what a terminal sends to this process's.
+    const interrupted = (name) => {
+      signalled ??= name;
+      stop();
+    };
+    if (leads) for (const name of SIGNALS) process.on(name, interrupted);
     const end = (code, error = null) => {
       clearTimeout(timer);
-      const text = (name) => Buffer.concat(wrote[name]).toString("utf8");
-      resolve({ code, error, timedOut, stdout: text("stdout"), stderr: text("stderr") });
+      watch?.kill("SIGKILL");
+      for (const name of SIGNALS) process.off(name, interrupted);
+      for (const name of ["stdout", "stderr"]) pass(name, rest[name]);
+      if (signalled) process.kill(process.pid, signalled);
+      resolve({ code, error, timedOut, ...wrote });
     };
     if (limitMs !== null) {
       timer = setTimeout(() => {
         timedOut = true;
-        stopTree(child);
+        stop();
       }, Math.max(0, limitMs));
     }
     child.on("error", (error) => end(null, error));
-    // What a stopped program started, such as Playwright's download, can hold its output open.
-    child.on("exit", () => {
-      if (timedOut) setTimeout(() => [child.stdout, child.stderr].forEach((stream) => stream.destroy()), 2_000);
+    child.on("close", async (code) => {
+      await stopping;
+      end(code);
     });
-    child.on("close", (code) => end(code));
   });
+}
+
+/** `text` without the login in any address or Authorization header. */
+function withoutLogins(text) {
+  return text.replace(/\/\/[^/\s]+@/g, "//").replace(/(\bauthorization:[ \t]*[a-z]+[ \t]+)\S+/gi, "$1***");
+}
+
+/** What takes passwords out of a text: withoutLogins, as npm and Cargo have proxies in their own
+ * settings too, and those of the proxies `env` sets, wherever they are. */
+function redactor(env) {
+  const secrets = [];
+  for (const [name, value] of Object.entries(env)) {
+    if (!/proxy$/i.test(name)) continue;
+    const password = /^[^:]*:(.*)@/.exec((value ?? "").replace(/^[a-z][a-z0-9+.-]*:\/\//i, ""))?.[1];
+    if (!password) continue;
+    secrets.push(password);
+    try {
+      secrets.push(decodeURIComponent(password));
+    } catch {
+      // It isn't encoded.
+    }
+  }
+  secrets.sort((a, b) => b.length - a.length);
+  return (text) => withoutLogins(secrets.reduce((cleaned, secret) => cleaned.replaceAll(secret, "***"), text));
 }
 
 const NETWORK = new RegExp([
@@ -208,7 +326,7 @@ export function networkFailure(output) {
 }
 
 function brief(line) {
-  return line.trim().replace(/\/\/[^/\s@]+@/g, "//").slice(0, 200).replace(/[.\s]+$/, "");
+  return withoutLogins(line.trim()).slice(0, 200).replace(/[.\s]+$/, "");
 }
 
 const lastLine = (output) => brief(output.trim().split(/\r?\n/).at(-1) ?? "");
@@ -247,36 +365,36 @@ function renamed(from, to) {
 
 /** Takes the lock `dir` and returns what releases it, or null after `limitMs`. Runs in one
  * worktree share its packages and Playwright's results, which each run empties. The lock is a
- * folder renamed into place with its owner in it, so it is never seen without one, and the owner
- * touches it as it runs: another takes it over when the owner's process is gone, or when it hasn't
- * been touched for `staleMs` of waiting, as another program can have got its process ID. */
+ * folder renamed into place with one file in it, named after its owner's process ID and a token of
+ * its own, so it is never seen without one, and the owner touches it as it runs: another takes it
+ * over when the owner's process is gone, or when it hasn't been touched for `staleMs` of waiting,
+ * as another program can have got its process ID. */
 export async function takeLock(dir, { limitMs, waiting = () => {}, pollMs = 500, staleMs = STALE_MS }) {
-  const token = crypto.randomUUID();
-  const mine = JSON.stringify({ pid: process.pid, token });
-  const whole = `${dir}.${token}`;
-  const ownerFile = path.join(dir, "owner");
+  const mine = `${process.pid}.${crypto.randomUUID()}`;
+  const whole = `${dir}.${mine}`;
   const started = performance.now();
   let seen = { mark: null, at: started };
   fs.mkdirSync(whole, { recursive: true });
   try {
-    fs.writeFileSync(path.join(whole, "owner"), mine);
+    fs.writeFileSync(path.join(whole, mine), "");
     while (!renamed(whole, dir)) {
-      const owner = read(ownerFile);
-      const touched = fs.statSync(ownerFile, { throwIfNoEntry: false })?.mtimeMs;
+      const owner = lockOwner(dir);
+      const touched = owner && fs.statSync(path.join(dir, owner), { throwIfNoEntry: false })?.mtimeMs;
       const now = performance.now();
       const mark = `${owner} ${touched}`;
       if (mark !== seen.mark) seen = { mark, at: now };
-      if (owner !== null && (!alive(ownerPid(owner)) || now - seen.at > staleMs)) breakLock(dir, owner, token);
+      // Windows doesn't rename onto an empty folder, which a run that was cut short can leave.
+      if (owner === null || !alive(ownerPid(owner)) || now - seen.at > staleMs) dropOwner(dir, owner);
       if (now - started > limitMs) return null;
       if (owner !== null) waiting();
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+      await sleep(pollMs);
     }
   } finally {
     fs.rmSync(whole, { recursive: true, force: true });
   }
   const beat = setInterval(() => {
     try {
-      if (read(ownerFile) === mine) fs.utimesSync(ownerFile, new Date(), new Date());
+      fs.utimesSync(path.join(dir, mine), new Date(), new Date());
     } catch {
       // The next beat tries again.
     }
@@ -284,30 +402,39 @@ export async function takeLock(dir, { limitMs, waiting = () => {}, pollMs = 500,
   beat.unref();
   return async () => {
     clearInterval(beat);
-    // Windows refuses while another run reads the owner. A lock left here is stale once this ends.
-    for (let tries = 0; tries < 50 && read(ownerFile) === mine; tries++) {
-      if (renamed(dir, whole)) break;
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-    fs.rmSync(whole, { recursive: true, force: true });
+    // Windows can refuse for a moment. A lock left here is stale once this process ends.
+    for (let tries = 0; tries < 50 && !dropOwner(dir, mine); tries++) await sleep(20);
   };
 }
 
-/** A lock that isn't JSON wasn't written here: 0 is never another process's ID, and is alive. */
-function ownerPid(owner) {
+/** The name of the file in the lock `dir`, or null if it has none. */
+function lockOwner(dir) {
   try {
-    return Number(JSON.parse(owner).pid) || 0;
+    return fs.readdirSync(dir)[0] ?? null;
   } catch {
-    return 0;
+    return null;
   }
 }
 
-/** Moves `owner`'s lock away. One that another run took meanwhile is put back. */
-function breakLock(dir, owner, token) {
-  const moved = `${dir}.${token}.stale`;
-  if (!renamed(dir, moved)) return;
-  if (read(path.join(moved, "owner")) !== owner) renamed(moved, dir);
-  fs.rmSync(moved, { recursive: true, force: true });
+/** A name without a process ID wasn't given here: 0 is never another process's ID, and is alive. */
+function ownerPid(owner) {
+  return Number(owner.split(".")[0]) || 0;
+}
+
+/** Ends `owner`'s hold of the lock `dir`, and says whether it has none now. The folder stays where
+ * it is and goes only when empty, so a lock that another run took meanwhile isn't touched. */
+function dropOwner(dir, owner) {
+  try {
+    if (owner !== null) fs.rmSync(path.join(dir, owner), { force: true });
+  } catch {
+    return false;
+  }
+  try {
+    fs.rmdirSync(dir);
+  } catch {
+    // Another run has it, or removed it.
+  }
+  return true;
 }
 
 // ---- What is missing ----
@@ -333,7 +460,8 @@ export function npmCommand(env = process.env, node = process.execPath) {
 
 /** Installs the locked packages, unless this script's last install here was of the same lockfile.
  * The mark goes in last, and `npm ci` empties node_modules first: an install that was cut short or
- * is of an older lockfile is done again. */
+ * is of an older lockfile is done again, as is one that lacks a package. They are all
+ * devDependencies, which npm leaves out with NODE_ENV=production or omit=dev unless it is told. */
 async function packages({ run, root, env, left, npm, say }) {
   const e2e = path.join(root, "e2e");
   const lockfile = path.join(e2e, "package-lock.json");
@@ -341,17 +469,25 @@ async function packages({ run, root, env, left, npm, say }) {
     throw new Stop(EXIT.invalid, "e2e/package-lock.json isn't in the repository, so the browser specs' packages have no locked versions: "
       + "add it with npm install --package-lock-only --ignore-scripts in e2e. No browser spec ran.");
   }
+  const manifest = path.join(e2e, "package.json");
+  const lacking = () => Object.keys(JSON.parse(fs.readFileSync(manifest, "utf8")).devDependencies ?? {})
+    .filter((name) => !exists(path.join(e2e, "node_modules", name, "package.json")));
   const hash = crypto.createHash("sha256");
-  for (const file of [lockfile, path.join(e2e, "package.json")]) hash.update(fs.readFileSync(file)).update("\0");
+  for (const file of [lockfile, manifest]) hash.update(fs.readFileSync(file)).update("\0");
   const wanted = `${hash.digest("hex")} ${process.platform}-${process.arch}\n`;
   const mark = path.join(e2e, "node_modules", ".e2e-changed");
-  if (read(mark) === wanted) return;
+  if (read(mark) === wanted && !lacking().length) return;
   const command = npm(env);
   if (!command) throw machine("npm", "Install Node.js 22.12 or later with npm, and put it on PATH");
   say("Installing the locked packages of e2e…");
-  const done = await run(command.command, [...command.args, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: e2e, env, limitMs: left() });
+  const done = await run(command.command, [...command.args, "ci", "--ignore-scripts", "--include=dev", "--no-audit", "--no-fund"], { cwd: e2e, env, limitMs: left() });
   const output = `${done.stderr}\n${done.stdout}`;
   if (done.code === 0) {
+    const without = lacking();
+    if (without.length) {
+      throw machine(`the browser specs' packages: npm ci passed without installing ${without.join(", ")}`,
+        "Check this machine's npm settings (npm config list), then run the check again");
+    }
     fs.writeFileSync(mark, wanted);
     return;
   }
@@ -427,6 +563,11 @@ async function testAgent({ run, root, env, say }) {
 
 // ---- The check ----
 
+/** `file` by its path from `root`, with / between folders, or as it is when it's elsewhere. */
+function within(root, file) {
+  return file.startsWith(root + path.sep) ? path.relative(root, file).replaceAll(path.sep, "/") : file;
+}
+
 /** Runs the check and returns its exit status. Each option stands in for what a test replaces:
  * `run` for runProgram, so nothing is installed, built or started. */
 export async function main({
@@ -441,13 +582,15 @@ export async function main({
     const left = () => Math.max(0, limitMs - (now() - started - building));
     const e2e = path.join(root, "e2e");
     const tests = path.join(e2e, "tests");
+    // As e2e/playwright.config.mjs reads it.
+    const output = path.resolve(e2e, env.E2E_OUTPUT_DIR || ".");
 
     let specs;
     if (env.E2E_ONLY) {
       specs = [onlySpec(env.E2E_ONLY, fs.readdirSync(tests).filter((name) => name.endsWith(".spec.mjs")).sort())];
       say(`Running ${specs[0]} alone, as E2E_ONLY says.`);
     } else {
-      const { base, files } = await changedFiles(run, root);
+      const { base, files } = await changedFiles({ run, root, left }, env.E2E_BASE);
       const { edited, mapped } = selectSpecs(files, (spec) => exists(path.join(tests, spec)));
       specs = [...edited, ...mapped];
       const since = `since ${base.slice(0, 12)}`;
@@ -485,7 +628,7 @@ export async function main({
       if (env[name]) testEnv[name] = path.resolve(cwd, env[name]);
     }
     const asked = testEnv.PLAYWRIGHT_JSON_OUTPUT_FILE ?? testEnv.PLAYWRIGHT_JSON_OUTPUT_NAME;
-    const report = asked ?? path.join(e2e, "ux-report", "report.json");
+    const report = asked ?? path.join(output, "ux-report", "report.json");
     fs.rmSync(report, { force: true });
     const ran = await run(process.execPath, [
       path.join("node_modules", "@playwright", "test", "cli.js"), "test", ...specs.map(specFilter),
@@ -498,7 +641,7 @@ export async function main({
     if (ran.timedOut) throw new Stop(EXIT.stopped, `Stopped the browser specs: they ran past the check's ${minutes} minutes (${specs.join(", ")}).`);
     if (ran.code !== 0) {
       const late = left() === 0 ? ` They ran out of the check's ${minutes} minutes, so some didn't run.` : "";
-      throw new Stop(ran.code ?? 1, `The browser specs failed (${specs.join(", ")}): Playwright's output is above, and their screenshots and traces are in e2e/test-results.${late}`);
+      throw new Stop(ran.code ?? 1, `The browser specs failed (${specs.join(", ")}): Playwright's output is above, and their screenshots and traces are in ${within(root, path.join(output, "test-results"))}.${late}`);
     }
     let result;
     try {

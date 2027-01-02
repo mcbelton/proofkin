@@ -7,11 +7,12 @@
 //   node tests/e2e_changed.test.cjs
 //   node --test-name-pattern="network" tests/e2e_changed.test.cjs
 const assert = require("node:assert/strict");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { after, describe, test } = require("node:test");
+const { setTimeout: sleep } = require("node:timers/promises");
 const { pathToFileURL } = require("node:url");
 
 const TOOLS = path.join(__dirname, "fixtures", "e2e_tools.cjs");
@@ -49,8 +50,8 @@ const seeded = (async () => {
   const { SPECS_OF } = await load(source);
   write(path.join(seed, "scripts", "e2e-changed.mjs"), fs.readFileSync(path.join(source, "scripts", "e2e-changed.mjs")));
   write(path.join(seed, ".gitignore"), "/target\n");
-  write(path.join(seed, "e2e", ".gitignore"), "node_modules/\nux-report/\n");
-  write(path.join(seed, "e2e", "package.json"), "{}\n");
+  write(path.join(seed, "e2e", ".gitignore"), "node_modules/\nux-report/\nruns/\n");
+  write(path.join(seed, "e2e", "package.json"), JSON.stringify({ devDependencies: { "@axe-core/playwright": "1", "@playwright/test": "1" } }));
   write(path.join(seed, "e2e", "package-lock.json"), lockfile("1.0.0"));
   write(path.join(seed, "src", "lib.rs"), "\n");
   write(path.join(seed, "ui", "unmapped.js"), "\n");
@@ -170,6 +171,47 @@ test("added and edited specs run, committed or not, without deleted ones or what
   assert.deepEqual(result.ran, ["committed.spec.mjs", "nested/added.spec.mjs", "plan-card.spec.mjs"]);
 });
 
+test("a shallow clone fails until the history its message asks for is fetched, then runs its committed spec", async () => {
+  const pushed = await worktree({ [specFile("committed.spec.mjs")]: "new\n" });
+  git(pushed.root, "checkout", "-q", "-b", "shallow-step");
+  git(pushed.root, "add", ".");
+  git(pushed.root, "commit", "-q", "-m", "the step's own commit");
+  const { seed } = await seeded;
+  const root = path.join(tmp, "shallow");
+  git(tmp, "clone", "-q", "--depth", "1", "--branch", "shallow-step", pathToFileURL(seed).href, root);
+  const tree = { ...pushed, root, e2e: path.join(root, "e2e") };
+  const result = await check(tree);
+  assertMachine(result, /the history that HEAD shares with origin's default branch/);
+  assert.deepEqual(result.calls, []);
+  const fetch = /Run git (fetch --unshallow .*) in this checkout/.exec(result.failed);
+  assert.ok(fetch, result.failed);
+  git(root, ...fetch[1].split(" "));
+  const fetched = await check(tree);
+  assert.equal(fetched.code, 0, fetched.failed);
+  assert.deepEqual(fetched.ran, ["committed.spec.mjs"]);
+});
+
+test("Git gets what is left of the check's time, and one that hangs isn't a missing branch", async () => {
+  const tree = await worktree(PLAN_CARD);
+  const { runProgram } = await load(tree.root);
+  for (const hangs of [1, 3]) {
+    const limits = [];
+    let at = 0;
+    const result = await check(tree, {
+      now: () => at,
+      async run(command, args, options) {
+        assert.equal(command, "git");
+        limits.push(options.limitMs / MINUTE);
+        at += 3 * MINUTE;
+        if (limits.length === hangs) return { code: null, error: null, timedOut: true, stdout: "", stderr: "" };
+        return runProgram(command, args, options);
+      },
+    });
+    assertMachine(result, /Git's answer: git .* didn't finish in the check's time/);
+    assert.deepEqual(limits, [10, 7, 4].slice(0, hangs));
+  }
+});
+
 test("a mapped page file runs its specs but for deleted ones", async () => {
   let result = await check(await worktree({ "ui/app/70-live.js": "// edited\n" }));
   assert.equal(result.code, 0, result.failed);
@@ -198,6 +240,45 @@ test("specs are deduplicated, at most six are mapped, and the order of the edits
   assert.equal(filters(result).length, 8);
   const reversed = await check(await worktree(Object.fromEntries(edits.reverse())));
   assert.deepEqual(filters(reversed), filters(result));
+});
+
+test("a step that continues another's work runs the specs of its own change alone", async () => {
+  // The earlier step's page files alone fill the six mapped places.
+  const { SPECS_OF } = await load(source);
+  const own = "ui/app/70-live.js";
+  const tree = await worktree({
+    ...Object.fromEntries(SPECS_OF.filter(([file]) => file !== own).map(([file]) => [file, "// earlier\n"])),
+    [specFile("earlier.spec.mjs")]: "new\n",
+  });
+  git(tree.root, "add", ".");
+  git(tree.root, "commit", "-q", "-m", "the earlier step");
+  const E2E_BASE = git(tree.root, "rev-parse", "HEAD");
+  const none = await check(tree, { env: { E2E_BASE } });
+  assert.equal(none.code, 0, none.failed);
+  assert.match(none.said, new RegExp(`nothing changed since ${E2E_BASE.slice(0, 12)}`));
+
+  edit(tree, { [specFile("committed.spec.mjs")]: "new\n" });
+  git(tree.root, "add", ".");
+  git(tree.root, "commit", "-q", "-m", "the step's own commit");
+  edit(tree, { [own]: "// edited\n" });
+  const result = await check(tree, { env: { E2E_BASE } });
+  assert.equal(result.code, 0, result.failed);
+  assert.deepEqual(result.ran, ["committed.spec.mjs", "live-data.spec.mjs", "streams.spec.mjs"]);
+
+  // Without it, as in a shell, the whole branch counts, and the step's own page file has no place.
+  const branch = await check(tree);
+  assert.equal(branch.code, 0, branch.failed);
+  assert.ok(branch.ran.includes("earlier.spec.mjs") && !branch.ran.includes("streams.spec.mjs"), branch.ran.join());
+});
+
+test("E2E_BASE that isn't a commit of the checkout by its full ID fails before any setup", async () => {
+  const tree = await worktree(PLAN_CARD);
+  for (const name of ["HEAD", "--all", git(tree.root, "rev-parse", "--short", "HEAD"), "0".repeat(40), git(tree.root, "rev-parse", "HEAD^{tree}")]) {
+    const result = await check(tree, { env: { E2E_BASE: name } });
+    assert.equal(result.code, 2, name);
+    assert.match(result.failed, /^E2E_BASE=.* isn't the full ID of a commit in /);
+    assert.deepEqual(result.calls, [], name);
+  }
 });
 
 test("every page file and spec the table names is in the repository", async () => {
@@ -262,6 +343,20 @@ test("packages of another lockfile, or of an install cut short, are installed ag
   assert.deepEqual((await check(tree)).tools, COLD);
 });
 
+test("the packages are installed where npm leaves out devDependencies, and again when one is missing", async () => {
+  const tree = await worktree(PLAN_CARD);
+  const production = { NODE_ENV: "production", npm_config_omit: "dev" };
+  const without = await check(tree, { env: production, plan: { npm: { omits: ["@axe-core/playwright"] } } });
+  assertMachine(without, /npm ci passed without installing @axe-core\/playwright\./);
+  assert.deepEqual(without.tools, ["npm"]);
+  // That install isn't taken for a whole one.
+  const whole = await check(tree, { env: production });
+  assert.equal(whole.code, 0, whole.failed);
+  assert.deepEqual(whole.tools, COLD);
+  fs.rmSync(path.join(tree.e2e, "node_modules", "@axe-core"), { recursive: true });
+  assert.deepEqual((await check(tree)).tools, ["npm", ...WARM]);
+});
+
 test("two worktrees at once share a machine's Chromium and each build and run their own agent", async () => {
   const first = await worktree(PLAN_CARD);
   await check(first);
@@ -288,6 +383,41 @@ test("two runs at once in one worktree take turns", async () => {
   const run = () => runner.main({ cwd: tree.root, env, processors: 4, say: () => {}, fail: assert.fail });
   assert.deepEqual(await Promise.all([run(), run()]), [0, 0]);
   assert.deepEqual(happened(tree).tools, [...COLD, ...WARM]);
+});
+
+test("a run that finds a stale lock leaves the one that another run took meanwhile", async (t) => {
+  const { takeLock } = await load(source);
+  const dir = path.join(tmp, "locks", "e2e.lock");
+  const ended = 999_999_999;
+  write(path.join(dir, `${ended}.ended`), "");
+  const soon = { limitMs: 0, pollMs: 5 };
+  // Another run takes the stale lock over right after this one found its owner gone.
+  let other = null;
+  const { kill } = process;
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid !== ended) return kill.call(process, pid, signal);
+    fs.rmSync(dir, { recursive: true });
+    other = takeLock(dir, soon);
+    throw Object.assign(new Error("gone"), { code: "ESRCH" });
+  });
+  // And a third one tries whenever the lock's place is free.
+  let third = null;
+  const { renameSync } = fs;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    renameSync(from, to);
+    if (from === dir) third ??= takeLock(dir, soon);
+  });
+  assert.equal(await takeLock(dir, { ...soon, limitMs: 50 }), null);
+  const release = await other;
+  assert.ok(release);
+  assert.equal(await (third ?? takeLock(dir, soon)), null);
+  await release();
+  // What a run cut short while it ended can leave: the folder alone.
+  fs.mkdirSync(dir);
+  const last = await takeLock(dir, { limitMs: 5000, pollMs: 5 });
+  assert.ok(last);
+  await last();
+  assert.deepEqual(fs.readdirSync(path.dirname(dir)), []);
 });
 
 const OFFLINE = [
@@ -408,6 +538,23 @@ test("the JSON report goes where the worker asks, and else where the config puts
   assert.ok(fs.existsSync(own));
 });
 
+test("with E2E_OUTPUT_DIR, the report is read there and another run's is left alone", async () => {
+  const tree = await worktree(PLAN_CARD);
+  const others = path.join(tree.e2e, "ux-report", "report.json");
+  write(others, "another run's");
+  const env = { E2E_OUTPUT_DIR: "runs/one" };
+  let result = await check(tree, { env });
+  assert.equal(result.code, 0, result.failed);
+  assert.ok(fs.existsSync(path.join(tree.e2e, "runs", "one", "ux-report", "report.json")));
+  result = await check(tree, { env, plan: { test: { exit: 1 } } });
+  assert.match(result.failed, /screenshots and traces are in e2e\/runs\/one\/test-results\./);
+  // The report the runs above left there isn't taken for this run's.
+  result = await check(tree, { env, plan: { test: { noReport: true } } });
+  assert.equal(result.code, 2);
+  assert.match(result.failed, /left no report to read at .*one/);
+  assert.equal(fs.readFileSync(others, "utf8"), "another run's");
+});
+
 test("Playwright gets one browser worker for each four processors, and at least one", async () => {
   const tree = await worktree(PLAN_CARD);
   for (const [processors, workers] of [[1, 1], [7, 1], [8, 2]]) {
@@ -435,7 +582,7 @@ async function clocked(tree, took, hangs = null) {
     async run(command, args, options) {
       const tool = toolOf(command, args);
       limits[tool] = options.limitMs;
-      const done = await runProgram(command, args, tool === hangs ? { ...options, limitMs: 3000 } : options);
+      const done = await runProgram(command, args, tool === hangs ? { ...options, limitMs: 3000, stopMs: 500 } : options);
       at += (took[tool] ?? 0) * MINUTE;
       return done;
     },
@@ -463,19 +610,45 @@ test("the specs get what setup leaves of ten minutes, and the build doesn't coun
   assertMachine(result, /time: the setup took all/);
 });
 
-test("what hangs is stopped: an install as the machine's failure, the specs with 124", async () => {
+/** Waits up to `ms` for the program that a hanging tool of `tree` started to have ended. */
+async function heldEnds(tree, ms) {
+  const pid = Number(fs.readFileSync(path.join(tree.tools, "held.pid"), "utf8"));
+  for (const until = Date.now() + ms; ; await sleep(20)) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      assert.equal(error.code, "ESRCH");
+      return;
+    }
+    assert.ok(Date.now() < until, `${pid}, which the stopped tool had started, still runs`);
+  }
+}
+
+test("what hangs is stopped with what it started: an install as the machine's failure, the specs with 124", async () => {
   const tree = await worktree(PLAN_CARD);
-  // The check didn't wait for what the stopped tool had started. On Windows that is stopped too.
-  const release = () => {
-    if (!windows) process.kill(Number(fs.readFileSync(path.join(tree.tools, "held.pid"), "utf8")), "SIGKILL");
-  };
   let result = await check(tree, { ...await clocked(tree, {}, "npm"), plan: { npm: { hang: true } } });
   assertMachine(result, /npm ci --ignore-scripts in e2e didn't finish in the check's time/);
-  release();
-  result = await check(tree, { ...await clocked(tree, {}, "test"), plan: { test: { hang: true } } });
+  await heldEnds(tree, 1000);
+  // Here the tool ends when interrupted, and what it started doesn't.
+  result = await check(tree, { ...await clocked(tree, {}, "test"), plan: { test: { hang: true, stubborn: true } } });
   assert.equal(result.code, 124, result.failed);
   assert.match(result.failed, /^Stopped the browser specs: they ran past the check's 10 minutes \(plan-card\.spec\.mjs\)/);
-  release();
+  await heldEnds(tree, 1000);
+});
+
+// On Windows the worker ends the check's job, which has all of them (src/check_cost.rs).
+test("what the check started ends with it when the check itself is killed", { skip: windows }, async () => {
+  const tree = await worktree(PLAN_CARD);
+  for (const [signal, plan] of [["SIGKILL", { hang: true, stubborn: true }], ["SIGTERM", { hang: true }]]) {
+    fs.rmSync(path.join(tree.tools, "held.pid"), { force: true });
+    const env = { ...prepare(tree, { npm: plan }, {}), E2E_TOOLS_GUARD: "1", PATH: process.env.PATH };
+    const runner = spawn(process.execPath, ["--require", TOOLS, path.join("scripts", "e2e-changed.mjs")], { cwd: tree.root, env, stdio: "ignore" });
+    const ended = new Promise((resolve) => runner.once("exit", (code, by) => resolve(by)));
+    for (const until = Date.now() + 30_000; !fs.existsSync(path.join(tree.tools, "held.pid")); await sleep(20)) assert.ok(Date.now() < until);
+    runner.kill(signal);
+    assert.equal(await ended, signal);
+    await heldEnds(tree, 5000);
+  }
 });
 
 test("the committed lockfile is of e2e/package.json, and CI installs by it", () => {
@@ -512,5 +685,20 @@ test("the command itself ends with the check's status and its reason last", asyn
   assert.equal(invalid.status, 2);
   assert.match(invalid.err, /^E2E_ONLY names gone\.spec\.mjs/);
   assert.deepEqual(invalid.calls, []);
+});
+
+test("nothing the command writes has a proxy's password, whichever tool wrote it", async () => {
+  const tree = await worktree(PLAN_CARD);
+  // npm has one proxy from its own settings, which the check doesn't know, and one from HTTPS_PROXY.
+  const env = { ...prepare(tree, {}, { HTTPS_PROXY: "http://me:hidden%40word@proxy.example:8080" }), E2E_TOOLS_GUARD: "1", PATH: process.env.PATH };
+  const leak = ["proxy=http://me:sec", "ret@proxy.example:8080\nProxy-Authorization: Basic c2VjcmV0\n", "login hidden@word or hidden%40", "word refused, ECONNRESET"];
+  for (const [tool, exit] of [["npm", 1], ["npm", 0], ["install", 1], ["cargo", 101], ["test", 1]]) {
+    fs.rmSync(tree.browsers, { recursive: true, force: true });
+    write(path.join(tree.tools, "plan.json"), JSON.stringify({ [tool]: { exit, stderr: leak } }));
+    const done = spawnSync(process.execPath, ["--require", TOOLS, path.join("scripts", "e2e-changed.mjs")], { cwd: tree.root, env, encoding: "utf8" });
+    const all = `${done.stdout}${done.stderr}`;
+    assert.match(all, /proxy=http:\/\/proxy\.example:8080\nProxy-Authorization: Basic \*\*\*\nlogin \*\*\* or \*\*\* refused/, tool);
+    assert.doesNotMatch(all, /sec|ret@|hidden|c2VjcmV0/, tool);
+  }
 });
 });
