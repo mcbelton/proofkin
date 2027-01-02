@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-INCREMENTAL-5074",
+      "area": "pull-requests",
+      "claim": "A peer's later review of a pull request gets only the change from the last head it reviewed whole itself to the current one, with its own earlier findings for that boss, and not another reviewer's or the rest of the diff again. Its model is told to concentrate on these and to report a problem it missed in unchanged work only if it is high, as one that crosses a security boundary always is. A review that failed or read only a part of the diff doesn't become the head the next one starts from. Where an earlier release kept no findings it reviews the change as before, and where a requested change may have no thread it reviews the whole diff and is told to report that change again until it is fixed.",
+      "tests": [
+        "lib::pulls::peer_review::a_later_review_gets_the_change_since_its_own_last_one_and_its_own_findings",
+        "lib::pulls::peer_review::a_review_after_incomplete_history_reads_what_it_did_before",
+        "lib::pulls::review_records::a_reviewers_history_is_of_one_pull_request_and_one_requester_without_failed_reviews",
+        "lib::plan::peer_reviews::each_reviewer_is_asked_for_the_change_since_the_last_head_it_reviewed_whole",
+        "pull_reviews::a_right_fix_is_checked_once_and_resolved_by_the_reviewer_that_asked_for_it"
+      ]
+    }
+  ]
+}

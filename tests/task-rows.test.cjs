@@ -9,7 +9,8 @@
 // - a task the agent says is running moves to Running, and each progress event of it after
 //   that draws its card again, and only it: every other card in Tasks, and every element of the
 //   list but that card's, stays the same element; a card that has the focus keeps it, and the
-//   list keeps its scroll. The draw of a progress event takes at most 5 ms (its median) with
+//   list keeps its scroll. The draw of a progress event (its median) takes at most a multiple of
+//   the time this machine takes for a fixed piece of work (tests/task-draw-budget.cjs, #5269) with
 //   PROOFKIN_STRICT_LOAD_BUDGET set, as CI's `latency` job runs it alone in a release build; in
 //   the suite, among other tests, at most 50 ms (#3184's long-task limit), which still catches a
 //   progress event that draws the whole list again;
@@ -19,6 +20,7 @@
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { clock, checkFirstView, runWithAgent } = require("./perf-page.cjs");
+const { drawBudget } = require("./task-draw-budget.cjs");
 if (process.argv.length === 2) return runWithAgent(
   "the_first_view_keeps_its_element_budget_at_todays_volume",
   "a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume",
@@ -28,8 +30,8 @@ const { $, EventSource, answer, context, document, idle, load, pageErrors, serve
 
 const MAX_ELEMENTS = 5000;
 const STRICT = Boolean(process.env.PROOFKIN_STRICT_LOAD_BUDGET);
-const MAX_DRAW_MS = STRICT ? 5 : 50;
 const PROGRESS_EVENTS = 15;
+const WORK_ROWS = 2000;
 const [scale, base, token] = process.argv.slice(2);
 assert.ok(["1", "10"].includes(scale) && base && token, "usage: node tests/task-rows.test.cjs SCALE BASE TOKEN");
 serveFrom(base, token);
@@ -123,6 +125,41 @@ function cards() {
   return new Map($("#task-list").querySelectorAll("[data-key]")
     .filter((n) => /^(task|plan):/.test(n.getAttribute("data-key")))
     .map((n) => [n.getAttribute("data-key"), n]));
+}
+
+/** The ms of each of 15 rounds of a fixed piece of work, which tells this machine's speed: making,
+ * filling and searching WORK_ROWS rows of the stand-in page's elements, never put on the page. */
+function timeRunner() {
+  return Array.from({ length: PROGRESS_EVENTS }, () => {
+    const start = performance.now();
+    const list = document.createElement("ul");
+    for (let i = 0; i < WORK_ROWS; i += 1) {
+      const row = document.createElement("li");
+      row.setAttribute("class", "row");
+      row.setAttribute("data-row", i);
+      const label = document.createElement("span");
+      label.textContent = `Row ${i}`;
+      row.append(label, " of the fixed work");
+      list.append(row);
+    }
+    const found = list.querySelectorAll("li.row span").length;
+    const ms = performance.now() - start;
+    assert.equal(found, WORK_ROWS);
+    return ms;
+  });
+}
+
+/** Counts the cards the page makes, a plan's or a task's, from here on. */
+function countMade() {
+  const count = { made: 0 };
+  for (const name of ["taskNode", "planNode"]) {
+    const make = context[name];
+    context[name] = (...args) => {
+      count.made += 1;
+      return make(...args);
+    };
+  }
+  return count;
 }
 
 let seq = 0;
@@ -240,18 +277,25 @@ function running(t, text) {
   focus.focus();
   $("#task-list").scrollTop = 120;
 
+  const runner = timeRunner();
   const times = [];
+  const made = [];
+  const redrawn = [];
+  const count = countMade();
   for (let i = 1; i <= PROGRESS_EVENTS; i += 1) {
     const list = new Set(elementsOf($("#task-list")));
     const rows = cards();
     const old = rows.get(key);
+    count.made = 0;
     EventSource.last.send(running(task, `Running the checks, round ${i}`));
     const start = performance.now();
     const panes = context.flushRedraws();
     times.push(performance.now() - start);
+    made.push(count.made);
     assert.ok(panes.includes("tasks"), `the event drew Tasks: ${panes}`);
     const now = cards();
     const card = now.get(key);
+    redrawn.push([...now.values()].filter((node) => !list.has(node)).length);
     assert.match(card.textContent, new RegExp(`Running the checks, round ${i}`), "the card says the latest progress");
     assert.deepEqual([...now.keys()], [...rows.keys()], "the same cards, in the same order");
     for (const [k, node] of rows) if (k !== key) assert.equal(now.get(k), node, `card ${k} is the same element`);
@@ -272,14 +316,11 @@ function running(t, text) {
   const still = elementsOf($("#task-list"));
   assert.ok(still.length === whole[1].length && still.every((n, i) => n === whole[1][i]), "and every element in it");
   assert.equal(document.activeElement, focus, "the focus stays where it was");
-  times.sort((a, b) => a - b);
-  const median = times[Math.floor(times.length / 2)];
-  assert.ok(median <= MAX_DRAW_MS, `a progress event drawn in at most ${MAX_DRAW_MS} ms${STRICT ? "" : " (the suite's ceiling)"}, `
-    + `not ${median.toFixed(2)} ms`);
+  const budget = drawBudget({ draws: times, runner, made, drawn: redrawn, strict: STRICT });
+  assert.ok(budget.ok, `${budget.problems.join("; ")}: ${budget.report}`);
   assert.deepEqual(toasts().filter((t) => t.includes("error")), [], "the page shows no error");
   assert.deepEqual(pageErrors.map(String), []);
-  console.log(`ok: 500 tasks, ${drawn.size} cards drawn, ${elements} elements (Tasks' list ${listed}); a progress `
-    + `event drawn in ${median.toFixed(2)} ms (budget ${MAX_DRAW_MS} ms; median of ${times.length}: ${times.map((t) => t.toFixed(2)).join(", ")})`);
+  console.log(`ok: 500 tasks, ${drawn.size} cards drawn, ${elements} elements (Tasks' list ${listed}); ${budget.report}`);
   finished = true;
   process.exit(0);
 })().catch((err) => {

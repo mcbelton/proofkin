@@ -1,0 +1,13 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-OUTSTANDING-5074",
+      "area": "pull-requests",
+      "claim": "What a peer's newest review with findings asked for reaches its next review of the pull request also where no thread tells of it: a change requested in the review's summary alone is kept as an unrated finding, and when the findings are too long for the prompt, every one of that review stays in it, first without the sentences that explain its rating, then with a shorter comment, while older reviews' are left out.",
+      "tests": [
+        "lib::pulls::peer_review::a_request_in_the_summary_alone_without_a_thread_is_given_to_the_next_review",
+        "lib::pulls::peer_review::every_finding_of_an_oversized_newest_review_is_given_to_the_next"
+      ]
+    }
+  ]
+}
