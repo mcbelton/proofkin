@@ -276,12 +276,13 @@ async function cardCases() {
   assert.equal(resumeButtons(30).length, 0);
   assert.equal(list.querySelectorAll("button").filter((b) => b.textContent === "Resume…").length, 0);
   assert.match(chip(20, "b").className, /\bresumed\b/);
-  // The running plan's Move to… and Cancel plan are named with what they show first; every
+  // The running plan's Cancel plan is named with what it shows first, and its one step left has a
+  // Move… of its own rather than the plan's Move to… (#5226); every
   // control of the family, its chips and its steps' actions too, has what it shows in its name
   // (WCAG 2.5.3).
   const renamed = head(30).querySelectorAll("button").filter((b) => ["Move to…", "Cancel plan"].includes(b.textContent));
   assert.deepEqual(renamed.map((b) => [b.textContent, b.getAttribute("aria-label")]), [
-    ["Move to…", "Move to another peer or squad: plan 30's steps"], ["Cancel plan", "Cancel plan 30"],
+    ["Cancel plan", "Cancel plan 30"],
   ]);
   assert.equal(chip(30, "b").nextElementSibling.getAttribute("aria-label"), "Move to another peer or squad: step b");
   for (const b of list.querySelectorAll("button, a").filter((n) => axeWords(n.textContent))) {

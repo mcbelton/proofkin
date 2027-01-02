@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-ACTIONS-SENT-STEP",
+      "area": "plans",
+      "claim": "A step that the boss only said it sent, moved or took up again hasn't started until its peer reports work on it, so its plan still offers Run after it, Pause plan and Priority. A step that worked before keeps having started.",
+      "tests": [
+        "lib::ui::plan_controls::a_step_only_said_to_be_sent_to_its_peer_can_still_wait"
+      ]
+    },
+    {
+      "id": "PLAN-ACTIONS-MERGE-WATCH",
+      "area": "plans",
+      "claim": "A plan whose only step left is a pull request the boss watches for merging only, as its peer is gone, offers Pause plan but not Priority.",
+      "tests": [
+        "lib::ui::plan_controls::a_pull_request_watched_for_merging_only_has_no_priority_to_change"
+      ]
+    }
+  ]
+}

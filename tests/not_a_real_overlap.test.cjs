@@ -54,8 +54,10 @@ const card = vm.runInContext(
 // The page draws the cards again on each change: here, the parts of plan 9's card, from the
 // waits the agent last said it has.
 let waits = [];
+// What the agent says the plan can be told now (#5226).
+let actions = ["start_without_waiting", "not_overlap"];
 context.renderTasks = () => {
-  drawn = card.parts(9, [{ id: 10, step: "fix", plan: 9, status: "waiting", paused: { waits } }]);
+  drawn = card.parts(9, [{ id: 10, step: "fix", plan: 9, status: "waiting", paused: { waits }, plan_run: { actions } }]);
 };
 
 const find = (node, test) => test(node) ? node : node.children.map((c) => find(c, test)).find(Boolean);
@@ -114,6 +116,12 @@ const cases = {
     context.renderTasks();
     assert.deepEqual(drawn.map((n) => n.tag), ["p"]);
     assert.ok(button(drawn[0], "Not a real overlap"));
+    // Once the agent says the plan waits for no overlap any more, the button goes (#5226).
+    const before = actions;
+    actions = ["start_without_waiting"];
+    context.renderTasks();
+    assert.deepEqual(buttons(drawn[0]), ["Start without waiting"]);
+    actions = before;
     return "a wait for an overlap shows under its line the sentence of each step that made it";
   },
 
