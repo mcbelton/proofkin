@@ -345,7 +345,7 @@ function approvalReminderWaits(reminder) {
 
 /// What the button of `kind` on a card stops for its pull request: `not-this` its message while
 /// it waits, `dont-remind` its reminder. `waits(card)` is whether there is still something to
-/// stop, and `said(card)` what became of it.
+/// stop, `said(card)` what became of it, and `ask` what confirmDialog asks first.
 function approvalStop(kind, { repo, number }) {
   if (kind === "dont-remind") {
     return {
@@ -353,10 +353,12 @@ function approvalStop(kind, { repo, number }) {
       hint: "Asks first: no reminder follows for this pull request's approval",
       waits: (card) => approvalCardReminders(card).some(approvalReminderWaits),
       said: approvalCardReminders,
-      title: `Send no reminder for pull request #${number}?`,
-      body: `The code owners of ${repo} get no reminder for it, in the channel or by mail, and this can't be undone. `
-        + "What was already sent stays. Until you confirm, the reminder can still go out.",
-      confirm: `Don't remind for #${number}`,
+      ask: {
+        title: `Send no reminder for pull request #${number}?`,
+        body: `The code owners of ${repo} get no reminder for it, in the channel or by mail, and this can't be undone. `
+          + "What was already sent stays. Until you confirm, the reminder can still go out.",
+        confirm: `Don't remind for #${number}`, irreversible: true,
+      },
       missed: `The reminder for pull request #${number} wasn't stopped.`, gone: "No reminder waits for it any more.",
     };
   }
@@ -364,10 +366,12 @@ function approvalStop(kind, { repo, number }) {
     path: "leave-out", label: "Not this one", busy: "Leaving it out…",
     hint: "Asks first: no message asks for this pull request's approval",
     waits: approvalCardWaits, said: approvalCardParts,
-    title: `Send no message for pull request #${number}?`,
-    body: `Proofkin leaves it out of every later message to the code owners of ${repo}, and this can't be undone. `
-      + "The pull request and its review requests stay as they are. Until you confirm, the message can still go out.",
-    confirm: `Leave out #${number}`,
+    ask: {
+      title: `Send no message for pull request #${number}?`,
+      body: `Proofkin leaves it out of every later message to the code owners of ${repo}, and this can't be undone. `
+        + "The pull request and its review requests stay as they are. Until you confirm, the message can still go out.",
+      confirm: `Leave out #${number}`, irreversible: true,
+    },
     missed: `Pull request #${number} wasn't left out.`, gone: "No message waits for it any more.",
   };
 }
@@ -505,7 +509,7 @@ function drawApprovalCard(entry) {
     if (waits[i]) text += ` It goes out at ${stamp(part.at_ms)} or later.`;
     else if (part.at_ms && part.state !== "waiting") text += ` (${stamp(part.at_ms)})`;
     nodes.push(el("p", { class: `task-progress approval-line${tone}`, tabindex: "-1", "data-focus": `approval${i ? "-mail" : ""}:${id}` },
-      el("span", { text }),
+      el("span", {}, ...wholeWords(text)),
       /^https:\/\//.test(part.link ?? "") ? externalLink(part.link, "Open in Teams",
         `Open in Teams: the message for pull request #${number}`, { "data-focus": `approval-link:${id}` }) : null,
       part === first ? button("not-this") : null));
@@ -519,7 +523,7 @@ function drawApprovalCard(entry) {
       class: `task-progress approval-line${tones[reminder.state] ?? ""}`, tabindex: "-1", "data-reminder": "",
       "data-focus": `approval${i ? "-mail" : ""}-reminder:${id}`,
     },
-      el("span", { text: then }),
+      el("span", {}, ...wholeWords(then)),
       /^https:\/\//.test(reminder.link ?? "") ? externalLink(reminder.link, "Open in Teams",
         `Open in Teams: the reminder for pull request #${number}`, { "data-focus": `approval-reminder-link:${id}` }) : null,
       reminder === firstReminder ? button("dont-remind") : null));
@@ -555,7 +559,7 @@ async function approvalStopAsk(entry, kind) {
   const current = () => approvalCards().get(id) === entry;
   const find = (key) => [...entry.node.querySelectorAll("[data-focus]")].find((n) => n.getAttribute("data-focus") === key);
   const yes = await confirmDialog({
-    title: stop.title, body: stop.body, confirm: stop.confirm, irreversible: true,
+    ...stop.ask,
     focusFallback: () => find(`approval-${kind}:${id}`) ?? (kind === "dont-remind" ? entry.node.querySelector("[data-reminder]") : null)
       ?? entry.node.querySelector("button") ?? entry.node.querySelector("p[tabindex]"),
   });
