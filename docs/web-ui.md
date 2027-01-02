@@ -515,8 +515,8 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   `POST /api/workiq/channel-check/post`.)
 - **Ask code owners for approval**, at `#settings/merging/approval-messages`: for each
   repository, whether a Teams channel gets [messages to code owners](work-iq.md#messages-to-code-owners),
-  which channel, where each value comes from, and the last messages, with when one was last sent
-  or why it can't be. **Ask for approval…** over the rows
+  which channel, whether they also go by mail to who can approve, where each value comes from, and
+  the last messages, with when one was last sent or why it can't be. **Ask for approval…** over the rows
   [asks for open pull requests you name](work-iq.md#ask-for-approval-of-any-open-pull-request),
   once you saw the message. A pull request step's card in Tasks says
   [what became of its message](pull-request-steps.md#the-steps-card), and has **Ask for
@@ -1653,7 +1653,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A peer that doesn't share its machine's readings lists PowerShell 7 alone, and one that sends no
   report, such as one on an older release, shows no list. **Settings › This agent › Tools for
   models' shell** (`bring_tools`, on by default) lets
-  Proofkin download its own copy of PowerShell 7 or Node.js on Windows when the machine lacks
+  Proofkin download its own copy of PowerShell 7, Node.js or Python on Windows when the machine lacks
   one ([the setting](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)).
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
@@ -1661,7 +1661,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   you follow a link straight to one. They stay on the page for later visits.
   Its sections are **This agent** (name and identity, your name,
   the ticket, pause, keep awake, limits, upgrades, **CI's Rust toolchain**, **Tools for models'
-  shell** ([PowerShell 7 and Node.js on Windows](install.md#the-tools-a-models-shell-needs-on-windows)),
+  shell** ([PowerShell 7, Node.js and Python on Windows](install.md#the-tools-a-models-shell-needs-on-windows)),
   automatic resume and delegation), **Peers
   and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,
@@ -1929,7 +1929,9 @@ instructions (including each place's brief), what an allowlisted peer may do
 ([#2622](https://github.com/mcbelton/proofkin/issues/2622)), the chat memory model and size
 limit (`chat.memory_model` and `chat.memory_chars`, [#3683](https://github.com/mcbelton/proofkin/issues/3683)),
 and a repository's [messages to code owners](work-iq.md#messages-to-code-owners)
-(`approval_messages.HOST/SLUG.NAME`, [#4783](https://github.com/mcbelton/proofkin/issues/4783)).
+(`approval_messages.HOST/SLUG.NAME`, [#4783](https://github.com/mcbelton/proofkin/issues/4783))
+with [who a code owner is](work-iq.md#who-a-code-owner-is) (`approval_people.HOST/LOGIN`, which
+isn't restored: removing a person deletes their address here too).
 Each change says who made it (you, a peer by its name, or Proofkin itself), when, from where (the
 web UI, the CLI, a peer or automatic), and the value before and after. Each setting keeps its
 last 20 changes, with no
@@ -1962,7 +1964,8 @@ answers that setting's history, or `409` with why it was refused (`404` for a ch
 history no longer keeps). A restore with which messages to code owners reach more is first
 answered `409` with `agree`, what it does in sentences, and is made only with exactly those as
 `agreed` ([as a change is](work-iq.md#messages-to-code-owners)). Both answer only the owner's web
-UI session.
+UI session, and the changes to who code owners are, which have their addresses, only in a page
+open at this machine.
 
 In **Settings**, the two chat memory cards, each Inbox handler's card, the stand-in's card, each
 repository's messages to code owners and each allowlisted peer

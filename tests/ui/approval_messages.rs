@@ -83,6 +83,8 @@ const APPROVAL_MESSAGES_TEST: &str = "/api/approval-messages/test";
 const APPROVAL_MESSAGES_LEAVE_OUT: &str = "/api/approval-messages/leave-out";
 const APPROVAL_MESSAGES_ASK: &str = "/api/approval-messages/ask";
 const APPROVAL_MESSAGES_CONFIRM: &str = "/api/approval-messages/ask/confirm";
+const APPROVAL_MESSAGES_DONT_REMIND: &str = "/api/approval-messages/dont-remind";
+const APPROVAL_PEOPLE: &str = "/api/approval-messages/people";
 const WEB: &str = "github.com/acme/web";
 
 /// The page of `owner`, signed in to the fake Work IQ, whose folder web takes pull request
@@ -745,7 +747,7 @@ async fn an_invalid_value_for_messages_to_code_owners_changes_nothing() {
         ),
         (
             json!({ "on": true, "mention_channel": false }),
-            "messages to code owners need a Teams channel while they are on",
+            "messages to code owners need a Teams channel or mail while they are on",
             json!("channel"),
         ),
     ] {
@@ -1706,4 +1708,251 @@ fn ask_for_approval_sends_once_what_was_shown_and_says_how_it_ended() {
 #[test]
 fn a_pull_request_steps_card_asks_for_its_approval_from_its_menu() {
     approval_messages_case("ask-menu");
+}
+
+#[tokio::test]
+async fn only_the_owner_at_this_machine_can_stop_reminders_or_read_or_change_code_owners() {
+    let page = ApprovalMessagesPage::new().await;
+    let owners = [
+        (
+            "POST",
+            APPROVAL_MESSAGES_DONT_REMIND,
+            json!({ "repo": WEB, "number": 7 }),
+        ),
+        ("GET", APPROVAL_PEOPLE, Value::Null),
+        (
+            "PUT",
+            APPROVAL_PEOPLE,
+            json!({ "host": "github.com", "login": "alice", "name": "Ana" }),
+        ),
+        (
+            "DELETE",
+            "/api/approval-messages/people?host=github.com&login=alice",
+            Value::Null,
+        ),
+    ];
+    let token = Some(page.token.as_str());
+    for (method, path, body) in &owners {
+        let anonymous = call_ui(page.port, None, method, path, body.clone()).await;
+        assert_eq!(anonymous.status, 401, "{method} {path}: {}", anonymous.body);
+        let body = (!body.is_null()).then(|| body.to_string());
+        let host = "tunnel.example";
+        let away = request(page.port, method, path, host, token, body.as_deref()).await;
+        assert_eq!(away.status, 403, "{method} {path}: {}", away.body);
+        let error = away.json()["error"].as_str().unwrap().to_owned();
+        assert!(
+            error.starts_with("Only the owner at this machine"),
+            "{error}"
+        );
+    }
+    let profiles = page.home.path().join("profiles");
+    let mut worker = Profile::open_in(&profiles, "helper").unwrap();
+    worker.config.owner = Some("owner".into());
+    worker.config.workiq_from_owner = true;
+    worker.save().unwrap();
+    let (agent, port, token) = ui_of(&profiles, "helper").await;
+    for (method, path, body) in owners {
+        let refused = call_ui(port, Some(&token), method, path, body).await;
+        assert_eq!(refused.status, 403, "{method} {path}: {}", refused.body);
+        assert!(refused.body.contains("digital worker"), "{}", refused.body);
+    }
+    agent.shutdown().await;
+
+    assert_eq!(page.saved(), [None, None]);
+    assert!(!page.asked_work_iq());
+    page.agent.shutdown().await;
+}
+
+/// #4783: who a code owner is is saved only with exactly what the owner confirmed, heard by open
+/// pages and never restored from the history, and a removal leaves no address in the answers.
+#[tokio::test]
+async fn a_code_owner_is_saved_once_confirmed_and_removed_with_their_address() {
+    let page = ApprovalMessagesPage::new().await;
+    let mut events = ui_events(page.port, "/api/events", &page.token).await;
+    let mut body = json!({ "host": "github.com", "login": "alice", "name": "Ana Silva",
+        "address": "ana@contoso.example" });
+    for agreed in [json!([]), json!(["something else"])] {
+        body["agreed"] = agreed;
+        let asked = page.call("PUT", APPROVAL_PEOPLE, body.clone()).await;
+        assert_eq!(asked.status, 409, "{}", asked.body);
+        body["agreed"] = asked.json()["agree"].clone();
+    }
+    assert_eq!(page.saved(), [None, None]);
+    let outside = json!({ "host": "github.com", "login": "gil", "name": "Gil Park",
+        "address": "gil@fabrikam.example" });
+    let outside = page.call("PUT", APPROVAL_PEOPLE, outside).await;
+    assert_eq!(outside.status, 400, "{}", outside.body);
+    assert_eq!(outside.json()["field"], "address", "{}", outside.body);
+
+    let saved = page.call("PUT", APPROVAL_PEOPLE, body).await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let changed = event_where(&mut events, |event| event["type"] == "approval-messages");
+    assert!(tokio::time::timeout(wait(), changed).await.is_ok());
+    let listed = page.call("GET", APPROVAL_PEOPLE, Value::Null).await.json();
+    assert_eq!(listed["people"], json!([saved.json()]), "{listed}");
+    assert_eq!(listed["people"][0]["mentioned"], true, "{listed}");
+    assert_eq!(listed["can_change"], true, "{listed}");
+
+    let setting = "approval_people.github.com/alice";
+    let path = format!("/api/settings/history?setting={setting}");
+    let history = async || page.call("GET", &path, Value::Null).await;
+    let change = history().await.json()["settings"][0]["changes"][0]["id"].clone();
+    let restore = json!({ "setting": setting, "change": change });
+    let restored = page
+        .call("POST", "/api/settings/history/restore", restore)
+        .await;
+    assert_eq!(restored.status, 409, "{}", restored.body);
+
+    // A page opened through another address gets the other settings' history alone.
+    let on = json!({ "on": true, "channel": teams_channel("Payments", "General") });
+    assert_eq!(page.set(on).await.status, 200);
+    const HISTORY: &str = "/api/settings/history";
+    let here = page.call("GET", HISTORY, Value::Null).await;
+    assert!(here.body.contains("ana@contoso.example"), "{}", here.body);
+    let token = Some(page.token.as_str());
+    for (asked, others) in [(HISTORY, true), (path.as_str(), false)] {
+        let away = request(page.port, "GET", asked, "tunnel.example", token, None).await;
+        assert_eq!(away.status, 200, "{asked}: {}", away.body);
+        for kept in ["contoso.example", "approval_people."] {
+            assert!(!away.body.contains(kept), "{asked}: {}", away.body);
+        }
+        let messages = away.body.contains("approval_messages.");
+        assert_eq!(messages, others, "{asked}: {}", away.body);
+    }
+
+    let path = format!("{APPROVAL_PEOPLE}?host=github.com&login=alice");
+    let removed = page.call("DELETE", &path, Value::Null).await;
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    let left = page.call("GET", APPROVAL_PEOPLE, Value::Null).await;
+    assert_eq!(left.json()["people"], json!([]));
+    for answer in [removed, left, history().await] {
+        assert!(!answer.body.contains("contoso.example"), "{}", answer.body);
+    }
+    assert!(page.writes().is_empty(), "{:?}", page.writes());
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn turning_on_messages_to_code_owners_requires_a_teams_channel_or_mail() {
+    let page = ApprovalMessagesPage::new().await;
+    let set = page.set(json!({ "mention_channel": true })).await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let before = page.saved();
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+
+    let values = json!({ "on": true, "mention_channel": false });
+    let (why, field) = page.refused("PUT", APPROVAL_MESSAGES, values).await;
+    let expected = "messages to code owners need a Teams channel or mail while they are on";
+    assert!(why.contains(expected), "{why}");
+    assert_eq!(field, json!("channel"));
+    assert_eq!(page.saved(), before);
+    assert!(!page.asked_work_iq());
+    page.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn repo_notify_shows_reminders_but_cannot_change_them_or_people_without_a_terminal() {
+    let page = ApprovalMessagesPage::new().await;
+    let run = async |args: &[&str]| repo_notify(page.home.path(), "owner", false, args).await;
+    let shown = run(&["--repo", "web"]).await.ok().stdout;
+    let listed = page.call("GET", APPROVAL_MESSAGES, Value::Null).await;
+    let origins = &listed.json()["repos"][0]["origins"];
+    let origin = |name: &str| origins[name]["shown"].as_str().unwrap();
+    for line in [
+        format!("  remind: off ({})", origin("remind")),
+        format!(
+            "  working-hours: mon-fri 09:00-17:00, in the boss's time zone ({})",
+            origin("working_hours")
+        ),
+    ] {
+        assert!(shown.lines().any(|l| l == line), "{line}: {shown}");
+    }
+
+    let refused = async || {
+        let before = page.saved();
+        for args in [
+            &["set", "--repo", "web", "--remind", "8h"][..],
+            &["people", "set", "alice", "--name", "Ana"],
+            &["people", "remove", "alice"],
+        ] {
+            run(args).await.refused("there is no terminal");
+        }
+        assert_eq!(page.saved(), before);
+    };
+    refused().await;
+    assert!(!page.asked_work_iq());
+
+    // Turned on in a page of the owner's.
+    let on = json!({ "on": true, "channel": teams_channel("Payments", "General") });
+    let on = page.set(on).await;
+    assert_eq!(on.status, 200, "{}", on.body);
+    refused().await;
+    assert!(page.writes().is_empty(), "{:?}", page.writes());
+    page.agent.shutdown().await;
+}
+
+/// Even listing people shows addresses, so it is refused along with changes.
+#[tokio::test]
+async fn repo_notify_people_refuses_a_models_step_and_a_digital_worker() {
+    let page = ApprovalMessagesPage::new().await;
+    let home = page.home.path();
+    let mut worker = Profile::open_in(&home.join("profiles"), "helper").unwrap();
+    worker.config.owner = Some("owner".into());
+    worker.config.workiq_from_owner = true;
+    worker.save().unwrap();
+    for args in [
+        &["people", "list"][..],
+        &["people", "set", "alice", "--name", "Ana"],
+        &["people", "remove", "alice"],
+    ] {
+        repo_notify(home, "owner", true, args)
+            .await
+            .refused("a model's step can't change messages to code owners");
+        repo_notify(home, "helper", false, args)
+            .await
+            .refused("is a digital worker of 'owner'");
+    }
+    assert_eq!(page.saved(), [None, None]);
+    assert!(!page.asked_work_iq());
+    page.agent.shutdown().await;
+}
+
+/// Issue #4783: a repository's row says whether its messages go by mail, with its own Reset. In
+/// the dialog mail is off at first, is enough without a channel, and asks before it is saved on.
+/// Ask for approval… shows who gets the mail and who doesn't, its subject and its text, as text.
+#[test]
+fn approval_mail_is_off_at_first_and_ask_for_approval_shows_it_before_it_is_sent() {
+    approval_messages_case("mail");
+}
+
+/// Issue #4783: a step's card says what became of the mail beside the channel's message, each in
+/// a line of its own, with one Not this one while either waits.
+#[test]
+fn a_steps_card_says_what_became_of_the_mail_beside_the_channels_message() {
+    approval_messages_case("mail-card");
+}
+
+/// Issue #4783: a repository's row says after how many working hours it reminds and within which,
+/// each with its own Reset. In the dialog the reminder is off at first, each wrong field says what
+/// it needs, a time zone the agent doesn't know is refused at its field, and only what changed is
+/// saved.
+#[test]
+fn approval_reminders_are_off_at_first_and_their_hours_are_checked_before_they_are_saved() {
+    approval_messages_case("reminder");
+}
+
+/// Issue #4783: the dialog says how far the people in CODEOWNERS are confirmed, and Confirm people…
+/// lists them as text, asks in the agent's words before it saves whose login one is, and asks
+/// before it removes one. Each asks on Cancel, and a refusal keeps what was typed.
+#[test]
+fn code_owners_are_confirmed_and_removed_only_after_the_owner_is_asked() {
+    approval_messages_case("people");
+}
+
+/// Issue #4783: under a sent message a step's card says when its reminder is due, by the way the
+/// message went, or what became of it. One Don't remind stops both, asks first, and stops nothing
+/// that was sent while it asked.
+#[test]
+fn a_steps_card_says_when_its_reminder_is_due_and_dont_remind_asks_first() {
+    approval_messages_case("reminder-card");
 }

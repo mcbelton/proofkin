@@ -321,6 +321,19 @@ an expected result. The limit defaults to 300 seconds; set `PROOFKIN_TEST_WAIT_S
 override it in nonnegative whole seconds. A passing test continues as soon as the result
 arrives. Keep timeouts that check absence or timing fixed, with a comment explaining why.
 
+### Where a new web UI test goes
+
+Put a new Rust test of the web UI in the file of its area under `tests/ui/` (for example
+`tests/ui/schedules.rs` for schedules). `tests/ui.rs` includes each area file at the top level,
+so every test stays `ui::<test>` and the names in the claims and workflows keep working. Helpers
+that several areas use are in `tests/ui/support.rs`; one that only a single area's tests use
+stays in that area's file. If no area fits, add a file with a descriptive area name, such as
+`tests/ui/<area>.rs`, and include it from `tests/ui.rs` the way the others are (the
+`#[cfg(false)] mod` line for rustfmt, and the `include!` line). Keep each area file
+below 6,000 lines: when one nears it, split it by what its tests are about.
+`tests/ui_size.test.cjs` fails when an area file reaches that, or when
+`tests/ui.rs` grows past 900 lines. CI runs it through a test in `tests/evidence.rs`.
+
 ## Browser tests on a worker
 
 The node tests and `cargo test` above don't open a browser. The web UI's browser tests are

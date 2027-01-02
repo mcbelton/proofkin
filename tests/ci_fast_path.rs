@@ -1086,6 +1086,15 @@ fn the_scan_names_a_made_up_unlisted_test_and_no_test_that_only_writes_to_a_temp
             }"##,
         ),
         (
+            "src/method.rs",
+            r##"struct Reader;
+            impl Reader {
+                fn fetch(&self, path: &str) { std::fs::canonicalize(path); }
+            }
+            #[test]
+            fn reads_by_a_method() { reader().fetch(".proofkin/skills/x.md"); }"##,
+        ),
+        (
             "src/loads.rs",
             r##"#[cfg(test)]
             mod tests {
@@ -1173,6 +1182,20 @@ fn the_scan_names_a_made_up_unlisted_test_and_no_test_that_only_writes_to_a_temp
             fn never_called() { repo_file(SKILL); }"##,
         ),
         (
+            "src/same_name.rs",
+            r##"struct Tools;
+            impl Tools {
+                fn locate(found: &str, search: &str) { std::fs::canonicalize(search); }
+            }
+            impl Workspace {
+                fn locate(&self, path: &str) -> bool { path.contains("x") }
+            }
+            #[test]
+            fn calls_a_method_named_as_another_types_function_without_self() {
+                workspace().locate(".proofkin/skills/x.md");
+            }"##,
+        ),
+        (
             "tests/temporary.test.cjs",
             r##"const ui = path.join(__dirname, "..", "ui");
             const dir = fs.mkdtempSync(path.join(os.tmpdir(), "x-"));
@@ -1189,6 +1212,7 @@ fn the_scan_names_a_made_up_unlisted_test_and_no_test_that_only_writes_to_a_temp
     let found = scan::readers(&sources);
     let expected = [
         "src/loads.rs::loads_by_the_library",
+        "src/method.rs::reads_by_a_method",
         "tests/constant.rs::reads_by_a_helper_and_a_constant",
         "tests/direct.rs::reads_directly",
         "tests/helper.rs::reads_by_helpers_without_arguments",

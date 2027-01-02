@@ -1,0 +1,42 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-MERGED-SKILL-SIZE-5014",
+      "area": "github",
+      "claim": "Before the boss merges a lessons pull request, it measures the development skill as git's merge of its head into its base as it is now makes it, without touching the checkout: one that fits at its head (65,333 bytes) but not once merged (65,774) is left to its owner with the merged size, one of exactly 65,536 bytes merges, and one in conflict, whose merged size isn't known, waits (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::the_gate_measures_the_skill_as_merged_into_the_base_as_it_is_now",
+        "lib::repository_skills::a_skill_is_measured_as_its_merge_into_the_base_makes_it_without_a_checkout"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-STATUS-5014",
+      "area": "github",
+      "claim": "At each look at its open lessons pull request, the boss measures the development skill as merged into the base as it is now, even when the head is unchanged and its checks passed. Over the limit, it fails the head's `proofkin` status and comments with the skill, its merged bytes and the limit, once for each head and size. The status passes again only once the skill fits, could be measured and the other checks pass, and a failed or pending status the head had for another reason comes back instead (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::a_base_that_grew_fails_the_status_of_an_unchanged_head_until_the_skill_fits_again",
+        "lib::repo_lessons::merge::a_skill_that_fits_again_gets_back_the_status_its_head_had_before"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-ROOM-5014",
+      "area": "github",
+      "claim": "When the merged development skill would be over its limit, the boss takes only as many of the newest lessons out of its lessons pull request as it must and puts them back at the front of the queue, rejecting none. When no lesson fits, it closes the pull request, keeps its lessons waiting and proposes a compaction (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::the_newest_lessons_go_back_to_the_queue_until_the_merged_skill_fits",
+        "lib::repo_lessons::proposals::a_lessons_pull_request_whose_lessons_no_longer_fit_makes_way_for_a_compaction"
+      ]
+    },
+    {
+      "id": "PLAN-PULL-SKILL-SIZE-5014",
+      "area": "github",
+      "claim": "A plan's pull request that changes a repository skill says on its step's card, before anyone merges it, when git's merge of its head into its base as it is now would make the skill too large to use: one that fits at its head (65,333 bytes) is named with its merged size (65,774) and the limit (65,536) once its base grew, whether its owner merges it, the boss left the merge to them or the merge is held, and when the boss watches it without its peer, in its own linked clone. A skill that still fits, and one the pull request leaves alone, has no warning (#5014).",
+      "tests": [
+        "pull_reviews::a_plan_pull_request_whose_merge_makes_a_skill_too_large_says_so_before_its_owner_merges_it",
+        "pull_reviews::a_skill_a_plans_merge_makes_too_large_stays_on_the_card_while_the_merge_is_held",
+        "pull_reviews::a_plan_pull_request_that_leaves_a_too_large_skill_alone_has_no_size_warning",
+        "pull_reviews::a_boss_that_watches_a_plan_pull_request_alone_says_a_skill_its_merge_makes_too_large"
+      ]
+    }
+  ]
+}

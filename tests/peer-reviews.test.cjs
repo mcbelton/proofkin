@@ -118,6 +118,12 @@ function cardCases() {
   for (const l of links) assert.ok(l.label.includes(l.text), `"${l.label}" says "${l.text}"`);
   assert.ok(!findAll(changes, (n) => /approv/i.test(n.text)).length, "a peer's review never approves");
 
+  // It posted its review but couldn't tell whether a fix is right (#5216): the line says so.
+  const [unchecked] = lines(step([{ ...reviewing, state: "commented", url, round: 1,
+    error: "the fix at src/lib.rs:667 wasn't checked: No helper shown." }]));
+  assert.equal(unchecked.textContent, "belton-devbox reviewed (claude-opus-5.5, code-review): commented · re-review 1 · " +
+    "the fix at src/lib.rs:667 wasn't checked: No helper shown. · review");
+
   // It couldn't, or wouldn't: why, as a warning.
   const [failed, refused] = lines(step([
     { ...reviewing, state: "failed", error: "the model run timed out" },

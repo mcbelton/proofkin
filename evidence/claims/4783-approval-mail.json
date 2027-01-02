@@ -1,0 +1,53 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-MAIL-4783",
+      "area": "integrations",
+      "claim": "Messages to code owners go by mail only where the owner turned mail on for the repository, which is off by default, also while the channel's messages are on. Turning it on is agreed to first, in words that say who gets a mail. Messages can then be on without a channel. Tested with the Work IQ fake: no real mail was sent.",
+      "tests": [
+        "lib::approval_messages::settings::mail_is_off_until_it_is_turned_on_and_is_enough_to_have_messages_on",
+        "lib::plan::pull_requests::approval_tests::mail::nothing_is_mailed_until_mail_is_on_and_then_the_channel_gets_nothing_again",
+        "ui::approval_mail_is_off_at_first_and_ask_for_approval_shows_it_before_it_is_sent"
+      ]
+    },
+    {
+      "id": "APPROVAL-MAIL-PEOPLE-4783",
+      "area": "integrations",
+      "claim": "A mail goes only to people who can approve the pull request, at the address the owner confirmed in the Work IQ account's own organization, and to at most 5 for a pull request. The address is looked up again just before it is sent. The author, whoever the step or the host says pushed last, and a team's members get none, by any login the owner confirmed for them, and no one does while the last pusher isn't known; the state names who was left out and why. Tested with the Work IQ fake.",
+      "tests": [
+        "lib::approval_messages::mail::only_confirmed_people_of_the_organization_get_a_mail_and_the_others_are_named",
+        "lib::approval_messages::mail::the_author_and_the_last_pusher_never_get_a_mail_by_any_of_their_logins",
+        "lib::approval_messages::mail::at_most_5_people_get_a_pull_requests_mail_each_once",
+        "lib::approval_messages::mail::no_one_gets_a_mail_that_also_asks_for_a_pull_request_of_their_own",
+        "lib::approval_messages::outbox::a_mail_goes_only_to_those_the_last_check_just_before_it_leaves",
+        "lib::plan::pull_requests::approval_tests::mail::an_address_not_confirmed_or_outside_the_organization_gets_no_mail_and_is_named",
+        "lib::plan::pull_requests::approval_tests::mail::the_author_and_the_last_pusher_get_no_mail_though_they_are_code_owners",
+        "lib::approval_messages::mail::whoever_may_have_pushed_last_gets_no_mail",
+        "lib::pulls::approvals::the_pull_requests_reviews_are_read_with_its_requests_and_head_pusher"
+      ]
+    },
+    {
+      "id": "APPROVAL-MAIL-SUBJECT-4783",
+      "area": "integrations",
+      "claim": "A mail's subject is plain text made of the repository and the pull requests' numbers. No title is in it, so markup or a line break in a title can't change it. Tested with the Work IQ fake.",
+      "tests": [
+        "lib::approval_messages::mail::a_subject_has_no_title_so_markup_and_line_breaks_cant_get_into_it",
+        "lib::plan::pull_requests::approval_tests::mail::a_title_with_markup_or_a_line_break_changes_no_mails_subject"
+      ]
+    },
+    {
+      "id": "APPROVAL-MAIL-OUTCOME-4783",
+      "area": "integrations",
+      "claim": "The channel's message and the mail each keep an outcome of their own. One that fails doesn't send the other again, and one that got no answer may have been sent and isn't sent again. Ask for approval shows the mail before it is sent, and asking again sends only the one that failed. A step's card says what became of each. The log keeps people by name, and no address, also where Work IQ's reason for a failure or Azure Repos names one. Tested with the Work IQ fake.",
+      "tests": [
+        "lib::approval_messages::outbox::one_of_a_message_and_its_mail_failing_never_sends_the_other_again",
+        "lib::approval_messages::outbox::a_mail_that_times_out_may_have_been_sent_and_is_never_sent_again",
+        "lib::plan::pull_requests::approval_tests::mail::a_mail_without_an_answer_may_have_been_sent_and_neither_goes_again",
+        "lib::plan::pull_requests::approval_tests::mail::asking_shows_the_mail_first_and_asking_again_sends_only_the_one_that_failed",
+        "ui::a_steps_card_says_what_became_of_the_mail_beside_the_channels_message",
+        "lib::approval_messages::outbox::a_failed_mails_reason_is_kept_without_the_address_it_names",
+        "lib::approval_messages::mail::someone_known_only_by_an_address_is_named_without_it"
+      ]
+    }
+  ]
+}

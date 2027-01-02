@@ -1,9 +1,12 @@
 //! Messages in Microsoft 365 that ask a pull request's code owners for their approval (#4783).
 //!
-//! - [`settings`]: for each repository, whether they are sent and to which Teams channel, and
-//!   what limits that.
+//! - [`settings`]: for each repository, whether they are sent, to which Teams channel and
+//!   whether by mail, and what limits that.
 //! - [`message`]: what one says, as a Teams channel message and as plain text.
+//! - [`people`]: who a code owner is in Teams and mail, as the owner confirmed them.
+//! - [`mail`]: which of them get it by mail.
 //! - [`outbox`]: when one goes out, through a sender it is given, and what is kept of it.
+//! - [`reminder`]: when the one reminder of it is due, in the working hours the owner sets.
 //! - [`desk`]: what a boss's pull request steps report, queued and sent beside them.
 //! - [`ask`]: the owner's Ask for approval of any open pull request, which sends what they were
 //!   shown once they confirm it, and [`command`], the same for `proofkin repo notify ask`.
@@ -14,15 +17,19 @@
 //! ([`NotAgreed`]); its two halves ([`prepare`], then [`Prepared::save`]) for a place that asks
 //! the owner in between or changes several repositories at once, its restore from the settings
 //! history ([`restore`]), a [`preview`], and a test message to the owner alone ([`send_test`]).
-//! Nothing but [`desk`] posts in a channel: what its queue sends, and what the owner confirmed
-//! in [`ask`].
+//! Nothing but [`desk`] posts in a channel or mails anyone else: what its queue sends, and what
+//! the owner confirmed in [`ask`].
 
 pub mod ask;
 pub mod command;
 pub mod desk;
+pub mod mail;
 pub mod message;
 pub mod outbox;
+pub mod people;
+pub mod reminder;
 pub mod settings;
+mod zones;
 
 use std::fmt;
 
@@ -42,6 +49,7 @@ use crate::workiq::audit::CallContext;
 use crate::workiq::context::client_for_profile;
 use crate::workiq::notice;
 use crate::workiq::write_check::Answer;
+use reminder::Remind;
 use settings::{
     ApprovalMessages, Change, Connections, HISTORY_KEY, Limit, Listed, Policy, RepoMessages,
     Setting, WorkIq, owners_only, set_all_if,
@@ -56,6 +64,12 @@ const UNKNOWN: &str = "Whether your tenant's Work IQ policy and the channel's ow
 const WHAT: &str = "Each message asks a pull request's code owners for their approval. It names \
                     the pull request, what it changes and who can approve it, everyone who can \
                     read the channel sees it, and it stays there until it is deleted in Teams.";
+/// The same of a mail.
+const WHAT_MAIL: &str = "Each mail asks for the approval of pull requests. It names them, what \
+                         they change and who can approve them. It goes only to those who can \
+                         approve them and whose address you confirmed: at most 5 for each pull \
+                         request, never its author, who pushed to it last or a team's members. A \
+                         copy stays in your Sent Items, and a mail can't be taken back.";
 /// What the preview and the test message say of their pull requests.
 const MADE_UP: &str = "Its pull requests and people are made up.";
 
@@ -193,6 +207,7 @@ async fn prepare_from(
         let mentions_more = after.mention_channel() && !before.mention_channel();
         planned.push(Planned {
             checked: after.on()
+                && after.channel().is_some()
                 && (change.on.is_some() || change.channel.is_some() || mentions_more),
             before,
             after,
@@ -225,40 +240,68 @@ async fn prepare_from(
 
 impl Prepared {
     /// Whether messages would reach more than they do now: they are turned on, go to another
-    /// channel, or mention the whole channel.
+    /// channel, mention the whole channel, or go by mail too.
     pub fn reaches_more(&self) -> bool {
         self.repos.iter().any(|Planned { before, after, .. }| {
             after.on()
                 && (!before.on()
-                    || before.channel() != after.channel()
-                    || (after.mention_channel() && !before.mention_channel()))
+                    || (after.channel().is_some() && before.channel() != after.channel())
+                    || (after.mention_channel() && !before.mention_channel())
+                    || (after.mail() && !before.mail()))
         })
     }
 
     /// What the owner agrees to before messages reach more with it, in sentences: where and as
-    /// whom they are posted, what each says and who sees it, what to know of the channels, such
-    /// as that people outside the organization can read one, and what isn't known.
+    /// whom they are posted and mailed, what each says and who sees it, what to know of the
+    /// channels, such as that people outside the organization can read one, and what isn't
+    /// known.
     pub fn effects(&self, profile: &Profile) -> Result<Vec<String>> {
         let (_, account) = profile.workiq_account()?;
         let who = whom(&account);
         let on = || self.repos.iter().filter(|plan| plan.after.on());
+        let reminder = |after: &RepoMessages| match after.remind() {
+            Remind::Off => String::new(),
+            Remind::After(hours) => format!(
+                " One reminder follows when the approval is still missing after {hours} working \
+                 {} ({}).",
+                if hours == 1 { "hour" } else { "hours" },
+                after.working_hours().describe()
+            ),
+        };
         let mut effects: Vec<String> = on()
-            .map(|Planned { after, .. }| {
-                let to = after.channel().map(ChannelRef::describe);
+            .filter_map(|Planned { after, .. }| {
+                let to = after.channel()?.describe();
                 let mention = if after.mention_channel() {
                     " Each message mentions the whole channel, so Teams can notify everyone in it."
                 } else {
                     ""
                 };
-                format!(
-                    "Pull requests in {} will post in {} as {who}, without asking you about \
-                     each.{mention}",
+                Some(format!(
+                    "Pull requests in {} will post in {to} as {who}, without asking you about \
+                     each.{mention}{}",
                     after.repo,
-                    to.unwrap_or_default()
+                    reminder(after)
+                ))
+            })
+            .collect();
+        if !effects.is_empty() {
+            effects.push(WHAT.to_owned());
+        }
+        let mailed = on().filter(|plan| plan.after.mail());
+        let mailed: Vec<String> = mailed
+            .map(|Planned { after, .. }| {
+                format!(
+                    "Pull requests in {} will send mail as {who}, without asking you about \
+                     each.{}",
+                    after.repo,
+                    reminder(after)
                 )
             })
             .collect();
-        effects.push(WHAT.to_owned());
+        if !mailed.is_empty() {
+            effects.extend(mailed);
+            effects.push(WHAT_MAIL.to_owned());
+        }
         for warning in on().filter_map(|plan| plan.warning.as_deref()) {
             let warning = format!("Warning: {warning}");
             if !effects.contains(&warning) {
@@ -464,6 +507,9 @@ pub struct Preview {
     pub text: String,
     /// The channel messages would go to, in words, if one is chosen.
     pub to: Option<String>,
+    /// The subject it would have by mail, if mail is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub note: String,
 }
 
@@ -478,6 +524,7 @@ pub fn preview(
     let settings = ApprovalMessages::load(profile)?.planned(connections, repo, change)?;
     let sample = sample_with(&settings)?;
     Ok(Preview {
+        subject: (settings.mail()).then(|| mail::subject(&settings.repo, &sample)),
         html: sample.html,
         text: sample.text,
         to: settings.channel().map(ChannelRef::describe),
@@ -525,7 +572,7 @@ pub struct TestReport {
 
 /// Mails the made-up message to `profile`'s own Work IQ account, and to no one else, as `repo`
 /// would send it with `change`, which isn't saved (see [`notice::send_approval_test`]). Refused
-/// before Work IQ is asked when no channel is chosen.
+/// before Work IQ is asked when no channel is chosen and mail is off.
 pub async fn send_test(
     profile: &Profile,
     connections: &Connections,
@@ -534,7 +581,8 @@ pub async fn send_test(
 ) -> Result<TestReport> {
     owners_only(profile)?;
     let settings = ApprovalMessages::load(profile)?.planned(connections, repo, change)?;
-    let Some(channel) = settings.channel().map(ChannelRef::describe) else {
+    let channel = settings.channel().map(ChannelRef::describe);
+    if channel.is_none() && !settings.mail() {
         return Err(anyhow!(Invalid {
             field: Setting::Channel.name(),
             why: format!(
@@ -542,8 +590,18 @@ pub async fn send_test(
                 Limit::NoChannel.describe()
             ),
         }));
+    }
+    let sample = sample_with(&settings)?;
+    let by_mail = format!(
+        "by mail to those who can approve, as “{}”",
+        mail::subject(&settings.repo, &sample)
+    );
+    let to = match &channel {
+        Some(channel) if settings.mail() => format!("to {channel} in Teams, and {by_mail}"),
+        Some(channel) => format!("to {channel} in Teams"),
+        None => by_mail,
     };
-    let sample = sample_with(&settings)?.mail_html();
+    let sample = sample.mail_html();
     let (_, account) = profile.workiq_account()?;
     let client = client_for_profile(profile)?;
     let subject = format!(
@@ -551,23 +609,34 @@ pub async fn send_test(
         notice::clean(&format!("approval message for {repo}"))
     );
     let html = format!(
-        "<p>This is a test, sent only to you. Messages for {} would go to {} in Teams. {MADE_UP}\
-         </p><hr>{sample}",
+        "<p>This is a test, sent only to you. Messages for {} would go {}. {MADE_UP}</p><hr>\
+         {sample}",
         escape(&repo.to_string()),
-        escape(&channel)
+        escape(&to)
     );
     let sent = notice::send_approval_test(&client, &account.upn, &subject, &html).await;
-    Ok(TestReport::of(sent, account.upn, &subject))
+    Ok(TestReport::of(
+        sent,
+        account.upn,
+        &subject,
+        channel.is_some(),
+    ))
 }
 
 impl TestReport {
-    fn of(sent: Result<(), Answer>, to: String, subject: &str) -> Self {
+    fn of(sent: Result<(), Answer>, to: String, subject: &str, in_channel: bool) -> Self {
         let stop = |why: &str| why.trim_end_matches('.').to_owned();
         let (result, line) = match sent {
-            Ok(()) => (
-                "sent",
-                format!("Sent to {to} only, as “{subject}”. Nothing was posted in the channel."),
-            ),
+            Ok(()) => {
+                let not_posted = match in_channel {
+                    true => " Nothing was posted in the channel.",
+                    false => "",
+                };
+                (
+                    "sent",
+                    format!("Sent to {to} only, as “{subject}”.{not_posted}"),
+                )
+            }
             Err(Answer::Refused { why, who, fix, .. }) => (
                 "refused",
                 format!(

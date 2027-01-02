@@ -470,6 +470,7 @@ function reviewThreads(slug, number) {
           nodes: [
             {
               databaseId: comment.id, body: comment.body, author: { login: "octo" },
+              diffHunk: `@@ -0,0 +1,${comment.line} @@\n+line ${comment.line} of ${comment.path}`,
               pullRequestReview: { databaseId: Number(id) },
             },
             ...replies.map((reply) => ({
@@ -484,8 +485,8 @@ function reviewThreads(slug, number) {
 }
 
 // GitHub's GraphQL API, `gh api graphql --input <file>`, for the pull request reviews (#2189):
-// a pull request's review threads (see reviewThreads), and resolving one, which adds a line to
-// <log>.writes.jsonl. For the Inbox's done elsewhere (#2892), the pull requests and issues of a
+// a pull request's review threads (see reviewThreads), each with its first comments, a later page
+// of one's comments, and resolving one, which adds a line to <log>.writes.jsonl. For the Inbox's done elsewhere (#2892), the pull requests and issues of a
 // repository, each `n<number>: issueOrPullRequest(number: <number>)` (see doneElsewhere).
 function graphql() {
   const input = flag("--input");
@@ -505,11 +506,25 @@ function graphql() {
   } else if (query.includes("reviewThreads")) {
     const slug = `${variables.owner}/${variables.name}`;
     if (!(inbox.repos || {})[slug]) fail(404, "Could not resolve to a Repository");
-    const nodes = reviewThreads(slug, variables.number);
+    const nodes = reviewThreads(slug, variables.number)
+      .map((thread) => ({ ...thread, comments: commentsPage(query, thread, null) }));
     console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } }));
+  } else if (query.includes("PullRequestReviewThread")) {
+    const pulls = Object.keys(inbox.pulls || {}).map((key) => key.split("#"));
+    const thread = pulls.flatMap(([slug, number]) => reviewThreads(slug, number)).find((one) => one.id === variables.id);
+    const node = thread ? { comments: commentsPage(query, thread, variables.after) } : null;
+    console.log(JSON.stringify({ data: { node } }));
   } else {
     fail(400, "unexpected query");
   }
+}
+
+// The comments of `thread` after the cursor `after`, as many as `query` asks for.
+function commentsPage(query, thread, after) {
+  const all = thread.comments.nodes;
+  const from = Number(after || 0);
+  const end = from + Number(query.match(/comments\(first:\s*(\d+)/)[1]);
+  return { pageInfo: { hasNextPage: end < all.length, endCursor: String(Math.min(end, all.length)) }, nodes: all.slice(from, end) };
 }
 
 // The pull requests and issues the Inbox reads to tell whether a request was done elsewhere

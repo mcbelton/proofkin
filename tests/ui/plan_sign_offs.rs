@@ -1303,3 +1303,70 @@ fn the_signoff_card_lists_work_and_renders_the_patch_as_text() {
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
+
+/// Issue #2670: an Approve sent again with its Idempotency-Key, as a second click or a retry
+/// is, acts once: the agent answers it as it answered the first, and the request is approved
+/// once. Another key acts again (here refused, the request being answered already), and a key
+/// that isn't one is refused in the agent's words.
+#[tokio::test]
+async fn an_approve_sent_again_with_its_idempotency_key_acts_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (agent, port, token) = ui_of(home.path(), "owner").await;
+    let host = format!("127.0.0.1:{port}");
+    let asker = agent.clone();
+    let waiting = tokio::spawn(async move {
+        asker
+            .request_approval(None, "Plan step ship", "Ship it?")
+            .await
+    });
+    let read = || request(port, "GET", "/api/state", &host, Some(&token), None);
+    let approval = tokio::time::timeout(wait(), async {
+        loop {
+            if let Some(a) = read().await.json()["approvals"]
+                .as_array()
+                .and_then(|a| a.first().cloned())
+            {
+                return a;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the approval is asked for");
+    let path = format!("/api/approvals/{}", approval["id"]);
+    let approve = |key: &'static str| {
+        let (host, token, path) = (host.clone(), token.clone(), path.clone());
+        async move {
+            request_with(
+                port,
+                "POST",
+                &path,
+                &host,
+                Some(&token),
+                Some(r#"{"approved":true}"#),
+                &[("Idempotency-Key", key)],
+            )
+            .await
+        }
+    };
+
+    let first = approve("0f3a9c51d2e84b76a1c0e9f2d3b4a5c6").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(waiting.await.unwrap().unwrap().ok);
+    let again = approve("0f3a9c51d2e84b76a1c0e9f2d3b4a5c6").await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.body, first.body);
+    let approved = format!("You approved request #{}", approval["id"]);
+    let feed = read().await.json()["feed"].to_string();
+    assert_eq!(feed.matches(&approved).count(), 1, "{feed}");
+
+    let other = approve("a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2").await;
+    assert_eq!(other.status, 400, "it acts, and is refused: {}", other.body);
+    let bad = approve("not one!").await;
+    assert_eq!(bad.status, 400, "{}", bad.body);
+    assert_eq!(
+        bad.json()["error"],
+        "An Idempotency-Key is 1 to 64 letters, digits, - or _."
+    );
+    agent.shutdown().await;
+}
