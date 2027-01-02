@@ -42,7 +42,7 @@ use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 pub(crate) use cli::UPDATE_CLI;
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
-use cli::{client_options, first_powershell, servers_path, shell_env, start_client, with_path};
+use cli::{client_options, first_powershell, servers_env, shell_env, start_client, with_env};
 use outputs::{PrivateOutputs, SHOWN, cut_to, shared_folders, was_cut};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
@@ -401,6 +401,13 @@ fn task_workspace(
         .with_program(python.as_deref()))
 }
 
+/// The folders of `tools` and of the Rust toolchain that the sandbox of a task's shell may read
+/// and run.
+fn granted_folders(tools: &BuildTools) -> Vec<PathBuf> {
+    let rust = RustToolchain::from_env();
+    rust.readable_with(&denied_paths(home_secret_paths(), &rust), tools)
+}
+
 /// The temp folder that the shell commands of a task in `workspace` at `access` get
 /// ([`TaskHooks`]): the model's own, in its workspace. Only at `full` access does the model
 /// have a shell, and a chat question's never does.
@@ -451,8 +458,8 @@ pub struct CopilotBackend {
     /// started: its `PATH` is fixed since, so its sessions' sandboxes let them read these. A run
     /// on a machine that has others by now needs another one ([`renewal`]).
     tools: BuildTools,
-    /// The `PATH` of its sessions' MCP servers, where that isn't its own ([`servers_path`]).
-    servers_path: Option<String>,
+    /// The variables of its sessions' MCP servers that aren't its own ([`servers_env`]).
+    servers_env: Vec<(&'static str, String)>,
     /// On Windows, the PowerShell 7 its `PATH` starts with, which is its models' shell. Without
     /// one, or once it is gone, that would be Windows PowerShell 5.1: no run with a shell goes on
     /// it then (#4895).
@@ -495,7 +502,8 @@ impl CopilotBackend {
         let (tools, held) = BuildTools::held(BuildTools::from_env).await?;
         let (rust, path) = (RustToolchain::from_env(), std::env::var_os("PATH"));
         let shell = shell_env(&tools, &rust, path.clone()).await?;
-        let servers_path = servers_path(&tools, &rust, path).await?;
+        let python_home = std::env::var_os(cli::PYTHON_HOME);
+        let servers_env = servers_env(&tools, &rust, path, python_home).await?;
         let powershell = first_powershell(&shell, &tools);
         env.extend(shell);
         let started =
@@ -517,7 +525,7 @@ impl CopilotBackend {
             signed_in_with: (creds.token, creds.host),
             signed_out: AtomicBool::new(false),
             tools,
-            servers_path,
+            servers_env,
             powershell,
             needs_powershell: cfg!(windows),
             _held: held,
@@ -548,10 +556,7 @@ impl CopilotBackend {
 
     /// Whether `python` runs in its models' shells ([`BuildTools::runs_python`]).
     fn runs_python(&self) -> bool {
-        let rust = RustToolchain::from_env();
-        let denied = denied_paths(home_secret_paths(), &rust);
-        let granted = rust.readable_with(&denied, &self.tools);
-        self.tools.runs_python(&granted)
+        self.tools.runs_python(&granted_folders(&self.tools))
     }
 
     /// Whether its models' shell would be Windows PowerShell 5.1: it started without a
@@ -796,7 +801,7 @@ impl CopilotBackend {
             .with_context(|| format!("opening workspace {}", workspace.display()))?
             .with_sandbox(self.sandbox.surely_denies())
             .for_task(task),
-            mcp: with_path(mcp, self.servers_path.as_deref()),
+            mcp: with_env(mcp, &self.servers_env),
             // The shell's temp folder is the model's own, in its workspace.
             temp: shell_temp(access, task.question_only, workspace),
             cuts_outputs: false,
@@ -4898,6 +4903,7 @@ mod tests {
             program_files: None,
             path: Some(std::env::join_paths([&git_bin, &node_dir]).unwrap()),
             tools: None,
+            user_tools: None,
             version: &|_| Some("v24.1.0".to_owned()),
             behind: &|_| None,
         };

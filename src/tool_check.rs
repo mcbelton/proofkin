@@ -5,6 +5,7 @@
 //! found ([`doctor_lines`]), and a worker tells its boss ([`ToolCheck`]).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 
 use futures_util::future::BoxFuture;
@@ -71,6 +72,8 @@ enum Why {
     Failed(i64),
     /// It said its version, but the CLI didn't say how its command ended.
     NoEnd,
+    /// It starts, but a command of this name doesn't run it.
+    NotBy(&'static str),
 }
 
 impl Why {
@@ -105,6 +108,7 @@ impl Why {
             Why::NoVersion(None) => "it said no version".to_owned(),
             Why::Failed(code) => format!("it said its version but failed (exit code {code})"),
             Why::NoEnd => "it said its version, but not whether its command succeeded".to_owned(),
+            Why::NotBy(name) => format!("it starts in the sandbox, but `{name}` doesn't run it"),
         }
     }
 
@@ -123,7 +127,7 @@ impl Why {
                 "install Bubblewrap (bwrap), e.g. sudo apt install bubblewrap"
             }
             Why::NoSandbox | Why::NotSandboxed | Why::NoEnd => UPDATE_CLI,
-            Why::NoShell => "run `proofkin doctor` on it: it says why",
+            Why::NoShell | Why::NotBy(_) => "run `proofkin doctor` on it: it says why",
             _ => tool.help,
         }
     }
@@ -180,18 +184,22 @@ struct Outside {
     brought: Option<u64>,
 }
 
+impl Outside {
+    fn of(found: &FoundTool) -> Self {
+        let size = || crate::resources::folder_size(&found.folder);
+        Self {
+            found: true,
+            brought: found.brought.then(size),
+        }
+    }
+}
+
 /// What the machine has of the tools, by name.
 fn outside() -> HashMap<&'static str, Outside> {
     let search = Search::here();
-    let found = TOOLS.iter().filter_map(|tool| {
-        let found = tool.search(&search)?;
-        let size = || crate::resources::folder_size(&found.folder);
-        let outside = Outside {
-            found: true,
-            brought: found.brought.then(size),
-        };
-        Some((tool.name, outside))
-    });
+    let found = TOOLS
+        .iter()
+        .filter_map(|tool| Some((tool.name, Outside::of(&tool.search(&search)?))));
     found.collect()
 }
 
@@ -241,69 +249,216 @@ async fn ask<F: Future<Output = Answer>>(
     futures_util::future::join_all(asked).await
 }
 
-/// What a check found: each tool's report, why no shell started, if none did (each tool is MISS
-/// then), and the Python found outside the sandbox.
-type Checked = (Vec<ToolReport>, Option<anyhow::Error>, Option<FoundTool>);
+/// How the very Python a shell was granted did in its sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    Started,
+    NotStarted,
+    /// It gave no answer, while another tool did.
+    Hung,
+    /// Nothing says.
+    Unknown,
+}
 
-/// Checks the tools in the sandbox of a step's shell ([`Checked`]).
+/// What a check found.
+struct Checked {
+    /// A line for each tool.
+    reports: Vec<ToolReport>,
+    /// Why no shell started, if none did: each tool is MISS then.
+    no_shell: Option<anyhow::Error>,
+    /// The Python the shell was granted, and how that one did.
+    python: Option<(FoundTool, Seen)>,
+}
+
+/// Checks the tools in the sandbox of a step's shell. With why no shell started, if none did.
 async fn check() -> (Vec<ToolReport>, Option<anyhow::Error>) {
-    settled(check_once, &Search::here()).await
+    settled(check_once, next_python).await
 }
 
-/// What `check` finds: again each time a Python of the machine doesn't start in the sandbox and
-/// another, which `search` finds then, takes its place, Proofkin's copy last.
-async fn settled<F: Future<Output = Checked>>(
+/// The Python to check next. The search may wait for programs to say their version.
+async fn next_python() -> Option<FoundTool> {
+    let search = || PYTHON.search(&Search::here());
+    tokio::task::spawn_blocking(search).await.ok().flatten()
+}
+
+/// What `check` finds: again each time a Python of the machine doesn't start in the sandbox, or
+/// hangs there twice, and another, which `next` finds then, takes its place, Proofkin's copy
+/// last.
+async fn settled<F: Future<Output = Checked>, N: Future<Output = Option<FoundTool>>>(
     check: impl Fn() -> F,
-    search: &Search<'_>,
+    next: impl Fn() -> N,
 ) -> (Vec<ToolReport>, Option<anyhow::Error>) {
+    let mut hung = None;
     loop {
-        let (mut reports, no_shell, python) = check().await;
-        if !note_python(&mut reports, python.as_ref(), search) {
-            return (reports, no_shell);
+        let checked = check().await;
+        let again = match checked.python {
+            Some((found, seen)) => note_python(found, seen, &mut hung, &next).await,
+            None => false,
+        };
+        if !again {
+            return (checked.reports, checked.no_shell);
         }
     }
 }
 
-/// Keeps whether the Python `found` outside the sandbox started in it, by its line in `reports`,
-/// if that says: one of the machine that didn't is no longer used ([`Tool::note_start`]). Returns
-/// whether there is another to check then. One that answered without being `found`, as in a
-/// user's folders, isn't what the shell gets: it is never OK.
-fn note_python(reports: &mut [ToolReport], found: Option<&FoundTool>, search: &Search<'_>) -> bool {
-    let mut lines = reports.iter_mut();
-    let Some(line) = lines.find(|line| line.name == PYTHON.name) else {
-        return false;
-    };
-    let Some(found) = found else {
-        if line.ok {
-            *line = report(&PYTHON, Err(Why::NotFound), Outside::default());
+/// Keeps how the Python `found` did in the sandbox: one of the machine that didn't start is no
+/// longer used ([`Tool::note_start`]), and one that hung in this check and the last, as `hung`
+/// says, comes after the others for a while ([`Tool::note_hung`]). Returns whether there is one to
+/// check then.
+async fn note_python<N: Future<Output = Option<FoundTool>>>(
+    found: FoundTool,
+    seen: Seen,
+    hung: &mut Option<FoundTool>,
+    next: impl Fn() -> N,
+) -> bool {
+    match seen {
+        Seen::Unknown => false,
+        Seen::Started => {
+            PYTHON.note_start(&found, true);
+            false
         }
-        return false;
-    };
-    if line.no_answer || line.no_sandbox {
-        return false;
+        Seen::NotStarted => {
+            PYTHON.note_start(&found, false);
+            !found.brought && next().await.is_some()
+        }
+        Seen::Hung if hung.as_ref() != Some(&found) => {
+            *hung = Some(found);
+            true
+        }
+        Seen::Hung => {
+            PYTHON.note_hung(&found);
+            let next = next().await;
+            next.is_some_and(|next| next != found && !PYTHON.hung(&next))
+        }
     }
-    PYTHON.note_start(found, line.ok);
-    !line.ok && !found.brought && PYTHON.search(search).is_some()
 }
 
 async fn check_once() -> Checked {
-    let outside = tokio::task::spawn_blocking(|| (outside(), PYTHON.search(&Search::here())));
+    let outside = tokio::task::spawn_blocking(outside);
     let shell = StepShell::open().await;
-    let (outside, python) = outside.await.unwrap_or_default();
+    let outside = outside.await.unwrap_or_default();
     match shell {
         Ok(shell) => {
-            let reports = ask(needed(), &outside, |command| shell.run(command)).await;
+            let shell_ref = &shell;
+            let run = |command: String| async move { shell_ref.run(&command).await };
+            let python = shell.python().cloned();
+            let checked = check_in(needed().collect(), outside, python, run).await;
             shell.close().await;
-            (reports, None, python)
+            checked
         }
         Err(error) => {
             let reports = needed().map(|tool| {
                 let outside = outside.get(tool.name).copied().unwrap_or_default();
                 report(tool, Err(Why::no_shell(&error)), outside)
             });
-            (reports.collect(), Some(error), python)
+            Checked {
+                reports: reports.collect(),
+                no_shell: Some(error),
+                python: None,
+            }
         }
     }
+}
+
+/// Checks `tools` in a shell that runs commands with `run` and was granted `python`. That one may
+/// differ from the one in `outside`, as when an install ended in between.
+async fn check_in<F: Future<Output = Answer>>(
+    tools: Vec<&'static Tool>,
+    mut outside: HashMap<&'static str, Outside>,
+    python: Option<FoundTool>,
+    run: impl Fn(String) -> F,
+) -> Checked {
+    if let Some(found) = python.clone() {
+        let own = tokio::task::spawn_blocking(move || Outside::of(&found)).await;
+        outside.insert(PYTHON.name, own.unwrap_or_default());
+    }
+    let at = tools.iter().position(|tool| tool.name == PYTHON.name);
+    let others = tools.iter().filter(|tool| tool.name != PYTHON.name);
+    let others = ask(others.copied(), &outside, |command| run(command.to_owned()));
+    let Some(at) = at else {
+        return Checked {
+            reports: others.await,
+            no_shell: None,
+            python: None,
+        };
+    };
+    let own = outside.get(PYTHON.name).copied().unwrap_or_default();
+    let asked = ask_python(python.as_ref(), own.found, &run);
+    let (mut reports, (judged, seen)) = futures_util::future::join(others, asked).await;
+    let seen = match seen {
+        Seen::Hung if reports.iter().all(|tool| tool.no_answer) => Seen::Unknown,
+        seen => seen,
+    };
+    reports.insert(at, report(&PYTHON, judged, own));
+    Checked {
+        reports,
+        no_shell: None,
+        python: python.map(|found| (found, seen)),
+    }
+}
+
+/// Asks the very `python` a shell was granted for its version with `run`, and `python` and
+/// `python3` too: a model's commands name those. With how that one itself did. Where the shell was
+/// granted none, one that answers all the same, as in a user's folders, isn't what it gets: it is
+/// never OK. `on_machine`: whether one that will do was found outside the sandbox.
+async fn ask_python<F: Future<Output = Answer>>(
+    python: Option<&FoundTool>,
+    on_machine: bool,
+    run: &impl Fn(String) -> F,
+) -> (Result<String, Why>, Seen) {
+    const NAMES: [&str; 2] = ["python", "python3"];
+    let command = PYTHON.version_command;
+    let Some(python) = python else {
+        let judged = judge(&PYTHON, &run(command.to_owned()).await, on_machine);
+        return (judged.and(Err(Why::NotFound)), Seen::Unknown);
+    };
+    let args = command.strip_prefix(NAMES[0]).unwrap_or_default();
+    let program = quoted(&python.folder.join("python.exe"));
+    let named = NAMES.map(|name| run(format!("{name}{args}")));
+    let (own, named) = futures_util::future::join(
+        run(format!("& {program}{args}")),
+        futures_util::future::join_all(named),
+    )
+    .await;
+    let version = match judge(&PYTHON, &own, on_machine) {
+        Ok(version) => version,
+        Err(why) => {
+            let seen = match why {
+                Why::Hung => Seen::Hung,
+                _ if why.no_answer() => Seen::Unknown,
+                _ => Seen::NotStarted,
+            };
+            return (Err(why), seen);
+        }
+    };
+    let wrong = NAMES.into_iter().zip(&named).find_map(|(name, answer)| {
+        match judge(&PYTHON, answer, on_machine) {
+            Ok(theirs) if theirs == version => None,
+            Err(why) if why.no_answer() => Some(why),
+            _ => Some(Why::NotBy(name)),
+        }
+    });
+    (wrong.map_or(Ok(version), Err), Seen::Started)
+}
+
+/// `program` as PowerShell takes it literally: in its quotes, of which it knows these. With an
+/// apostrophe, as in `O'Brien`, in double ones if they change nothing in it: the shell check
+/// doesn't know a doubled quote.
+fn quoted(program: &Path) -> String {
+    let program = program.to_string_lossy();
+    if program.contains('\'')
+        && !program.contains(['$', '`', '"', '\u{201c}', '\u{201d}', '\u{201e}'])
+    {
+        return format!("\"{program}\"");
+    }
+    let mut text = String::from("'");
+    for c in program.chars() {
+        text.push(c);
+        if "'\u{2018}\u{2019}\u{201a}\u{201b}".contains(c) {
+            text.push(c);
+        }
+    }
+    text + "'"
 }
 
 /// `proofkin doctor`'s lines on the tools, and whether all work in a shell has what it needs on
@@ -402,6 +557,8 @@ pub(crate) fn cleaned(reports: Vec<ToolReport>) -> Vec<ToolReport> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
     use crate::llm::policy::tools::{
         GIT, MSVC, NODE, POWERSHELL, WINDOWS_SDK, no_powershell, tests::FakeMachine,
@@ -642,54 +799,69 @@ mod tests {
         }
     }
 
-    /// What a model's shell has of Python on `machine`, whose own doesn't start in the sandbox as
-    /// `own` says, and how many checks that took.
-    async fn python_line(machine: &FakeMachine, own: &Answer) -> (ToolReport, usize) {
+    /// What a model's shell has of Python on `machine`, and how many checks that took. Its
+    /// PowerShell 7 answers, and a command that names a Python does as `answers` says of the one
+    /// the shell was granted: `first` in the first check, then the one found.
+    async fn python_line(
+        machine: &FakeMachine,
+        first: Option<&FoundTool>,
+        answers: impl Fn(&str, Option<&FoundTool>) -> Answer,
+    ) -> (ToolReport, usize) {
         let search = machine.search(true);
-        let checks = std::cell::Cell::new(0);
+        let (checks, first) = (Cell::new(0), RefCell::new(first.cloned()));
         let check = async || {
             checks.set(checks.get() + 1);
-            let found = PYTHON.search(&search);
-            let brought = found.as_ref().is_some_and(|found| found.brought);
-            let answer = match brought {
-                true => said("Python 3.13.18", 0),
-                false => own.clone(),
+            let python = first.take().or_else(|| PYTHON.search(&search));
+            let run = |command: String| {
+                let answer = match command == POWERSHELL.version_command {
+                    true => said("PowerShell 7.7.1", 0),
+                    false => answers(&command, python.as_ref()),
+                };
+                async move { answer }
             };
-            let outside = Outside {
-                found: found.is_some(),
-                brought: brought.then_some(8),
-            };
-            let line = report(&PYTHON, judge(&PYTHON, &answer, outside.found), outside);
-            (vec![line], None, found)
+            let tools = vec![&POWERSHELL, &PYTHON];
+            check_in(tools, HashMap::new(), python.clone(), run).await
         };
-        let (mut reports, _) = settled(check, &search).await;
-        (reports.remove(0), checks.get())
+        let (mut reports, _) = settled(check, async || PYTHON.search(&search)).await;
+        assert_eq!(reports.len(), 2);
+        (reports.remove(1), checks.get())
+    }
+
+    /// The machine's own Python answers `own`, Proofkin's copy that it works.
+    fn or_copy(own: Answer) -> impl Fn(&str, Option<&FoundTool>) -> Answer {
+        move |_, python| match python.is_some_and(|python| python.brought) {
+            true => said("Python 3.13.18", 0),
+            false => own.clone(),
+        }
+    }
+
+    fn denied() -> Answer {
+        said("Program 'python.exe' failed to run: Access is denied.", 1)
+    }
+
+    fn hung() -> Answer {
+        Answer {
+            hung: true,
+            ..Answer::default()
+        }
     }
 
     /// Issue #4894: one for all users that the sandbox doesn't start gives way to Proofkin's copy.
     #[tokio::test]
     async fn a_python_for_all_users_that_fails_in_the_sandbox_gives_way_to_proofkins_copy() {
-        let denied = said("Program 'python.exe' failed to run: Access is denied.", 1);
         let machine = FakeMachine::new();
         let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
         let of = |machine: &FakeMachine| {
             let found = PYTHON.search(&machine.search(true));
             found.map(|found| (found.folder, found.brought))
         };
-
-        // No answer says nothing of it, and one that starts is kept.
-        let hung = Answer {
-            hung: true,
-            ..Answer::default()
-        };
-        for (answer, ok) in [(hung, false), (said("Python 3.13.1", 0), true)] {
-            let (line, checks) = python_line(&machine, &answer).await;
-            assert_eq!((line.ok, checks), (ok, 1), "{line:?}");
-            assert_eq!(of(&machine), Some((own.clone(), false)));
-        }
+        let starts = or_copy(said("Python 3.13.1", 0));
+        let (line, checks) = python_line(&machine, None, starts).await;
+        assert!(line.ok && checks == 1, "{line:?}");
+        assert_eq!(of(&machine), Some((own, false)));
 
         // Without a copy it is MISS, and the machine has none that will do.
-        let (line, checks) = python_line(&machine, &denied).await;
+        let (line, checks) = python_line(&machine, None, or_copy(denied())).await;
         assert!(!line.ok && !line.brought && checks == 1, "{line:?}");
         let why = line.why.as_deref();
         assert_eq!(why, Some("it can't be started in the sandbox"));
@@ -699,10 +871,116 @@ mod tests {
         machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
         machine.install("Program Files/Python311", "python.exe", "Python 3.11.9");
         let copy = machine.bring(&PYTHON);
-        let (line, checks) = python_line(&machine, &denied).await;
+        let (line, checks) = python_line(&machine, None, or_copy(denied())).await;
         assert!(line.ok && line.brought && checks == 3, "{line:?}");
         assert_eq!(line.version.as_deref(), Some("3.13.18"));
         assert_eq!(of(&machine), Some((copy, true)));
+    }
+
+    /// Issue #4894: an install may end while a shell starts.
+    #[tokio::test]
+    async fn a_check_judges_the_very_python_its_shell_was_granted_not_the_one_found_since() {
+        let machine = FakeMachine::new();
+        let find = || PYTHON.search(&machine.search(true)).unwrap();
+        machine.install("Program Files/Python311", "python.exe", "Python 3.11.9");
+        let older = find();
+        machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let newer = find();
+        assert_ne!(older, newer);
+
+        let asked = RefCell::new(Vec::new());
+        let answers = |command: &str, python: Option<&FoundTool>| {
+            asked.borrow_mut().push(command.to_owned());
+            match python == Some(&older) {
+                true => denied(),
+                false => said("Python 3.13.1", 0),
+            }
+        };
+        let (line, checks) = python_line(&machine, Some(&older), answers).await;
+        assert!(line.ok && checks == 2, "{line:?}");
+        assert!(!PYTHON.starts(&older) && PYTHON.starts(&newer));
+        let program = quoted(&older.folder.join("python.exe"));
+        let asked = asked.into_inner();
+        assert!(asked[..3].iter().any(|command| command.contains(&program)));
+    }
+
+    /// Issue #4894: each run would else wait for it, with a copy there that works.
+    #[tokio::test]
+    async fn a_python_that_hangs_twice_gives_way_for_a_while_but_not_to_nothing() {
+        let machine = FakeMachine::new();
+        let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let find = || PYTHON.search(&machine.search(true)).unwrap();
+        let found = find();
+        let (line, checks) = python_line(&machine, None, or_copy(hung())).await;
+        assert!(!line.ok && checks == 2, "{line:?}");
+        assert_eq!(find().folder, own, "it is the only one");
+
+        // Once is no reason, as on a busy machine.
+        PYTHON.note_start(&found, true);
+        let copy = machine.bring(&PYTHON);
+        let times = Cell::new(0);
+        let once = |_: &str, _: Option<&FoundTool>| {
+            times.set(times.get() + 1);
+            match times.get() > 3 {
+                true => said("Python 3.13.1", 0),
+                false => hung(),
+            }
+        };
+        let (line, checks) = python_line(&machine, Some(&found), once).await;
+        assert!(!line.brought && checks == 2, "{line:?}");
+
+        let (line, checks) = python_line(&machine, None, or_copy(hung())).await;
+        assert!(line.ok && line.brought && checks == 3, "{line:?}");
+        assert_eq!(find().folder, copy);
+        assert!(PYTHON.starts(&found), "it isn't rejected for good");
+    }
+
+    /// Where nothing answers, the shell is why, and no Python is judged by that.
+    #[tokio::test]
+    async fn a_python_isnt_blamed_when_no_tool_in_its_shell_answers() {
+        let machine = FakeMachine::new();
+        machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let python = PYTHON.search(&machine.search(true));
+        let run = |_: String| async { hung() };
+        let tools = vec![&POWERSHELL, &PYTHON];
+        let checked = check_in(tools, HashMap::new(), python, run).await;
+        assert_eq!(checked.python.unwrap().1, Seen::Unknown);
+    }
+
+    /// Issue #4894: a model's command may name either.
+    #[tokio::test]
+    async fn python_is_ok_only_when_python3_runs_it_too() {
+        let machine = FakeMachine::new();
+        machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let found = PYTHON.search(&machine.search(true)).unwrap();
+        let store = "python3: The term 'python3' is not recognized as a name of a cmdlet";
+        for other in [said(store, 1), said("Python 3.12.1", 0)] {
+            let answers =
+                |command: &str, _: Option<&FoundTool>| match command.starts_with("python3") {
+                    true => other.clone(),
+                    false => said("Python 3.13.1", 0),
+                };
+            let (line, checks) = python_line(&machine, None, answers).await;
+            assert!(!line.ok && checks == 1, "{line:?}");
+            let why = "it starts in the sandbox, but `python3` doesn't run it";
+            assert_eq!(line.why.as_deref(), Some(why));
+            assert!(PYTHON.starts(&found), "the install itself is fine");
+        }
+    }
+
+    /// One that the shell check refused would never answer.
+    #[cfg(windows)]
+    #[test]
+    fn the_shell_check_lets_the_very_python_say_its_version_whatever_its_folder_is_named() {
+        let machine = FakeMachine::new();
+        let at = "Program Files/Python313 Zoë O'Brien";
+        let program = machine.install(at, "python.exe", "").join("python.exe");
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::llm::policy::Workspace::new(dir.path()).unwrap();
+        let workspace = workspace.with_program(Some(&program));
+        let args = PYTHON.version_command.strip_prefix("python").unwrap();
+        let command = format!("& {}{args}", quoted(&program));
+        assert_eq!(workspace.check_command(&command), None);
     }
 
     /// Issue #4894: as one in a user's folders that the sandbox happens to start.
@@ -711,7 +989,8 @@ mod tests {
         let mut machine = FakeMachine::new();
         let user = machine.install("Users/ann/Python313", "python.exe", "Python 3.13.1");
         machine.path.push(user);
-        let (line, _) = python_line(&machine, &said("Python 3.13.1", 0)).await;
+        let answers = or_copy(said("Python 3.13.1", 0));
+        let (line, _) = python_line(&machine, None, answers).await;
         assert!(!line.ok && line.version.is_none(), "{line:?}");
         assert_eq!(line.why.as_deref(), Some("not found"));
         assert_eq!(line.help.as_deref(), Some(PYTHON.help));

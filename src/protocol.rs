@@ -1829,6 +1829,10 @@ pub struct ToolReport {
     /// the machine itself, not sent.
     #[serde(skip)]
     pub no_answer: bool,
+    /// Which program it is, as a number that names neither it nor its folder, where a look beside
+    /// the sandbox has to see another one in its place. Kept on the machine itself, not sent.
+    #[serde(skip)]
+    pub program: Option<u64>,
 }
 
 /// `a`, `a and b`, `a, b and c`.

@@ -323,7 +323,9 @@ fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
 /// really runs first (#17). Where a Rust home is linked, use the targets for the CLI's
 /// toolchain discovery and put Cargo's real `bin` ahead of the link (#3343). Ahead of all go
 /// the folders the table of tools puts first ([`BuildTools::first_on_path`], #4895):
-/// PowerShell 7's, which the CLI then takes for its shell, a brought Node.js's, and Python's.
+/// PowerShell 7's, which the CLI then takes for its shell, a brought Node.js's, and Python's. With
+/// that Python, `PYTHONHOME` is empty, so not set ([`env_with_overrides`]): it may name another
+/// Python's library, with which this one wouldn't start.
 /// They reach the shell only through the CLI's environment
 /// ([`env_with_overrides`]), never through a prefix of its commands: the CLI would take every
 /// folder a `$env:PATH = …` names for a path the command uses, which the shell check refuses
@@ -359,7 +361,8 @@ pub(super) async fn shell_env(
             env.push(("RUSTUP_HOME".to_owned(), rustup.into_os_string()));
         }
     }
-    let first = tools.first_on_path(&rust.readable_with(&denied, tools));
+    let granted = rust.readable_with(&denied, tools);
+    let first = tools.first_on_path(&granted);
     for folder in first.iter().rev() {
         let rest = updated.as_deref().or(path.as_deref());
         updated = Some(
@@ -373,20 +376,27 @@ pub(super) async fn shell_env(
             None => env.push(("PATH".to_owned(), real)),
         }
     }
+    if tools.granted_python(&granted).is_some() {
+        env.push((PYTHON_HOME.to_owned(), OsString::new()));
+    }
     Ok(env)
 }
 
-/// The `PATH` of the MCP servers the Copilot CLI starts, the checks tool among them, where `tools`
-/// put a Python first on its own: they run outside the sandbox, and there `python` stays the
-/// machine's, as in the checks after the model, with the packages it may have (#4894). None: the
-/// CLI's own.
-pub(super) async fn servers_path(
+/// Where a Python looks for its standard library, if not beside itself.
+pub(super) const PYTHON_HOME: &str = "PYTHONHOME";
+
+/// The `PATH` and the machine's own `PYTHONHOME`, `python_home`, of the MCP servers the Copilot CLI
+/// starts, the checks tool among them, where `tools` put a Python first on its `PATH`: they run
+/// outside the sandbox, and there `python` stays the machine's, as in the checks after the model,
+/// with the packages it may have (#4894). Empty: they have the CLI's own.
+pub(super) async fn servers_env(
     tools: &BuildTools,
     rust: &RustToolchain,
     path: Option<OsString>,
-) -> Result<Option<String>> {
+    python_home: Option<OsString>,
+) -> Result<Vec<(&'static str, String)>> {
     if tools.python.is_none() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let others = BuildTools {
         python: None,
@@ -396,19 +406,23 @@ pub(super) async fn servers_path(
     let env = shell_env(&others, rust, path.clone()).await?;
     let theirs = env.into_iter().find(|(name, _)| name == "PATH");
     let path = theirs.map(|(_, path)| path).or(path);
-    Ok(path.and_then(|path| path.into_string().ok()))
+    let values = [("PATH", path), (PYTHON_HOME, python_home)];
+    let text = |(name, value): (_, Option<OsString>)| Some((name, value?.into_string().ok()?));
+    Ok(values.into_iter().filter_map(text).collect())
 }
 
-/// `mcp`, with `path` ([`servers_path`]) as the `PATH` of each server that sets none itself.
-pub(super) fn with_path(
+/// `mcp`, with each of the variables `env` ([`servers_env`]) for each server that doesn't set it
+/// itself.
+pub(super) fn with_env(
     mcp: &BTreeMap<String, McpServer>,
-    path: Option<&str>,
+    env: &[(&'static str, String)],
 ) -> BTreeMap<String, McpServer> {
     let mut mcp = mcp.clone();
     for server in mcp.values_mut() {
-        let sets = |name: &String| name.eq_ignore_ascii_case("PATH");
-        if let Some(path) = path.filter(|_| !server.env.keys().any(sets)) {
-            server.env.insert("PATH".to_owned(), path.to_owned());
+        for (name, value) in env {
+            if !server.env.keys().any(|set| set.eq_ignore_ascii_case(name)) {
+                server.env.insert((*name).to_owned(), value.clone());
+            }
         }
     }
     mcp
@@ -427,7 +441,7 @@ pub(super) fn first_powershell(env: &[(String, OsString)], tools: &BuildTools) -
 /// The environment the Copilot CLI starts with: `inherited`, this process's, with `overrides`
 /// in place of the variables they name (in this platform's case rules). The overrides hold
 /// what a model's shell needs of it ([`shell_env`]), such as a developer prompt's MSVC
-/// environment.
+/// environment. A variable that is empty in them isn't set.
 fn env_with_overrides(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     overrides: &[(String, OsString)],
@@ -442,6 +456,7 @@ fn env_with_overrides(
         .chain(
             overrides
                 .iter()
+                .filter(|(_, value)| !value.is_empty())
                 .map(|(key, value)| (key.into(), value.clone())),
         )
         .collect()
@@ -1162,7 +1177,8 @@ mod tests {
     }
 
     /// Issue #4894: an MCP server, or a check that the model runs, may need the packages of the
-    /// machine's own Python, which the sandbox may not start.
+    /// machine's own Python, which the sandbox may not start. That one's `PYTHONHOME` would keep
+    /// the shell's from starting.
     #[tokio::test]
     async fn mcp_servers_keep_the_machines_python_while_the_shell_gets_proofkins() {
         use crate::llm::policy::tools::{PYTHON, tests::FakeMachine};
@@ -1175,25 +1191,38 @@ mod tests {
         let (rust, path) = (RustToolchain::default(), own.clone().into_os_string());
         let folders = |path: &OsStr| std::env::split_paths(path).collect::<Vec<_>>();
         let env = shell_env(&tools, &rust, Some(path.clone())).await.unwrap();
-        let python3 = tools.python3.clone().unwrap();
-        let shells = [pwsh.clone(), copy, python3, own.clone()];
-        assert_eq!(folders(&env[0].1), shells);
+        let inherited = [("PATH", &path), (PYTHON_HOME, &path)];
+        let inherited = inherited.map(|(name, value)| (OsString::from(name), value.clone()));
+        let started = env_with_overrides(inherited.clone(), &env);
+        let python3 = tools.python3.clone().unwrap().join("Scripts");
+        let shells = [pwsh.clone(), python3, copy, own.clone()];
+        let [(name, shells_path)] = &started[..] else {
+            panic!("only PATH: {started:?}");
+        };
+        assert_eq!(name, "PATH");
+        assert_eq!(folders(shells_path), shells);
 
-        let servers = servers_path(&tools, &rust, Some(path.clone())).await;
-        let servers = servers.unwrap().unwrap();
-        assert_eq!(folders(OsStr::new(&servers)), [pwsh, own]);
+        let home = Some(OsString::from("ann's"));
+        let servers = servers_env(&tools, &rust, Some(path.clone()), home.clone()).await;
+        let servers = servers.unwrap();
         let plain = McpServer::local("python", Vec::new());
         let mut sets = plain.clone();
-        sets.env.insert("Path".to_owned(), "its own".to_owned());
+        for name in ["Path", "PythonHome"] {
+            sets.env.insert(name.to_owned(), "its own".to_owned());
+        }
         let mcp = BTreeMap::from([("plain".to_owned(), plain), ("sets".to_owned(), sets)]);
-        let with = with_path(&mcp, Some(&servers));
-        assert_eq!(with["plain"].env["PATH"], servers);
+        let with = with_env(&mcp, &servers);
+        let theirs = &with["plain"].env;
+        assert_eq!(folders(OsStr::new(&theirs["PATH"])), [pwsh, own]);
+        assert_eq!(theirs[PYTHON_HOME], "ann's");
         assert_eq!(with["sets"], mcp["sets"]);
 
-        // Without a Python for the shell, as off Windows, they get the CLI's.
-        let none = servers_path(&BuildTools::default(), &rust, Some(path)).await;
-        assert_eq!(none.unwrap(), None);
-        assert_eq!(with_path(&mcp, None), mcp);
+        // Without a Python for the shell, as off Windows, all have the CLI's.
+        let none = BuildTools::default();
+        let env = shell_env(&none, &rust, Some(path.clone())).await.unwrap();
+        assert_eq!(env_with_overrides(inherited.clone(), &env), inherited);
+        let servers = servers_env(&none, &rust, Some(path), home).await.unwrap();
+        assert_eq!(with_env(&mcp, &servers), mcp);
     }
 
     #[tokio::test]

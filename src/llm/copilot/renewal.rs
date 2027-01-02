@@ -417,7 +417,8 @@ mod tests {
         /// Whether none starts any more.
         broken: AtomicBool,
         /// The folders of the tools its machine has for its models' shells now, the PowerShell 7
-        /// first: none, as off Windows, unless the agent [`Agent::on_windows`] is told of some.
+        /// first, then a Node.js, a Python and its `python3`: none, as off Windows, unless the
+        /// agent [`Agent::on_windows`] is told of some.
         tools: Arc<Mutex<Vec<PathBuf>>>,
         windows: AtomicBool,
     }
@@ -464,6 +465,8 @@ mod tests {
             };
             backend.tools.powershell = next();
             backend.tools.node = next();
+            backend.tools.python = next();
+            backend.tools.python3 = next().map(|found| found.folder);
             let powershell = backend.tools.powershell.as_ref();
             backend.powershell = powershell.map(|found| found.folder.join("pwsh.exe"));
             backend.needs_powershell = self.windows.load(Ordering::SeqCst);
@@ -618,6 +621,21 @@ mod tests {
         agent.has_tools(&["Program Files/PowerShell/7"]);
         agent.run("sweep the yard").await.unwrap();
         assert_eq!(agent.started().len(), 3);
+    }
+
+    /// Issue #4894: where no `python3` could be made when a CLI started, its `PATH` has none.
+    #[tokio::test]
+    async fn a_run_after_the_python3_of_the_same_python_came_gets_another_cli_once() {
+        let agent = Agent::on_windows().await;
+        let mut tools = vec!["PowerShell/7", "nodejs", "Python313"];
+        for (python3, started) in [(None, 2), (Some("tools/python3/1"), 3)] {
+            tools.extend(python3);
+            agent.has_tools(&tools);
+            for prompt in ["mend the roof", "paint the door"] {
+                agent.run(prompt).await.unwrap();
+                assert_eq!(agent.started().len(), started, "{python3:?}");
+            }
+        }
     }
 
     /// #4895: a Copilot CLI without a `pwsh` on its `PATH` starts Windows PowerShell 5.1. No run

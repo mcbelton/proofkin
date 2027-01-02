@@ -1,7 +1,8 @@
 //! The tools a model's shell needs, told between agents (#4895). A worker checks its own in the
 //! sandbox ([`crate::tool_check`]) when it starts, when Proofkin brought it one, and when its
-//! machine has another PowerShell 7. Only that check makes a tool OK: a look beside the sandbox
-//! and what its start brings ([`crate::workers::tools`]) say no more than that one isn't there.
+//! machine has another PowerShell 7 or Python. Only that check makes a tool OK: a look beside the
+//! sandbox and what its start brings ([`crate::workers::tools`]) say no more than that one isn't
+//! there.
 //! It tells its boss in its load, with its machine's readings (without them, of PowerShell 7
 //! alone), and by the same report refuses Copilot's tasks whose model gets a shell
 //! ([`Inner::shell_refusal`]).
@@ -13,12 +14,12 @@ use std::time::Duration;
 use iroh::EndpointId;
 
 use super::{Agent, Inner, TOOLCHAIN_POLL};
-use crate::llm::policy::tools::{POWERSHELL, TOOLS, no_powershell};
+use crate::llm::policy::tools::{POWERSHELL, PYTHON, TOOLS, no_powershell};
 use crate::protocol::ToolReport;
 use crate::tool_check::ToolCheck;
 
 /// How long after a check that didn't find in the sandbox the PowerShell 7 the machine has, found
-/// no sandbox or got no answer, it is made again: what kept it from starting, such as a busy
+/// no sandbox or got no answer of it or of Python, it is made again: what kept it from starting, such as a busy
 /// machine, may have passed. It waits twice as long each time, up to the second.
 const CHECK_AGAIN: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(60 * 60)];
 
@@ -78,11 +79,15 @@ impl KnownTools {
 
     /// Whether the machine has a PowerShell 7 that the last check didn't find in the sandbox, or
     /// that check got no answer or found no sandbox, which an update of the Copilot CLI may bring.
+    /// Or whether it has a Python that gave that check no answer (#4894).
     fn in_doubt(&self) -> bool {
         let mut checked = self.checked.iter().flatten();
         let has = self.has(POWERSHELL.name);
         let doubt = |tool: &ToolReport| !tool.ok && (has || tool.no_sandbox || tool.no_answer);
-        checked.any(|tool| tool.name == POWERSHELL.name && doubt(tool))
+        checked.any(|tool| match &*tool.name {
+            name if name == POWERSHELL.name => doubt(tool),
+            name => name == PYTHON.name && tool.no_answer && self.has(name),
+        })
     }
 
     /// Takes in what a check found. One that got no answer of any tool doesn't say that the host
@@ -184,7 +189,7 @@ impl Inner {
     }
 
     /// Looks for the tools a model's shell needs beside the sandbox. Whether it has another
-    /// PowerShell 7 than at the last look, which only a check can say to start in it.
+    /// PowerShell 7 or Python than at the last look, which only a check can say to start in it.
     async fn look_for_shell_tools(&self) -> bool {
         let Some(probe) = &self.shell_tools else {
             return false;
@@ -493,6 +498,61 @@ pub(crate) mod tests {
         assert_eq!(tools.checks.load(Ordering::SeqCst), checks, "none was due");
         boss.shutdown().await;
         worker.shutdown().await;
+    }
+
+    /// Issue #4894: a check says whether a Python installed since starts in the sandbox, and that
+    /// again when another one takes its place in the same folder.
+    #[tokio::test]
+    async fn another_python_is_checked_in_the_sandbox_without_a_restart() {
+        use crate::llm::policy::tools::{PYTHON, look, tests::FakeMachine};
+
+        let machine = FakeMachine::new();
+        machine.install("Program Files/PowerShell/7", "pwsh.exe", "PowerShell 7.6.0");
+        machine.bring(&PYTHON);
+        let seven = powershell(Some("7.6.0"));
+        let has = |version| vec![seven.clone(), line("Python", version)];
+        let tools = FakeTools::new(has(Some("3.13.18")), Vec::new());
+        let search = machine.search(true);
+        let (boss, worker) = connected(tools.clone(), Arc::new(move || look(&search))).await;
+        told(&boss, &worker, &has(Some("3.13.18"))).await;
+
+        tools.are(has(None), Vec::new());
+        let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        worker.inner.find_shell_tools().await;
+        told(&boss, &worker, &has(None)).await;
+
+        tools.are(has(Some("3.13.1")), Vec::new());
+        let program = std::fs::File::options();
+        let program = program.clone().write(true).open(own.join("python.exe"));
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        program.unwrap().set_modified(later).unwrap();
+        worker.inner.find_shell_tools().await;
+        told(&boss, &worker, &has(Some("3.13.1"))).await;
+        boss.shutdown().await;
+        worker.shutdown().await;
+    }
+
+    /// Issue #4894: a busy machine may have been why. One that failed stays so until it changes.
+    #[test]
+    fn a_python_that_gave_a_check_no_answer_is_checked_again_later() {
+        let seven = powershell(Some("7.7.1"));
+        let no_answer = ToolReport {
+            no_answer: true,
+            ..line("Python", None)
+        };
+        let in_doubt = |python: ToolReport, found: Option<&str>| {
+            let known = KnownTools {
+                checked: Some(vec![seven.clone(), python]),
+                found: Some(vec![seven.clone(), line("Python", found)]),
+                ..KnownTools::default()
+            };
+            known.in_doubt()
+        };
+        let own = Some("3.13.1");
+        assert!(in_doubt(no_answer.clone(), own));
+        assert!(!in_doubt(no_answer, None), "the machine has none");
+        assert!(!in_doubt(line("Python", None), own));
+        assert!(!in_doubt(line("Python", own), own));
     }
 
     #[test]

@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::agent::Agent;
@@ -35,7 +36,8 @@ pub fn spawn(agent: Agent, profile: Profile) {
         if machine.tools().next().is_none() {
             return;
         }
-        serve(&machine, &profile, BRING_AGAIN, |tool| {
+        let not_started = own_not_started();
+        serve(&machine, &profile, BRING_AGAIN, not_started, |tool| {
             agent.note_brought(tool)
         })
         .await;
@@ -43,16 +45,16 @@ pub fn spawn(agent: Agent, profile: Profile) {
 }
 
 /// [`keep`], now and each time one of the machine's own tools turns out not to start in the
-/// sandbox, so that Proofkin's copy has to take its place.
+/// sandbox, as `not_started` says, so that Proofkin's copy has to take its place.
 async fn serve(
     machine: &Arc<Machine>,
     profile: &Profile,
     waits: [Duration; 2],
+    mut not_started: watch::Receiver<u64>,
     tell: impl Fn(ToolReport),
 ) {
-    let mut not_started = own_not_started();
     loop {
-        keep(machine, profile, waits, &tell).await;
+        keep(machine, profile, waits, &mut not_started, &tell).await;
         if not_started.changed().await.is_err() {
             return;
         }
@@ -60,14 +62,15 @@ async fn serve(
 }
 
 /// Brings what `machine` lacks and removes the older copies, until neither is left to try again.
+/// What `not_started` says while it waits is seen to here, and isn't left for [`serve`].
 async fn keep(
     machine: &Arc<Machine>,
     profile: &Profile,
     [first, longest]: [Duration; 2],
+    not_started: &mut watch::Receiver<u64>,
     tell: impl Fn(ToolReport),
 ) {
     let start = Instant::now();
-    let mut not_started = own_not_started();
     // The tools still to bring: when each is tried, and how long it waits if that fails.
     // And whether it failed before.
     let mut due: Vec<_> = (machine.tools())
@@ -187,6 +190,7 @@ mod tests {
     use super::*;
     use crate::brought_tools::hold;
     use crate::brought_tools::missing::tests::Fixture;
+    use crate::brought_tools::tests::ok;
     use crate::llm::policy::tools::{NODE, POWERSHELL, PYTHON};
 
     /// A worker's profile.
@@ -295,9 +299,16 @@ mod tests {
             let worker = Worker::new();
             let machine = Arc::new(fixture.machine(true));
             let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
-            let serves = serve(&machine, &worker.profile, BRING_AGAIN, |tool| {
-                tell.send(tool).unwrap();
-            });
+            let not_started = own_not_started();
+            let serves = serve(
+                &machine,
+                &worker.profile,
+                BRING_AGAIN,
+                not_started,
+                |tool| {
+                    tell.send(tool).unwrap();
+                },
+            );
             let replaced = async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 assert!(told.try_recv().is_err(), "the machine's own serves");
@@ -316,6 +327,51 @@ mod tests {
         }
     }
 
+    /// Issue #4894: each pass downloads a tool again whose failure only a restart may help.
+    #[tokio::test]
+    async fn a_rejection_during_the_wait_for_an_older_copy_has_the_tools_looked_at_only_once() {
+        let fixture = Fixture::new(false).await;
+        fixture.server.answer("/node.zip", ok(b"another archive"));
+        let old = fixture.fake.bring_version(&POWERSHELL, "7.0.0");
+        let tools = old.parent().unwrap().parent().unwrap();
+        let in_use = hold("powershell", "7.0.0", tools).unwrap().unwrap();
+        let worker = Worker::new();
+        let machine = Arc::new(fixture.machine(true));
+        let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let (reject, not_started) = watch::channel(0);
+        let serves = serve(
+            &machine,
+            &worker.profile,
+            BRING_AGAIN,
+            not_started,
+            |tool| {
+                tell.send(tool).unwrap();
+            },
+        );
+        let a_moment = || tokio::time::sleep(Duration::from_millis(500));
+        let rejected = async {
+            let mut node_failed = async || while told.recv().await.unwrap().failed.is_none() {};
+            node_failed().await;
+            a_moment().await;
+            reject.send_modify(|count| *count += 1);
+            node_failed().await;
+            a_moment().await;
+            assert_eq!(fixture.server.asked(), 3, "Node.js twice");
+            drop(in_use);
+            tokio::time::pause();
+            tokio::time::advance(REMOVE_AGAIN).await;
+            tokio::time::resume();
+            a_moment().await;
+            assert!(!old.exists(), "the wait is over");
+            a_moment().await;
+            assert_eq!(fixture.server.asked(), 3);
+        };
+        tokio::select! {
+            () = serves => unreachable!("it goes on while the worker runs"),
+            done = tokio::time::timeout(Duration::from_secs(2 * 60 * 60), rejected) => done.unwrap(),
+        }
+    }
+
     /// A running worker tries a download that failed again, and has the tool once one works.
     #[tokio::test]
     async fn a_failed_download_is_tried_again_while_the_worker_runs_until_it_works() {
@@ -330,7 +386,14 @@ mod tests {
             told.borrow_mut().push(tool);
         };
         let waits = [Duration::from_millis(1); 2];
-        keep(&machine, &worker.profile, waits, tell).await;
+        keep(
+            &machine,
+            &worker.profile,
+            waits,
+            &mut own_not_started(),
+            tell,
+        )
+        .await;
         let told = told.into_inner();
         let node: Vec<_> = told.iter().filter(|tool| tool.name == NODE.name).collect();
         let [starts, failed, again, there] = node[..] else {
@@ -358,7 +421,14 @@ mod tests {
             told.borrow_mut().push(tool);
         };
         let waits = [Duration::from_millis(1); 2];
-        keep(&machine, &worker.profile, waits, tell).await;
+        keep(
+            &machine,
+            &worker.profile,
+            waits,
+            &mut own_not_started(),
+            tell,
+        )
+        .await;
         let mut told = told.into_inner();
         told.retain(|tool| tool.name == NODE.name);
         let [starts, failed, there] = &told[..] else {
@@ -389,7 +459,8 @@ mod tests {
             told.borrow_mut().push(tool);
         };
         let waits = [Duration::from_secs(60 * 60), Duration::from_millis(1)];
-        let kept = keep(&machine, &worker.profile, waits, tell);
+        let mut not_started = own_not_started();
+        let kept = keep(&machine, &worker.profile, waits, &mut not_started, tell);
         let in_time = tokio::time::timeout(Duration::from_secs(60), kept).await;
         in_time.expect("it waits the longest wait, here the shorter one");
         let mut told = told.into_inner();
@@ -415,7 +486,14 @@ mod tests {
             }
         };
         let waits = [Duration::from_millis(1); 2];
-        keep(&machine, &worker.profile, waits, tell).await;
+        keep(
+            &machine,
+            &worker.profile,
+            waits,
+            &mut own_not_started(),
+            tell,
+        )
+        .await;
         assert_eq!(fixture.server.asked(), 2);
     }
 

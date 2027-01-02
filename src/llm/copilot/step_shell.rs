@@ -13,11 +13,12 @@ use copilot_sdk::session::Session;
 use serde_json::{Value, json};
 
 use super::{
-    AccessPolicy, SandboxSupport, client_options, command_output, exit_code, said_shell,
-    sandbox_config, saving_outputs_in, session_options, shell_env, shell_temp, start_client,
-    task_workspace,
+    AccessPolicy, SandboxSupport, client_options, command_output, exit_code, granted_folders,
+    said_shell, sandbox_config, saving_outputs_in, session_options, shell_env, shell_temp,
+    start_client, task_workspace,
 };
 use crate::brought_tools::InUse;
+use crate::llm::policy::tools::FoundTool;
 use crate::llm::policy::{BuildTools, RustToolchain, home_secret_paths};
 use crate::llm::{Access, LlmTask, Provider};
 
@@ -48,6 +49,8 @@ pub(crate) struct StepShell {
     session: Session,
     client: Client,
     limit: Duration,
+    /// The Python its sandbox may run, whose folder its `PATH` has before any other's.
+    python: Option<FoundTool>,
     /// Last but for the copies it uses, so that it goes when nothing runs in it anymore.
     _scratch: Scratch,
     /// Keeps the copies Proofkin brought from being removed while it uses them.
@@ -79,13 +82,14 @@ impl std::fmt::Display for NoSandbox {
 impl std::error::Error for NoSandbox {}
 
 impl StepShell {
-    /// Starts one. The error is [`NoSandbox`] where the host has no sandbox: a step gets no
+    /// Starts one, with the newest Python that no check found not to start: this one may be to find
+    /// out. The error is [`NoSandbox`] where the host has no sandbox: a step gets no
     /// shell there.
     pub(crate) async fn open() -> Result<Self> {
         let started = crate::awake::timeout(START_LIMIT, async {
             let scratch = Scratch::new()?;
             let mut env = vec![("COPILOT_HOME".to_owned(), scratch.home().into_os_string())];
-            let (tools, held) = BuildTools::held(BuildTools::from_env).await?;
+            let (tools, held) = BuildTools::held(BuildTools::to_check).await?;
             let path = std::env::var_os("PATH");
             env.extend(shell_env(&tools, &RustToolchain::from_env(), path).await?);
             let started = start_client(|program| client_options(program, &env, None)).await?;
@@ -108,6 +112,7 @@ impl StepShell {
                 session,
                 client,
                 limit: RUN_LIMIT,
+                python: tools.granted_python(&granted_folders(tools)).cloned(),
                 _scratch: scratch,
                 _held: Vec::new(),
             }),
@@ -156,6 +161,11 @@ impl StepShell {
             .await
             .context("getting the Copilot session's tools")?;
         Ok(session)
+    }
+
+    /// The Python it was granted, if any: no other one answers for what it has.
+    pub(crate) fn python(&self) -> Option<&FoundTool> {
+        self.python.as_ref()
     }
 
     /// Runs `command`, and stops it when it takes longer than the limit.
@@ -376,6 +386,30 @@ mod tests {
         assert!(work.is_dir());
         shell.close().await;
         assert!(!folder.exists(), "its folder goes with it");
+    }
+
+    /// Issue #4894: what a check finds is said of this one.
+    #[tokio::test]
+    async fn a_shell_names_the_python_its_sandbox_was_granted_and_none_it_wasnt() {
+        use crate::llm::policy::tools::tests::FakeMachine;
+        let machine = FakeMachine::new();
+        let granted = machine.install("Program Files/Python313", "python.exe", "");
+        let secret = home_secret_paths().remove(0);
+        for (folder, is_granted) in [(granted, true), (secret, false)] {
+            let python = FoundTool {
+                folder,
+                version: [3, 13, 1],
+                brought: false,
+            };
+            let tools = BuildTools {
+                python: Some(python.clone()),
+                ..BuildTools::default()
+            };
+            let (client, _) = fake_cli(true, |_| None);
+            let scratch = Scratch::new().unwrap();
+            let shell = StepShell::on(client, scratch, &tools).await.unwrap();
+            assert_eq!(shell.python(), is_granted.then_some(&python));
+        }
     }
 
     #[tokio::test]

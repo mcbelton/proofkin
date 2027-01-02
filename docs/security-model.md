@@ -1323,12 +1323,17 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
 - **Python for the shell, read and run only** (Copilot on Windows, issue #4894): the newest Python
   3.11 or later installed for all users, in a folder of `%ProgramFiles%` named `Python3…`, that
   starts in the sandbox, else Proofkin's own copy (above). An install for one user, the Microsoft
-  Store's shortcut and a link to either never count. The sandbox may read and run, never write, that
-  Python's own folder and the one that holds only the scripts that make `python3` run it
-  (`tools\python3\…` beside the program), on the terms above; both come after PowerShell's and a
-  brought Node.js's on `PATH`. A command may name that `python.exe` by its full path, and no other
-  file in its folder. What runs outside the sandbox, the MCP servers and the checks a model runs
-  through `run_check`, is given the machine's own `PATH`, without that Python first.
+  Store's shortcut and a link to either never count, nor does a link to any folder but another
+  `Python3…` one, as it may hold more than Python. One whose folder has a home folder's credential
+  store at its top doesn't count either; deeper ones aren't looked for. A Python installed while the agent runs is used
+  once a check saw it start, when another one did before. The sandbox may read and run, never write,
+  that Python's own folder and the one that holds only the `python3` made for it
+  (`tools\python3\…` beside the program, or in `%LOCALAPPDATA%\proofkin` where that can't be
+  written to), on the terms above; both come after PowerShell's and a brought Node.js's on `PATH`.
+  Proofkin makes no `python3` where a link leads elsewhere. A command may name that `python.exe` by
+  its full path, and no other file in its folder. The shell has no `PYTHONHOME`. What runs outside
+  the sandbox, the MCP servers and the checks a model runs through `run_check`, is given the
+  machine's own `PATH`, without that Python first, and its `PYTHONHOME`.
 - **A developer prompt's MSVC environment** (Copilot on Windows, issue #1524): in the
   sandbox, rustc and the `cc` crate in build scripts can't search for Visual Studio (its
   setup API, `vswhere` and the registry fail there), so a model's builds still stopped at
@@ -1406,7 +1411,9 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   model, and asks each tool in the table for its version there. It prints a line for each:
   `OK` with the version (and the size of a copy Proofkin brought), or `MISS` with the reason
   and the one command that helps. A tool is `OK` only when the CLI says its command ran in the
-  sandbox. One that doesn't answer in 60 seconds is stopped and is `MISS`. On Windows a missing
+  sandbox. One that doesn't answer in 60 seconds is stopped and is `MISS`. Python is asked by the
+  full path of the one that the shell was granted, and `python` and `python3` must both run that
+  one. On Windows a missing
   PowerShell 7 or Git counts against **Ready.**; Node.js, Python and the Rust tools don't, as only their
   own work needs them. Elsewhere none does. A worker does the same check when it starts, and again
   when its tools change, and tells the result, never a folder of the machine, to the bosses that

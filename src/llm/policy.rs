@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) use shell_places::sets_temp;
 use shell_places::{Places, Wildcards};
-use tools::{FoundTool, NODE, POWERSHELL, PYTHON, Search};
+use tools::{FoundTool, NODE, POWERSHELL, PYTHON, Search, Tool};
 
 /// Why a shell command that names the home folder is refused, and one that names a URL.
 const HOME_REFUSAL: &str = "shell commands may not reference the home folder: name files in the \
@@ -801,7 +801,8 @@ pub struct BuildTools {
     pub node: Option<FoundTool>,
     /// The Python the shell runs, as [`PYTHON`] finds it.
     pub python: Option<FoundTool>,
-    /// The folder of the `python3` that runs it, where it has none ([`tools::python3_for`]).
+    /// The folder with the `python3` that runs it, where it has none of its own
+    /// ([`tools::python3_for`]).
     pub python3: Option<PathBuf>,
 }
 
@@ -816,6 +817,12 @@ impl BuildTools {
     /// there read system folders anyway.
     pub fn from_env() -> Self {
         Self::locate(Self::linker_here(), Some(&Search::here()))
+    }
+
+    /// As [`Self::from_env`], with the Python to use if it starts in the sandbox, for a check
+    /// that finds out.
+    pub(super) fn to_check() -> Self {
+        Self::locate_with(Self::linker_here(), Some(&Search::here()), Tool::search)
     }
 
     fn linker_here() -> Option<FoundLinker> {
@@ -846,16 +853,26 @@ impl BuildTools {
     /// `Windows Kits`): the variables hold the rest of the machine's too. Each kept folder is
     /// an existing one at an absolute path in Unicode, which a sandbox policy can name.
     pub fn locate(found: Option<FoundLinker>, search: Option<&Search>) -> Self {
+        Self::locate_with(found, search, Tool::proven)
+    }
+
+    /// [`Self::locate`], with the Python that `python` picks.
+    fn locate_with(
+        found: Option<FoundLinker>,
+        search: Option<&Search>,
+        python: fn(&Tool, &Search) -> Option<FoundTool>,
+    ) -> Self {
         let search = search.filter(|search| search.windows);
         let mut tools = Self {
             powershell: search.and_then(|search| POWERSHELL.search(search)),
             node: search.and_then(|search| NODE.search(search)),
-            python: search.and_then(|search| PYTHON.search(search)),
+            python: search.and_then(|search| python(&PYTHON, search)),
             ..Self::default()
         };
-        let folder = search.and_then(|search| search.tools.as_deref());
-        if let Some((python, folder)) = tools.python.as_ref().zip(folder) {
-            tools.python3 = tools::python3_for(python, folder).unwrap_or_else(|error| {
+        if let Some((python, search)) = tools.python.as_ref().zip(search) {
+            let places = [&search.tools, &search.user_tools].into_iter().flatten();
+            let places: Vec<&Path> = places.map(PathBuf::as_path).collect();
+            tools.python3 = tools::python3_for(python, &places).unwrap_or_else(|error| {
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     eprintln!(
@@ -925,42 +942,52 @@ impl BuildTools {
     }
 
     /// The folders the shell's `PATH` starts with, in the table's order: PowerShell 7's, then
-    /// that of a Node.js Proofkin brought, then Python's and its `python3`'s. Only those among
-    /// `granted`, what the sandbox may read and run ([`RustToolchain::readable_with`]).
+    /// that of a Node.js Proofkin brought, then that of the `python3` made for Python, whose own
+    /// folder may have a `python3` that is another program, and Python's. Only those among
+    /// `granted`, what the sandbox may read and run ([`RustToolchain::readable_with`]), and a
+    /// `python3` only with the Python it runs.
     pub(super) fn first_on_path(&self, granted: &[PathBuf]) -> Vec<PathBuf> {
-        tools::TOOLS
-            .iter()
-            .filter_map(|tool| (tool.first_on_path)(self))
-            .map(|found| &found.folder)
-            .chain(&self.python3)
-            .filter(|folder| granted.contains(folder))
-            .cloned()
-            .collect()
+        let python = self.granted_python(granted);
+        let python3 = self.python3.as_ref();
+        let python3 = python3.filter(|folder| python.is_some() && granted.contains(folder));
+        let mut folders = Vec::new();
+        for tool in tools::TOOLS {
+            if tool.name == PYTHON.name {
+                folders.extend(python3.map(|folder| folder.join(tools::PYTHON3_ON_PATH)));
+            }
+            let found = (tool.first_on_path)(self).map(|found| &found.folder);
+            folders.extend(found.filter(|folder| granted.contains(folder)).cloned());
+        }
+        folders
     }
 
-    /// The program of the Python the shell has, if its folder is among `granted`, what the
-    /// sandbox may read and run: the one a command may name by its full path.
+    /// The Python the shell has, if its folder is among `granted`, what the sandbox may read and
+    /// run.
+    pub(super) fn granted_python(&self, granted: &[PathBuf]) -> Option<&FoundTool> {
+        let python = self.python.as_ref();
+        python.filter(|python| granted.contains(&python.folder))
+    }
+
+    /// The program of [`Self::granted_python`]: the one a command may name by its full path.
     pub(super) fn python_program(&self, granted: &[PathBuf]) -> Option<PathBuf> {
-        let python = self.python.as_ref()?;
-        let program = python.folder.join("python.exe");
-        granted.contains(&python.folder).then_some(program)
+        let python = self.granted_python(granted)?;
+        Some(python.folder.join("python.exe"))
     }
 
-    /// Whether `python` runs in the shell: one is there, its folder is among `granted`, and no
-    /// check found that it doesn't start in the sandbox.
+    /// Whether `python` runs in the shell: one is still there, its folder is among `granted`, and
+    /// no check found that it doesn't start in the sandbox, or hangs there.
     pub(super) fn runs_python(&self, granted: &[PathBuf]) -> bool {
-        let starts = self
-            .python
-            .as_ref()
-            .is_some_and(|found| PYTHON.starts(found));
-        starts && self.python_program(granted).is_some()
+        let there = self.python_program(granted).is_some_and(|it| it.is_file());
+        let python = self.granted_python(granted);
+        there && python.is_some_and(|found| PYTHON.starts(found) && !PYTHON.hung(found))
     }
 
-    /// The folders of the PowerShell 7, Node.js and Python the shell has.
+    /// The folders of the PowerShell 7, Node.js and Python the shell has, and that with the
+    /// `python3` made for it.
     pub(super) fn shell_folders(&self) -> Vec<PathBuf> {
         let found = [&self.powershell, &self.node, &self.python];
-        let found = found.into_iter().flatten();
-        found.map(|tool| tool.folder.clone()).collect()
+        let found = found.into_iter().flatten().map(|tool| &tool.folder);
+        found.chain(&self.python3).cloned().collect()
     }
 
     /// [`Self::shell_folders`] of this machine now.
@@ -1414,7 +1441,7 @@ impl Workspace {
     /// This workspace, whose shell commands may name `program` by its path, as they may those of
     /// [`Self::with_programs`], but nothing else in its folder (#4894). Left out if it can't be
     /// resolved.
-    pub(super) fn with_program(mut self, program: Option<&Path>) -> Self {
+    pub(crate) fn with_program(mut self, program: Option<&Path>) -> Self {
         self.program = program.and_then(|program| std::fs::canonicalize(program).ok());
         self
     }

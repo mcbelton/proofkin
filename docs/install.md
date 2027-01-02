@@ -282,9 +282,9 @@ administrator rights:
   PowerShell (an install from the Microsoft Store or for one user won't do), or
   [nodejs.org](https://nodejs.org) for Node.js, or Python 3.11 or later installed for all users
   ([python.org](https://www.python.org/downloads/windows/), the installer's "Install for all
-  users" option) for Python. A running agent finds a new PowerShell 7 within
-  a minute, and a new Python at its next Copilot run; restart it after installing Node.js, as it
-  keeps the `PATH` it started with.
+  users" option) for Python. A running agent finds a new PowerShell 7 or Python within
+  a minute, and uses a new Python once it started in the sandbox; restart it after installing
+  Node.js, as it keeps the `PATH` it started with.
 - **To turn it off:** `proofkin setup --no-tools` for that command, and **Settings › This agent ›
   Tools for models' shell** for the agent's starts
   ([`bring_tools`](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)). A digital
@@ -309,20 +309,28 @@ A model's shell has both `python` and `python3`. Proofkin picks, in this order:
 
 An install for one user (`%LOCALAPPDATA%`) and the Microsoft Store's shortcut in `WindowsApps`
 never count: the sandbox may not start them, and `python` on `PATH` may find that shortcut first.
-The shell's `PATH` puts the chosen Python before it.
+The shell's `PATH` puts the chosen Python before it. A Python that hangs in two checks in a row,
+where other tools answer, comes after the others for an hour, and is then tried again.
+
+Python for Windows has no `python3`, so Proofkin makes one in `tools\python3` beside the program,
+or in `%LOCALAPPDATA%\proofkin\tools\python3` where it can't write there. It is the launcher that
+Python's own `venv` module puts in a virtual environment, or two small scripts for a Python without
+that module. A `python3.exe` beside the chosen Python is used only if it is the same program.
 
 - **What it is for:** the standard library only, such as running a script the model wrote to a
   file. There is no `pip install`, as the sandbox has no network. Proofkin doesn't set up
   project packages or virtual environments.
-- **The sandbox:** may read and run the chosen Python's own folder, and that of the scripts that
-  make `python3` run it, never write them, and never a folder that is or holds a credential store.
+- **The sandbox:** may read and run the chosen Python's own folder, and that of the `python3` made
+  for it, never write them, and never a folder that is or holds a credential store.
   The command check lets that program through by its full path, and no other file in its folder.
 - **Your own Python stays** where it was on the `PATH` of what runs outside the sandbox: your MCP
-  servers and the checks, also those a model runs while it works.
+  servers and the checks, also those a model runs while it works. They keep your `PYTHONHOME` too.
+  The model's shell doesn't get it, as the chosen Python wouldn't start with another one's library.
 - **What doctor says:** `proofkin doctor` and a worker's **Details** on the Peers page list Python
-  with the other tools. A Python in a user's folders shows as `MISS`, or as replaced by Proofkin's
-  copy, never as OK.
-- **When there is none** (no download yet, or it failed), the model is told once, at the start:
+  with the other tools. It is OK only when both `python` and `python3` run the chosen one. A Python
+  in a user's folders shows as `MISS`, or as replaced by Proofkin's copy, never as OK.
+- **When there is none** (no download yet, or it failed), or the chosen one hangs, doesn't start or
+  is gone, the model is told once, at the start:
   *Python can't run in your shell here; use Node.js*.
 
 **Licenses.** CPython is under the [Python Software Foundation License Version

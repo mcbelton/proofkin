@@ -6,12 +6,14 @@
 //! are read through the table.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::ffi::{OsStr, OsString};
+use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
@@ -373,9 +375,21 @@ pub struct FoundTool {
     pub brought: bool,
 }
 
-/// The machine's own programs, and Proofkin's copies, that a check found not to start in the
-/// sandbox, each with when it last changed: another one in its place may start.
-static NOT_STARTED: Mutex<Vec<(PathBuf, Option<SystemTime>)>> = Mutex::new(Vec::new());
+/// What a check in the sandbox last saw of a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    Started,
+    NotStarted,
+    /// It didn't answer, at this time, while other tools did.
+    Hung(Instant),
+}
+
+/// How long a program that hung comes after the others: a busy machine may have been why.
+const HANG_COUNTS: Duration = Duration::from_secs(60 * 60);
+
+/// What checks saw of the machine's own programs, and of Proofkin's copies, each with when it
+/// last changed: of another one in its place they say nothing. One line for each program.
+static STARTS: Mutex<Vec<(Changed, Start)>> = Mutex::new(Vec::new());
 
 /// Counts the machine's own programs that [`Tool::note_start`] found not to start.
 static OWN_NOT_STARTED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
@@ -386,78 +400,165 @@ pub(crate) fn own_not_started() -> watch::Receiver<u64> {
     OWN_NOT_STARTED.subscribe()
 }
 
-fn with_change(program: PathBuf) -> (PathBuf, Option<SystemTime>) {
+/// A program, with when it last changed.
+type Changed = (PathBuf, Option<SystemTime>);
+
+fn with_change(program: PathBuf) -> Changed {
     let changed = std::fs::metadata(&program).and_then(|meta| meta.modified());
     (program, changed.ok())
 }
 
-/// The folder of the `python3` that runs `python` in a model's shell, in Proofkin's `tools`
-/// folder: Python for Windows has only a `python.exe`, and the next `python3` on `PATH` is the
-/// Microsoft Store's shortcut. None when `python` has its own. PowerShell takes the `.ps1`, which
-/// passes on arguments of several lines and lists (`a,b`) too (but no bare `--`, which PowerShell
-/// keeps from a script), and other programs the `.cmd`. The folder's name goes by what the scripts
-/// say, so that one that a running shell uses never changes.
-pub(super) fn python3_for(python: &FoundTool, tools: &Path) -> std::io::Result<Option<PathBuf>> {
-    let program = python.folder.join("python.exe");
-    if python.folder.join("python3.exe").is_file() {
+/// The folder in [`python3_for`]'s that has the `python3`, which goes on `PATH`.
+pub(super) const PYTHON3_ON_PATH: &str = "Scripts";
+
+/// The folder with the `python3` that runs `python` in a model's shell, in the first of `places`
+/// that takes it: Python for Windows has only a `python.exe`, and the next `python3` on `PATH` is
+/// the Microsoft Store's shortcut. None when `python` has its own, the same program.
+pub(super) fn python3_for(
+    python: &FoundTool,
+    places: &[&Path],
+) -> std::io::Result<Option<PathBuf>> {
+    let own = |name| python.folder.join(name);
+    if same_program(&own("python3.exe"), &own("python.exe")) {
         return Ok(None);
     }
+    let mut failed = None;
+    for tools in places {
+        match python3_in(python, tools) {
+            Ok(folder) => return Ok(Some(folder)),
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    failed.map_or(Ok(None), Err)
+}
+
+/// Whether `one` and `other` are one file, or two with the same in them.
+fn same_program(one: &Path, other: &Path) -> bool {
+    let real = |program: &Path| std::fs::canonicalize(program).ok();
+    let size = |program: &Path| std::fs::metadata(program).ok().map(|meta| meta.len());
+    let (Some(one), Some(other)) = (real(one), real(other)) else {
+        return false;
+    };
+    let same =
+        || std::fs::read(&one).is_ok_and(|one| std::fs::read(&other).is_ok_and(|o| o == one));
+    one == other || (size(&one) == size(&other) && same())
+}
+
+/// A file for a folder of [`python3_for`]: whether it goes in [`PYTHON3_ON_PATH`] or beside that,
+/// its name, and what it holds.
+type Python3File = (bool, &'static str, Vec<u8>);
+
+/// [`python3_for`]'s folder in `tools`, made if it isn't there. Its name goes by what its files
+/// hold, so that one that a running shell uses never changes.
+fn python3_in(python: &FoundTool, tools: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(tools)?;
+    let files = match venv_launcher(python) {
+        Some(files) => files,
+        None => python3_scripts(python, tools)?,
+    };
+    let mut said = Vec::new();
+    for (_, name, holds) in &files {
+        said.extend_from_slice(format!("{name} {}\n", holds.len()).as_bytes());
+        said.extend_from_slice(holds);
+    }
+    let key = &crate::evidence::sha256_hex(&said)[..16];
+    // One at a time, so that nothing is made where a link leads.
+    let real_folder = |folder: PathBuf| {
+        let made = std::fs::create_dir(&folder);
+        match std::fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.is_dir() => Ok(folder),
+            Ok(_) => {
+                let text = format!("{} is a link or a file", folder.display());
+                Err(std::io::Error::new(ErrorKind::AlreadyExists, text))
+            }
+            Err(error) => Err(made.err().unwrap_or(error)),
+        }
+    };
+    let folder = real_folder(real_folder(tools.join("python3"))?.join(key))?;
+    let on_path = real_folder(folder.join(PYTHON3_ON_PATH))?;
+    for (is_on_path, name, holds) in files {
+        let within = if is_on_path { &on_path } else { &folder };
+        put_file(within, name, &holds)?;
+    }
+    let real = without_verbatim(std::fs::canonicalize(&folder)?);
+    if !nameable_folder(&real) {
+        let text = format!("a sandbox can't name {}", real.display());
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, text));
+    }
+    Ok(real)
+}
+
+/// Has the file `name` in `folder` hold `holds`, and be no link.
+fn put_file(folder: &Path, name: &str, holds: &[u8]) -> std::io::Result<()> {
+    let file = folder.join(name);
+    let there = || {
+        std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file())
+            && std::fs::read(&file).is_ok_and(|there| there == holds)
+    };
+    if there() {
+        return Ok(());
+    }
+    // Another agent of this machine may write it too.
+    let new = folder.join(format!(".new-{}", uuid::Uuid::new_v4()));
+    let written = std::fs::write(&new, holds).and_then(|()| std::fs::rename(&new, &file));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&new);
+        if !there() {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The `python3` of a virtual environment of `python`, which its own `venv` module makes of the
+/// same two files: a signed program that passes every argument on as it is, and a file that names
+/// `python`'s folder, in UTF-8. None when `python` came without that module.
+fn venv_launcher(python: &FoundTool) -> Option<Vec<Python3File>> {
+    let programs = python.folder.join("Lib/venv/scripts/nt");
+    // Python 3.13 gave it a name of its own.
+    let launcher = ["venvlauncher.exe", "python.exe"]
+        .iter()
+        .find_map(|name| std::fs::read(programs.join(name)).ok())?;
+    let home = python.folder.to_str()?;
+    let says = format!("home = {home}\r\ninclude-system-site-packages = true\r\n");
+    Some(vec![
+        (false, "pyvenv.cfg", says.into_bytes()),
+        (true, "python3.exe", launcher),
+    ])
+}
+
+/// The `python3` of a `python` without [`venv_launcher`], in `tools`: scripts. PowerShell takes
+/// the `.ps1`, which passes on arguments of several lines and lists (`a,b`) too (but no bare
+/// `--`, which PowerShell keeps from a script), and other programs the `.cmd`.
+fn python3_scripts(python: &FoundTool, tools: &Path) -> std::io::Result<Vec<Python3File>> {
+    let program = python.folder.join("python.exe");
+    let copies = without_verbatim(std::fs::canonicalize(tools)?).join("python");
+    let in_tools = python.folder.parent() == Some(&*copies);
     // What both scripts hold as it is.
     let plain = |c: char| c.is_ascii_alphanumeric() || " .:/\\-_()~".contains(c);
     let text = program.to_string_lossy().into_owned();
     let (in_cmd, in_ps1) = if text.chars().all(plain) {
         (text.clone(), text.clone())
-    } else if let (true, Some(version)) = (python.brought, python.folder.file_name()) {
+    } else if let (true, Some(version)) = (in_tools, python.folder.file_name()) {
         // Proofkin's copy, in the folder of a user named Zoë, say, is named from the scripts' own,
         // for which cmd takes the current one when a script's name is in quotes.
-        let inside = format!("..\\..\\python\\{}\\python.exe", version.display());
+        let inside = format!("..\\..\\..\\python\\{}\\python.exe", version.display());
         (format!("%~dp0{inside}"), format!("$PSScriptRoot\\{inside}"))
     } else {
         let text = format!("{text} can't be named in a script");
         return Err(std::io::Error::new(ErrorKind::InvalidInput, text));
     };
-    let scripts = [
-        ("python3.cmd", format!("@\"{in_cmd}\" %*\r\n")),
-        (
-            "python3.ps1",
-            format!(
-                "$a = foreach ($b in $args) {{ \
-                 if ($b -is [array]) {{ $b -join ',' }} else {{ $b }} }}\r\n\
-                 if ($MyInvocation.ExpectingInput) {{ $input | & \"{in_ps1}\" $a }} \
-                 else {{ & \"{in_ps1}\" $a }}\r\nexit $LASTEXITCODE\r\n"
-            ),
-        ),
-    ];
-    let said = scripts.each_ref().map(|(_, text)| text.as_str()).concat();
-    let key = &crate::evidence::sha256_hex(said.as_bytes())[..16];
-    let folder = tools.join("python3").join(key);
-    std::fs::create_dir_all(&folder)?;
-    let is_folder = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
-    if ![tools.join("python3"), folder.clone()]
-        .iter()
-        .all(|f| is_folder(f))
-    {
-        let text = format!("{} is a link", folder.display());
-        return Err(std::io::Error::new(ErrorKind::AlreadyExists, text));
-    }
-    for (name, text) in scripts {
-        let script = folder.join(name);
-        let there = || std::fs::read_to_string(&script).is_ok_and(|there| there == text);
-        if there() {
-            continue;
-        }
-        // Another agent of this machine may write it too.
-        let new = folder.join(format!(".new-{}", uuid::Uuid::new_v4()));
-        let written = std::fs::write(&new, &text).and_then(|()| std::fs::rename(&new, &script));
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&new);
-            if !there() {
-                return Err(error);
-            }
-        }
-    }
-    let real = without_verbatim(std::fs::canonicalize(&folder)?);
-    Ok(nameable_folder(&real).then_some(real))
+    let cmd = format!("@\"{in_cmd}\" %*\r\n");
+    let ps1 = format!(
+        "$a = foreach ($b in $args) {{ \
+         if ($b -is [array]) {{ $b -join ',' }} else {{ $b }} }}\r\n\
+         if ($MyInvocation.ExpectingInput) {{ $input | & \"{in_ps1}\" $a }} \
+         else {{ & \"{in_ps1}\" $a }}\r\nexit $LASTEXITCODE\r\n"
+    );
+    Ok(vec![
+        (true, "python3.cmd", cmd.into_bytes()),
+        (true, "python3.ps1", ps1.into_bytes()),
+    ])
 }
 
 /// What a Windows worker lacks when its report says so ([`no_powershell`]), after its name.
@@ -518,22 +619,33 @@ pub(crate) fn powershell_only(reports: Vec<ToolReport>) -> Option<Vec<ToolReport
 }
 
 /// Whether `search` finds the PowerShell 7 a model's shell on Windows needs, beside the sandbox:
-/// without one there is none in it either. It says nothing elsewhere.
+/// without one there is none in it either. With the Python to use there, if there is one, so that
+/// another one in its place is seen. It says nothing elsewhere.
 pub fn look(search: &Search) -> Option<Vec<ToolReport>> {
     if !search.windows {
         return None;
     }
-    let found = POWERSHELL.search(search);
-    let numbers = |tool: &FoundTool| tool.version.map(|number| number.to_string()).join(".");
-    Some(vec![ToolReport {
-        name: POWERSHELL.name.to_owned(),
-        ok: found.is_some(),
-        version: found.as_ref().map(numbers),
-        brought: found.as_ref().is_some_and(|tool| tool.brought),
-        why: found.is_none().then(|| "not found".to_owned()),
-        help: found.is_none().then(|| POWERSHELL.help.to_owned()),
+    let line = |tool: &Tool, found: &FoundTool| ToolReport {
+        name: tool.name.to_owned(),
+        ok: true,
+        version: Some(found.version.map(|number| number.to_string()).join(".")),
+        brought: found.brought,
         ..ToolReport::default()
-    }])
+    };
+    let powershell = match POWERSHELL.search(search) {
+        Some(found) => line(&POWERSHELL, &found),
+        None => ToolReport {
+            name: POWERSHELL.name.to_owned(),
+            why: Some("not found".to_owned()),
+            help: Some(POWERSHELL.help.to_owned()),
+            ..ToolReport::default()
+        },
+    };
+    let python = PYTHON.search(search).map(|found| ToolReport {
+        program: PYTHON.identity(&found),
+        ..line(&PYTHON, &found)
+    });
+    Some([powershell].into_iter().chain(python).collect())
 }
 
 /// Where to search for tools.
@@ -545,6 +657,8 @@ pub struct Search<'a> {
     pub path: Option<OsString>,
     /// Where Proofkin's copies are ([`tools_folder`]).
     pub tools: Option<PathBuf>,
+    /// Where the `python3` of a model's shell goes when that folder can't be written to.
+    pub user_tools: Option<PathBuf>,
     /// What a program says of its version, if it answers.
     pub version: &'a (dyn Fn(&Path) -> Option<String> + Sync),
     /// The program a version manager's script `node.cmd` really runs, if it says.
@@ -559,6 +673,8 @@ impl Search<'static> {
             program_files: std::env::var_os("ProgramFiles").map(PathBuf::from),
             path: std::env::var_os("PATH"),
             tools: tools_folder(),
+            user_tools: std::env::var_os("LOCALAPPDATA")
+                .map(|local| PathBuf::from(local).join("proofkin").join("tools")),
             version: &installed_version,
             behind: &node_behind,
         }
@@ -570,19 +686,21 @@ pub fn tools_folder() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("tools"))
 }
 
-/// A program that may do, and its own folder, links followed.
+/// A program that may do, the file it is, and that one's folder, links followed.
 struct Candidate {
     program: PathBuf,
+    real: PathBuf,
     folder: PathBuf,
 }
 
 impl Candidate {
     fn new(program: PathBuf) -> Option<Self> {
         let real = without_verbatim(std::fs::canonicalize(&program).ok()?);
-        let folder = real.parent()?;
-        (folder.parent().is_some() && nameable_folder(folder)).then(|| Self {
-            folder: folder.to_path_buf(),
+        let folder = real.parent()?.to_path_buf();
+        (folder.parent().is_some() && nameable_folder(&folder)).then_some(Self {
             program,
+            real,
+            folder,
         })
     }
 }
@@ -591,11 +709,25 @@ impl Tool {
     /// The tool to use: the machine's, else, on Windows, Proofkin's copy. Of those installed for
     /// all users that is the newest that will do and that no check found not to start in the
     /// sandbox ([`Self::note_start`]); the one on `PATH` is what a command runs, so it
-    /// is used whatever its version. None for the tools [`RustToolchain`] and
-    /// [`super::FoundLinker`] find.
+    /// is used whatever its version. One that hung in a check ([`Self::note_hung`]) comes after
+    /// Proofkin's copy. None for the tools [`RustToolchain`] and [`super::FoundLinker`] find.
     pub fn search(&self, search: &Search) -> Option<FoundTool> {
+        self.in_order(search).into_iter().next()
+    }
+
+    /// The tool a model's shell gets: as [`Self::search`], but one that no check saw yet doesn't
+    /// take the place of one that started in the sandbox. Before any check it is the same one.
+    pub(super) fn proven(&self, search: &Search) -> Option<FoundTool> {
+        let mut found = self.in_order(search);
+        let started = |found: &FoundTool| self.start_of(found) == Some(Start::Started);
+        let first = found.iter().position(started).unwrap_or(0);
+        (first < found.len()).then(|| found.swap_remove(first))
+    }
+
+    /// Each one that will do, in the order to use them.
+    fn in_order(&self, search: &Search) -> Vec<FoundTool> {
         if self.windows_only && !search.windows {
-            return None;
+            return Vec::new();
         }
         let candidates = match self.found_by {
             FoundBy::ProgramFiles {
@@ -622,10 +754,10 @@ impl Tool {
                 })
                 .into_iter()
                 .collect(),
-            FoundBy::RustHomes | FoundBy::Msvc => return None,
+            FoundBy::RustHomes | FoundBy::Msvc => return Vec::new(),
         };
         let any = matches!(self.found_by, FoundBy::Path(_));
-        candidates
+        let mut found: Vec<_> = candidates
             .into_iter()
             .filter_map(|found| {
                 let said = (search.version)(&found.program)?;
@@ -638,8 +770,15 @@ impl Tool {
                 };
                 (any || (will_do && self.starts(&found))).then_some(found)
             })
-            .max_by_key(|found| found.version)
-            .or_else(|| self.brought_copy(search))
+            .collect();
+        found.sort_by_key(|found| std::cmp::Reverse(found.version));
+        found.extend(self.brought_copy(search));
+        found.sort_by_key(|found| match self.start_of(found) {
+            Some(Start::Started) | None => 0,
+            Some(Start::Hung(_)) => 1,
+            Some(Start::NotStarted) => 2,
+        });
+        found
     }
 
     /// The program of `found`.
@@ -651,32 +790,63 @@ impl Tool {
         Some(found.folder.join(program))
     }
 
+    /// Which program `found` is, and when it changed, as a number that says neither.
+    fn identity(&self, found: &FoundTool) -> Option<u64> {
+        let mut hasher = DefaultHasher::new();
+        with_change(self.program_of(found)?).hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    /// What the last check in the sandbox saw of `found`, if that still counts.
+    fn start_of(&self, found: &FoundTool) -> Option<Start> {
+        let program = with_change(self.program_of(found)?);
+        let starts = STARTS.lock().unwrap();
+        let (_, start) = starts.iter().find(|(known, _)| *known == program)?;
+        Some(*start).filter(|start| match start {
+            Start::Hung(at) => at.elapsed() < HANG_COUNTS,
+            Start::Started | Start::NotStarted => true,
+        })
+    }
+
     /// Whether no check in the sandbox found that `found` doesn't start there.
     pub(crate) fn starts(&self, found: &FoundTool) -> bool {
-        let not_started = NOT_STARTED.lock().unwrap();
-        not_started.is_empty()
-            || self
-                .program_of(found)
-                .is_none_or(|program| !not_started.contains(&with_change(program)))
+        self.start_of(found) != Some(Start::NotStarted)
+    }
+
+    /// Whether `found` hung in the last check in the sandbox ([`Self::note_hung`]).
+    pub(crate) fn hung(&self, found: &FoundTool) -> bool {
+        matches!(self.start_of(found), Some(Start::Hung(_)))
     }
 
     /// Keeps whether a check in the sandbox found that `found` `starts` there.
     pub(crate) fn note_start(&self, found: &FoundTool, starts: bool) {
-        let Some(program) = self.program_of(found) else {
-            return;
+        let start = if starts {
+            Start::Started
+        } else {
+            Start::NotStarted
         };
-        let new = {
-            let mut not_started = NOT_STARTED.lock().unwrap();
-            let known = not_started.iter().any(|(path, _)| *path == program);
-            not_started.retain(|(path, _)| *path != program);
-            if !starts {
-                not_started.push(with_change(program));
-            }
-            !starts && !known
-        };
-        if new && !found.brought {
+        if self.note(found, start) && !starts && !found.brought {
             OWN_NOT_STARTED.send_modify(|count| *count += 1);
         }
+    }
+
+    /// Keeps that `found` gave no answer in the sandbox where other tools did: others come before
+    /// it for [`HANG_COUNTS`].
+    pub(crate) fn note_hung(&self, found: &FoundTool) {
+        self.note(found, Start::Hung(Instant::now()));
+    }
+
+    /// Keeps `start` for `found` as it is now. Returns whether that is new.
+    fn note(&self, found: &FoundTool, start: Start) -> bool {
+        let Some(program) = self.program_of(found) else {
+            return false;
+        };
+        let line = (with_change(program), start);
+        let mut starts = STARTS.lock().unwrap();
+        let known = starts.contains(&line);
+        starts.retain(|((path, _), _)| *path != line.0.0);
+        starts.push(line);
+        !known
     }
 
     pub fn will_do(&self, version: Version) -> bool {
@@ -745,26 +915,43 @@ fn brought_version(brought: &Brought, version: &str, tools: &Path) -> Option<Fou
 
 /// Each release of a tool installed for all users: `program` in a folder of `folder` in
 /// `program_files` whose name starts with `named`. Not a preview, nor a link that leads out of
-/// Program Files, to all of it or to a Microsoft Store install.
+/// Program Files, to all of it, to a Microsoft Store install or to a program of another name. With
+/// `named`, a link has to lead to another such folder: others may hold more than the tool. Nor
+/// then one with a credential store at its top ([`has_credentials`]).
 fn for_all_users(program_files: &Path, folder: &str, named: &str, program: &str) -> Vec<Candidate> {
-    let Ok(root) = std::fs::canonicalize(program_files).map(without_verbatim) else {
+    let real = |path: &Path| std::fs::canonicalize(path).map(without_verbatim);
+    let installs = program_files.join(folder);
+    let (Ok(root), Ok(real_installs)) = (real(program_files), real(&installs)) else {
         return Vec::new();
     };
-    std::fs::read_dir(program_files.join(folder))
+    let fits = |name: &OsStr| {
+        let name = name.to_string_lossy().to_lowercase();
+        name.starts_with(named) && !name.contains("preview")
+    };
+    std::fs::read_dir(installs)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            name.starts_with(named) && !name.contains("preview")
-        })
+        .filter(|entry| fits(&entry.file_name()))
         .filter_map(|entry| Candidate::new(entry.path().join(program)))
         .filter(|found| {
+            let is_install = || {
+                found.folder.parent() == Some(&*real_installs)
+                    && found.folder.file_name().is_some_and(fits)
+            };
             is_within(&found.folder, &root)
                 && !is_within(&root, &found.folder)
                 && !in_folder_named(&found.folder, |name| name == "windowsapps")
+                && (named.is_empty() || (is_install() && !has_credentials(&found.folder)))
+                && real(&found.folder.join(program)).is_ok_and(|named| named == found.real)
         })
         .collect()
+}
+
+/// Whether `folder` has one of a home folder's credential stores at its top, or a link there.
+fn has_credentials(folder: &Path) -> bool {
+    let there = |name: &&str| std::fs::symlink_metadata(folder.join(name)).is_ok();
+    super::HOME_SECRETS.iter().any(there)
 }
 
 /// The first program on `path` with one of `names`, the earlier name first in a folder. Not one
@@ -951,6 +1138,7 @@ pub(crate) mod tests {
                 program_files: Some(self.folder("Program Files")),
                 path: Some(std::env::join_paths(&self.path).unwrap()),
                 tools: Some(root.join("proofkin").join("tools")),
+                user_tools: Some(root.join("local").join("tools")),
                 version: &|program| std::fs::read_to_string(program).ok(),
                 behind: &node_behind,
             }
@@ -1164,12 +1352,35 @@ pub(crate) mod tests {
         crate::llm::policy::tests::link_dir(&store, &installs.join("8"));
         assert_eq!(machine.found(&POWERSHELL), None);
 
-        // Nor one to all of Program Files, which would be granted whole.
+        // Nor one to all of Program Files, or to what programs share there: granted whole.
         let all = machine.folder("Program Files");
-        for (number, to) in [&user, &store, &all].into_iter().enumerate() {
+        let shared = machine.install("Program Files/Common Files", "app.exe", "");
+        for (number, to) in [&user, &store, &all, &shared].into_iter().enumerate() {
             std::fs::write(to.join("python.exe"), "Python 3.13.1").unwrap();
             let link = all.join(format!("Python3{number}"));
             crate::llm::policy::tests::link_dir(to, &link);
+        }
+        assert_eq!(machine.found(&PYTHON), None);
+    }
+
+    /// Issue #4894: the folder of the file it leads to may have another `python.exe`, or none.
+    #[test]
+    fn a_python_exe_that_links_to_another_program_isnt_the_one_that_said_its_version() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as link_file;
+
+        let machine = FakeMachine::new();
+        let other = machine.install("Program Files/Python310", "python.exe", "Python 3.10.1");
+        std::fs::write(other.join("newer.exe"), "Python 3.13.1").unwrap();
+        let folder = machine.install("Program Files/Python313", "notes", "");
+        if let Err(error) = link_file(other.join("newer.exe"), folder.join("python.exe")) {
+            if cfg!(unix) {
+                panic!("{error}");
+            }
+            eprintln!("skipped: this user may not link to a file: {error}");
+            return;
         }
         assert_eq!(machine.found(&PYTHON), None);
     }
@@ -1252,6 +1463,57 @@ pub(crate) mod tests {
         assert_eq!(machine.found(&PYTHON), Some((newer, [3, 13, 1], false)));
     }
 
+    /// Issue #4894: each time, or Proofkin would bring no copy for the second one.
+    #[test]
+    fn a_python_that_fails_again_after_its_file_changed_is_news_again() {
+        let machine = FakeMachine::new();
+        let folder = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let found = PYTHON.search(&machine.search(true)).unwrap();
+        let change = |minutes: u64| {
+            let program = std::fs::File::options();
+            let program = program.clone().write(true).open(folder.join("python.exe"));
+            let at = SystemTime::UNIX_EPOCH + Duration::from_secs(minutes * 60);
+            program.unwrap().set_modified(at).unwrap();
+        };
+        // The third is the first one's file again.
+        for minutes in [1, 2, 1] {
+            change(minutes);
+            assert!(PYTHON.starts(&found), "nothing is known of it");
+            assert!(PYTHON.note(&found, Start::NotStarted));
+            assert!(!PYTHON.note(&found, Start::NotStarted), "said once");
+        }
+        assert!(PYTHON.note(&found, Start::Started));
+        let mut told = own_not_started();
+        told.borrow_and_update();
+        PYTHON.note_start(&found, false);
+        assert!(told.has_changed().unwrap());
+    }
+
+    /// Issue #4894: a run gets one that is known to start, and a check the one to find out of.
+    #[test]
+    fn a_new_python_takes_the_place_of_one_that_started_only_once_it_did_too() {
+        let machine = FakeMachine::new();
+        let copy = machine.bring(&PYTHON);
+        let search = machine.search(true);
+        let used = || {
+            (
+                located(&machine).python.unwrap(),
+                PYTHON.search(&search).unwrap(),
+            )
+        };
+        let (first, _) = used();
+        assert_eq!(first.folder, copy);
+        PYTHON.note_start(&first, true);
+
+        let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let (runs, checks) = used();
+        assert_eq!((runs, &checks.folder), (first.clone(), &own));
+        PYTHON.note_start(&checks, true);
+        assert_eq!(used(), (checks.clone(), checks.clone()));
+        PYTHON.note_start(&checks, false);
+        assert_eq!(used(), (first.clone(), first));
+    }
+
     /// Issue #4894.
     #[test]
     fn proofkins_python_is_one_fixed_build_for_each_architecture() {
@@ -1290,8 +1552,10 @@ pub(crate) mod tests {
             let tools = located(&machine);
             let python3 = tools.python3.clone().unwrap();
             let granted = tools.readable(&[]);
-            assert_eq!(granted, [folder.clone(), python3]);
-            assert_eq!(tools.first_on_path(&granted), granted);
+            assert_eq!(granted, [folder.clone(), python3.clone()]);
+            assert_eq!(tools.shell_folders(), granted);
+            let first = [python3.join("Scripts"), folder.clone()];
+            assert_eq!(tools.first_on_path(&granted), first);
             let program = folder.join("python.exe");
             assert_eq!(tools.python_program(&granted), Some(program));
             assert!(tools.runs_python(&granted));
@@ -1304,14 +1568,42 @@ pub(crate) mod tests {
                     let runs = left.contains(&folder);
                     assert_eq!(tools.python_program(&left).is_some(), runs, "{secret:?}");
                     assert_eq!(tools.runs_python(&left), runs, "{secret:?}");
+                    let first = tools.first_on_path(&left);
+                    assert_eq!(!first.is_empty(), runs, "{secret:?}");
                 }
             }
 
-            // The model is told of one that is there but doesn't start.
-            PYTHON.note_start(tools.python.as_ref().unwrap(), false);
+            // The model is told of one that is there but hangs or doesn't start, and of one that
+            // is gone, of which no check says anything.
+            let python = tools.python.as_ref().unwrap();
+            PYTHON.note_hung(python);
             assert!(!tools.runs_python(&granted));
+            PYTHON.note_start(python, false);
+            assert!(!tools.runs_python(&granted));
+            std::fs::remove_file(folder.join("python.exe")).unwrap();
+            assert!(PYTHON.starts(python) && !tools.runs_python(&granted));
         }
         assert!(!BuildTools::default().runs_python(&[]), "none");
+    }
+
+    /// Issue #4894: the sandbox would read it with the rest of that folder.
+    #[test]
+    fn a_python_whose_folder_has_a_credential_store_gives_way_to_the_next() {
+        use crate::llm::policy::{HOME_SECRETS, tests::link_dir};
+        let machine = FakeMachine::new();
+        let older = machine.install("Program Files/Python312", "python.exe", "Python 3.12.1");
+        let folder = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let elsewhere = machine.install("elsewhere", "notes", "");
+        let used = || located(&machine).python.unwrap().folder;
+        for name in HOME_SECRETS {
+            assert_eq!(used(), folder);
+            let store = folder.join(name);
+            std::fs::create_dir_all(&store).unwrap();
+            assert_eq!(used(), older, "{name}");
+            std::fs::remove_dir(&store).unwrap();
+        }
+        link_dir(&elsewhere, &folder.join(HOME_SECRETS[0]));
+        assert_eq!(used(), older);
     }
 
     /// Issue #4894: by its own path or one through a link, but not what a link beside it leads to.
@@ -1352,6 +1644,111 @@ pub(crate) mod tests {
             let named = workspace.check_command(&format!("{name} scripts/a.py"));
             assert_eq!(named, None);
         }
+    }
+
+    /// Issue #4894: an alias to a user's Python, say, or to one of another version.
+    #[test]
+    fn a_python3_beside_python_counts_only_if_it_is_the_same_program() {
+        let machine = FakeMachine::new();
+        let folder = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let beside = folder.join("python3.exe");
+        std::fs::write(&beside, "Python 3.13.1").unwrap();
+        let tools = located(&machine);
+        assert_eq!(tools.python3, None);
+        let first = tools.first_on_path(&tools.readable(&[]));
+        assert_eq!(first, std::slice::from_ref(&folder));
+
+        std::fs::write(&beside, "Python 3.12.1").unwrap();
+        let tools = located(&machine);
+        let made = tools.python3.clone().unwrap().join("Scripts");
+        assert!(made.join("python3.ps1").is_file());
+        let first = tools.first_on_path(&tools.readable(&[]));
+        assert_eq!(first, [made, folder], "ahead of the other one");
+    }
+
+    /// Issue #4894: whatever its folder is named, and with no script that a machine's policy may
+    /// refuse.
+    #[test]
+    fn python3_is_the_launcher_that_the_pythons_own_venv_module_has() {
+        let machine = FakeMachine::new();
+        let at = "Program Files/Python313_日本語";
+        let folder = machine.install(at, "python.exe", "Python 3.13.1");
+        let launchers = format!("{at}/Lib/venv/scripts/nt");
+        let mut made = Vec::new();
+        for (name, holds) in [("python.exe", "3.12's"), ("venvlauncher.exe", "3.13's")] {
+            machine.install(&launchers, name, holds);
+            let python3 = located(&machine).python3.unwrap();
+            let on_path: Vec<_> = std::fs::read_dir(python3.join("Scripts"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(on_path, ["python3.exe"]);
+            let launcher = python3.join("Scripts/python3.exe");
+            assert_eq!(std::fs::read_to_string(launcher).unwrap(), holds);
+            let says = std::fs::read_to_string(python3.join("pyvenv.cfg")).unwrap();
+            let home = format!("home = {}", folder.display());
+            assert_eq!(says.lines().next(), Some(&*home));
+            made.push(python3);
+        }
+        // A running shell may use the first.
+        assert!(made[0] != made[1] && made[0].is_dir(), "{made:?}");
+    }
+
+    /// Issue #4894: as beside a program that all users share. Nothing is made where a link leads.
+    #[test]
+    fn python3_is_made_in_the_users_folder_where_it_cant_be_beside_the_program() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = FakeMachine::new();
+        machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let elsewhere = machine.install("elsewhere", "theirs", "");
+        let beside = machine.install("proofkin/tools", "python3", "a file");
+        let users = machine.install("local/tools", "notes", "");
+        let made = located(&machine).python3.unwrap();
+        assert_eq!(made.parent(), Some(&*users.join("python3")));
+
+        std::fs::remove_file(beside.join("python3")).unwrap();
+        link_dir(&elsewhere, &beside.join("python3"));
+        assert_eq!(located(&machine).python3, Some(made));
+        std::fs::remove_dir_all(users.join("python3")).unwrap();
+        link_dir(&elsewhere, &users.join("python3"));
+        assert_eq!(located(&machine).python3, None);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    }
+
+    /// Issue #4894: with a real Python, the first on `PATH`. Without one it is skipped.
+    #[cfg(windows)]
+    #[test]
+    fn python3_passes_every_argument_on_as_it_is_to_the_real_python() {
+        let says = "import sys; print(ascii(sys.argv[1:]), ascii(sys.base_prefix))";
+        let ask = ["-c", "import sys; print(sys.base_prefix)"];
+        let base = answer(Path::new("python.exe"), &ask, VERSION_LIMIT);
+        let python = base.map(|base| FoundTool {
+            folder: PathBuf::from(base.trim()),
+            version: [3, 13, 0],
+            brought: false,
+        });
+        let Some(python) = python.filter(|python| venv_launcher(python).is_some()) else {
+            eprintln!("skipped: no Python with its venv module is on PATH here");
+            return;
+        };
+        let machine = FakeMachine::new();
+        let tools = machine.root.path().join("Zoë O'Brien");
+        let python3 = python3_in(&python, &tools).unwrap();
+        let out = std::process::Command::new(python3.join("Scripts").join("python3.exe"))
+            .args(["-c", says, "--", "a,b", "c  d", "\"e\"\n%f%", ""])
+            .env_remove("PYTHONHOME")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let passed = r#"['--', 'a,b', 'c  d', '"e"\n%f%', ''] "#;
+        let base = said
+            .strip_prefix(passed)
+            .unwrap_or_else(|| panic!("{out:?}"));
+        let folder = python.folder.display().to_string().replace('\\', "\\\\");
+        assert!(
+            base.trim().trim_matches('\'').eq_ignore_ascii_case(&folder),
+            "{base}"
+        );
     }
 
     /// Issue #4894: in the shell that the Copilot CLI starts, ahead of the Store's shortcuts, with

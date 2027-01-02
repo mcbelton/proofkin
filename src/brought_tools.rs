@@ -694,6 +694,7 @@ fn unpack(archive: &[u8], tool: &Tool, root: &Path, limits: Limits) -> Brought<(
         let text = format!("{} can't be unpacked: {what}", tool.archive);
         BringError::new(Reason::BadArchive, text)
     };
+    let is_tar = tool.archive.ends_with(".tar.gz");
     let mut left = limits.bytes;
     let mut files = 0;
     // Unpacks one entry, and returns how many bytes a file had.
@@ -710,6 +711,9 @@ fn unpack(archive: &[u8], tool: &Tool, root: &Path, limits: Limits) -> Brought<(
             None => Some(path.as_path()),
             Some(folder) => path.strip_prefix(folder).ok(),
         };
+        if inside.is_none() && !is_tar {
+            return Ok(0);
+        }
         let target = root.join(inside.unwrap_or(Path::new("")));
         let failed = |error: io::Error| match error.kind() {
             ErrorKind::InvalidData
@@ -738,7 +742,7 @@ fn unpack(archive: &[u8], tool: &Tool, root: &Path, limits: Limits) -> Brought<(
             .ok_or_else(|| bad(format!("it unpacks to more than {} bytes", limits.bytes)))?;
         Ok(written)
     };
-    if tool.archive.ends_with(".tar.gz") {
+    if is_tar {
         untar(archive, limits.entries, bad, &mut put)?;
     } else {
         let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|e| bad(e.to_string()))?;
@@ -794,6 +798,9 @@ fn untar(
             _ => Kind::Other,
         };
         let size = entry.size();
+        if kind == Kind::Folder && size != 0 {
+            return Err(bad(format!("{name:?} is a folder with content of its own")));
+        }
         // The limit on what is unpacked bounds a file.
         allowed.set(u64::MAX);
         if put(&name, kind, &mut entry)? != size && kind == Kind::File {
@@ -1372,6 +1379,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// It isn't unpacked, so it counts for no limit on that.
+    #[test]
+    fn what_a_zip_has_outside_the_tools_folder_is_skipped_once_its_name_is_checked() {
+        let unpacked = |beside: &str| {
+            let large = "more than the limit";
+            let files = [
+                ("docs/all.txt", large),
+                (beside, "x"),
+                ("bin/t.exe", "tool"),
+            ];
+            let archive = zip_of(&files);
+            let root = tempfile::tempdir().unwrap();
+            let tool = Tool {
+                folder: Some("bin"),
+                ..tool("1.0.0", String::new(), &archive)
+            };
+            let limits = Limits {
+                entries: 3,
+                bytes: 4,
+            };
+            unpack(&archive, &tool, root.path(), limits)?;
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+            Ok::<_, BringError>(read(root.path(), "t.exe"))
+        };
+        assert_eq!(unpacked("notes.txt").unwrap(), "tool");
+        let error = unpacked("../evil").unwrap_err().to_string();
+        assert!(error.contains("would leave its folder"), "{error}");
+    }
+
     /// An entry as a tar holds it, whatever its name: [`tar::Builder`] refuses an unsafe one.
     fn tar_entry(kind: tar::EntryType, name: &str, link: &str, content: &[u8]) -> Vec<u8> {
         let mut header = tar::Header::new_gnu();
@@ -1559,6 +1595,19 @@ pub(crate) mod tests {
                 let error = refused(&archive, limits);
                 assert!(error.contains(what), "{error}");
             }
+        }
+        // What a folder's entry holds would be read past, and count for no limit.
+        for (kind, name) in [
+            (tar::EntryType::Directory, "python/lib/"),
+            (tar::EntryType::Regular, "python/lib/"),
+            (tar::EntryType::Directory, "other"),
+        ] {
+            let folder = tar_entry(kind, name, "", &[b'x'; 32 * 1024]);
+            let error = refused(
+                &tar_gz(&[tar_file("python/a", "abc"), folder]),
+                limits(2, 3),
+            );
+            assert!(error.contains("is a folder with content"), "{error}");
         }
         // A long name, and what follows the end, are held in memory.
         let long = vec![b'a'; TAR_HEADERS as usize + 1];
