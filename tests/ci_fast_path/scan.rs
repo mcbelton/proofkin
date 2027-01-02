@@ -258,6 +258,12 @@ impl Source {
         parts
     }
 
+    /// Whether a Rust function takes `self`, so that `value.name()` can be a call of it.
+    fn takes_self(&self, function: &Function) -> bool {
+        let first = self.parts(function.params, true).into_iter().next();
+        first.is_some_and(|(start, end)| (start..end).any(|at| self.is(at, "self")))
+    }
+
     /// After the `<...>` that starts at `at`.
     fn after_types(&self, at: usize) -> usize {
         let (mut at, mut depth) = (at, 0);
@@ -630,9 +636,11 @@ impl<'a> Repository<'a> {
             let module = module.rsplit('/').next().unwrap().to_owned();
             repository.modules.entry(module).or_default().push(at);
             for (name, functions) in &file.functions {
-                for (of, _) in functions.iter().filter(|(of, _)| !of.is_empty()) {
+                for (of, function) in functions.iter().filter(|(of, _)| !of.is_empty()) {
                     repository.types.entry(of).or_default().insert(at);
-                    repository.methods.entry(name).or_default().insert(at);
+                    if file.takes_self(function) {
+                        repository.methods.entry(name).or_default().insert(at);
+                    }
                 }
             }
         }
@@ -2084,8 +2092,11 @@ impl<'a> Scan<'a> {
                 let mut given = vec![values.clone()];
                 given.extend(args.iter().cloned());
                 let mut found = Values::new();
-                let functions = self.repository.files[of].functions[name].iter();
-                for (_, function) in functions.filter(|(of, _)| !of.is_empty()) {
+                let source = self.source(of);
+                let methods = source.functions[name]
+                    .iter()
+                    .filter(|(of, function)| !of.is_empty() && source.takes_self(function));
+                for (_, function) in methods {
                     found.append(&mut self.call(*function, &given));
                 }
                 return found;

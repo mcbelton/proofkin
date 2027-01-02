@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "PYTHON-SEARCH-4894",
+      "area": "sandbox",
+      "claim": "On Windows, a model's shell gets the machine's newest Python 3.11 or later that is installed for all users in a Python3… folder of Program Files and that no check found not to start in the sandbox, else Proofkin's own copy, one fixed build for each architecture. What PATH finds, the Microsoft Store's shortcut or a user's own, never counts, nor does a preview, or a link in Program Files to either, to all of it or to a folder that other programs share. Where no Python starts in the shell, the model is told so once, at its start. Off Windows nothing changes (issue #4894).",
+      "tests": [
+        "lib::llm::policy::tools::python_is_the_machines_newest_for_all_users_from_3_11_on_else_proofkins_copy",
+        "lib::llm::policy::tools::a_python_that_didnt_start_in_the_sandbox_is_skipped_until_its_file_changes",
+        "lib::llm::policy::tools::a_link_in_program_files_doesnt_make_an_install_one_for_all_users",
+        "lib::llm::policy::tools::proofkins_python_is_one_fixed_build_for_each_architecture",
+        "lib::llm::copilot::a_task_whose_windows_shell_has_no_python_is_told_so_once_and_no_other_is"
+      ]
+    },
+    {
+      "id": "PYTHON-GRANTS-4894",
+      "area": "sandbox",
+      "claim": "The sandbox may read and run, never write, that Python's own folder and the folder of the `python3` made for it, and neither where it is, holds or lies in a credential store. A command may name that python.exe by its full path, also through a link, but no other file in its folder nor what a link there leads to. `python` and `python3` both run it, ahead of the Store's shortcuts. An MCP server, or a check the model runs, which run outside the sandbox, are given the machine's own PATH, without that Python first, and its PYTHONHOME, which the shell doesn't get (issue #4894).",
+      "tests": [
+        "lib::llm::policy::tools::python_is_granted_by_its_own_folder_and_never_with_a_credential_store",
+        "lib::llm::copilot::the_shell_may_read_and_run_the_powershell_and_node_found_outside_every_denied_path",
+        "lib::llm::policy::tools::a_command_may_name_the_python_by_its_full_path_but_nothing_beside_it",
+        {"test": "lib::llm::policy::tools::python_and_python3_both_run_the_python_found_ahead_of_the_stores_shortcuts", "os": "windows"},
+        "lib::llm::copilot::cli::mcp_servers_keep_the_machines_python_while_the_shell_gets_proofkins"
+      ]
+    },
+    {
+      "id": "PYTHON-BROUGHT-4894",
+      "area": "security",
+      "claim": "Proofkin downloads its Python only where no Python for all users will do, also when a check in the sandbox finds that while the worker runs. The tar.gz is unpacked only when its SHA-256 is the one this release names. An entry that could leave the folder, a link, a damaged archive, and one with too many entries or bytes, or too much beside its files, are refused and leave nothing behind (issue #4894).",
+      "tests": [
+        "lib::brought_tools::missing::python_is_brought_only_when_none_for_all_users_will_do",
+        "lib::workers::tools::a_python_that_wont_start_in_the_sandbox_is_replaced_while_the_worker_runs",
+        "lib::brought_tools::a_tar_gz_with_a_portable_python_is_installed_from_its_folder",
+        "lib::brought_tools::a_tar_gz_with_the_wrong_checksum_is_not_unpacked",
+        "lib::brought_tools::a_tar_gz_entry_that_could_leave_the_folder_is_refused",
+        "lib::brought_tools::a_damaged_tar_gz_is_refused",
+        "lib::brought_tools::a_tar_gz_over_a_limit_is_refused"
+      ]
+    },
+    {
+      "id": "PYTHON-CHECK-4894",
+      "area": "sandbox",
+      "claim": "Python has a line among the tools that doctor and a worker's report show. It is OK only when the Python the shell gets said its version in the sandbox: one for all users that doesn't start there gives way to the next, Proofkin's copy last, and a user's own that answers is MISS (issue #4894).",
+      "tests": [
+        "lib::tool_check::a_python_for_all_users_that_fails_in_the_sandbox_gives_way_to_proofkins_copy",
+        "lib::tool_check::a_python_that_answers_but_isnt_one_the_shell_gets_is_never_ok",
+        "lib::tool_check::doctor_has_a_line_a_tool_with_its_version_or_the_one_command_that_helps"
+      ]
+    }
+  ]
+}
