@@ -247,16 +247,73 @@ let stateRequest = 0;
 let stateRead = null;
 // The `seq` of the newest event the page heard on its stream.
 let heardSeq = null;
+
+/** The state read again as a collection event says it changed (#5173): only the state, when each
+ * notice since the last read named its parts; all that the page shows, as loadState, when one
+ * (an older boss's) didn't, or when a read of them failed. */
+async function rereadState() {
+  const named = rereadState.named === true;
+  rereadState.named = null;
+  return loadState({ named });
+}
+
+/** A notice that the state changed: whether it, and those before it not read yet, named their parts. */
+function stateNotice(msg) {
+  rereadState.named = Array.isArray(msg.parts) && rereadState.named !== false;
+}
+
+/** State `s` compared with what the page has: the `parts` that differ, its `tasks` with those
+ * that say the same as the same objects, and the `ids` of the tasks that came, changed or went. */
+function stateChanges(s) {
+  const fields = {
+    me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, ignored: s.ignored, projects: s.projects ?? [],
+    peerNames: s.peer_names ?? {}, approvals: s.approvals, builtinChecks: s.builtin_checks ?? [], releases: s.releases ?? [],
+    backlogNeedsYou: s.backlog_needs_you ?? [], lessonsNeedYou: s.lessons_need_you ?? [],
+    runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [], savedRuns: s.saved_runs ?? [],
+  };
+  const parts = new Set(Object.keys(fields).filter((part) => JSON.stringify(fields[part]) !== JSON.stringify(state[part])));
+  if (liveChanges(state.feed, s.feed, false)) parts.add("feed");
+  const was = new Map((state.tasks ?? []).map((t) => [t.id, t]));
+  const ids = [];
+  const tasks = (s.tasks ?? []).map((t) => {
+    const before = was.get(t.id);
+    was.delete(t.id);
+    if (before && JSON.stringify(before) === JSON.stringify(t)) return before;
+    ids.push(t.id);
+    return t;
+  });
+  return { parts, tasks, ids: [...ids, ...was.keys()] };
+}
+
+/** What a Tasks card says of its peers: the names shown, and their Rust versions when a CI fix
+ * hasn't run a check yet. */
+function peersOnCards() {
+  return JSON.stringify([state.peerNames ?? {}, (state.peers ?? []).filter((p) => p.rustc || p.rust_toolchains?.length)
+    .map((p) => [p.name, p.rustc, p.rust_toolchains?.map((f) => [f.share, f.rustc])])]);
+}
+
+/** What only some steps' cards say of the peers, squads and projects (taskCardSetting): their
+ * places in the peers' queues, the models refused and the projects' order. As it changes, Tasks
+ * looks for those cards, and draws only them again. */
+function peersOnSomeCards() {
+  return JSON.stringify([(state.peers ?? []).filter((p) => p.queue?.tasks?.length || p.model_warnings?.length)
+    .map((p) => [p.name, p.shown_as, p.queue, p.model_warnings]), state.squads ?? [], state.projects ?? []]);
+}
+
 /** Reads the page's state, then what each part shows, as one load (see currentLoad): each
- * endpoint is read once, however many parts ask for it (#3182). */
-async function loadState() {
+ * endpoint is read once, however many parts ask for it (#3182). Only the areas whose part of the
+ * state changed are drawn (#5173), Tasks by the ids that did. `named`, a notice that named its
+ * parts, reads the state alone: the other endpoints have events of their own. */
+async function loadState({ named = false } = {}) {
+  // Owed until a read ends with it: a named read may take the place of one of everything.
+  if (!named) loadState.full = true;
   const load = currentLoad() ?? beginLoad();
   const request = ++stateRequest;
   heldEvents ??= [];
   // Live events mutate the page's lists. Keep the versioned snapshot separate so
   // a delta always merges into the exact state its `since` names.
   const asked = readKept("/api/state", {
-    list: "tasks", order: (a, b) => a.id - b.id, cache: "no-store", reread: loadState, streamed: true,
+    list: "tasks", order: (a, b) => a.id - b.id, cache: "no-store", reread: rereadState, streamed: true,
   }).then(loadCopy);
   stateRead = asked.then((s) => (Number.isFinite(s?.seq) ? s.seq : null), () => null);
   const s = await asked.catch((err) => {
@@ -278,6 +335,14 @@ async function loadState() {
     // Paused, the feed's, the tasks' and the runs' new state waits for Resume, if it changed or
     // changes wait already: it is newer than those.
     const paused = live().paused;
+    const lost = live().lost;
+    const { parts, tasks: merged, ids } = stateChanges(s);
+    const changed = (...names) => first || names.some((name) => parts.has(name));
+    const onCards = peersOnCards();
+    const onSome = peersOnSomeCards();
+    const counts = JSON.stringify(state.inboxCounts);
+    const runLists = changed("runLinks", "autoResumes", "runSuperseded", "savedRuns");
+    const peersChanged = changed("peers", "trusted", "squads", "ignored", "projects", "peerNames", "builtinChecks");
     if (paused) {
       const waits = (part) => live().held.some((h) => h.part === part);
       const feed = liveChanges(state.feed, s.feed, false);
@@ -288,7 +353,8 @@ async function loadState() {
     Object.assign(state, {
       me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads,
       ...(paused ? {} : {
-        feed: s.feed, feedNext: s.feed_page?.next ?? null, tasks: s.tasks,
+        // The same news: the page keeps its own, with the earlier items it read.
+        ...(changed("feed") ? { feed: s.feed, feedNext: s.feed_page?.next ?? null } : {}), tasks: merged,
         runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
         savedRuns: s.saved_runs ?? [],
       }),
@@ -307,15 +373,39 @@ async function loadState() {
     });
     live().delayed = !!delayedRefresh;
     setLiveLost(false);
-    renderMe();
+    // The lost stream's pill says so until this draws it again.
+    if (changed("me") || lost) {
+      renderMe();
+      renderPlanDraftModels();
+    }
     if (delayedRefresh) showStreamDelayed();
-    renderPlanDraftModels();
-    requestRedraw("peers");
-    if (typeof renderProjects === "function") renderProjects();
-    if (typeof startRender === "function") startRender();
+    if (peersChanged) {
+      requestRedraw("peers");
+      // What else the peers' event draws again.
+      if (!first) {
+        renderMeAvatar();
+        renderSquads();
+        renderPlansDialog();
+        renderWorkers();
+        if (typeof developRenderProjects === "function") developRenderProjects();
+      }
+      if (typeof renderProjects === "function") renderProjects();
+    }
+    // Drawing the peers draws the composer's choices too.
+    if (!first && changed("me") && !peersChanged) renderTaskOptions();
+    if (changed("me", "peers", "trusted", "squads") && typeof startRender === "function") startRender();
     if (!paused) {
-      renderFeed();
-      requestRedraw("tasks");
+      if (changed("feed", "trusted", "ignored", "peerNames")) renderFeed();
+      // What any card may say changed, or only some tasks did.
+      if (runLists) requestRedraw("tasks");
+      else if (ids.length) requestRedraw("tasks", { rows: true, ids });
+    }
+    // Paused too, as the peers' event does.
+    if (peersOnCards() !== onCards) requestRedraw("tasks");
+    else if (peersOnSomeCards() !== onSome) requestRedraw("tasks", { rows: true });
+    if (!first && (changed("me") || peersChanged)) redrawChats();
+    if (changed("releases", "backlogNeedsYou", "lessonsNeedYou") || JSON.stringify(state.inboxCounts) !== counts) {
+      requestRedraw("needs-you");
     }
     // Keep the snapshot and event replay together. Only the first draw is
     // split across frames; each pane reads the latest state when it draws.
@@ -323,13 +413,21 @@ async function loadState() {
     else flushRedraws();
     // The Ask conversation's turns follow their tasks, paused or not.
     syncAskTurns(paused ? s.tasks : undefined);
-    renderApprovals();
+    if (changed("approvals")) keepTasksPlace(renderApprovals);
     if (!paused) {
       live().shown.add("feed");
       live().shown.add("tasks");
     }
     liveHeard();
     releaseHeldEvents(s.seq);
+    if (!loadState.full) {
+      if (changed("approvals") && typeof onFactoryApprovals === "function") onFactoryApprovals();
+      if (changed("approvals") && typeof onIdeasEvent === "function") onIdeasEvent();
+      // Paused, the cards' run lists are read on Resume.
+      if (runLists && !liveHold({ part: "runs", count: 0 })) await liveRuns();
+      return;
+    }
+    loadState.full = false;
     // A new state may or may not have new runs: they are read on Resume, not counted as waiting.
     const runs = paused ? (liveHold({ part: "runs", count: 0 }), null) : liveRuns();
     // The first view reads only what it shows (#3182): the Tasks pane's cards as they come into
@@ -819,6 +917,7 @@ function applyEvent(msg) {
       inboxCountsShown().seq = msg.seq;
       requestRedraw("needs-you");
     }
+    if (msg.collection === "state") stateNotice(msg);
     onCollectionEvent(msg);
     // While the Inbox's page is closed, Needs you reads what waits on you itself (#3523).
     if (msg.collection === "inbox" && typeof loadInboxAsked === "function") loadInboxAsked();
@@ -839,7 +938,7 @@ function applyEvent(msg) {
   else if (msg.type === "approvals") {
     const before = new Set((state.approvals ?? []).map((a) => a.id));
     state.approvals = msg.approvals;
-    renderApprovals();
+    keepTasksPlace(renderApprovals);
     if (typeof onFactoryApprovals === "function") onFactoryApprovals();
     if (typeof onIdeasEvent === "function") onIdeasEvent();
     const asked = msg.approvals.filter((a) => !before.has(a.id));
@@ -856,8 +955,11 @@ function applyEvent(msg) {
       approval.delegation_error = msg.reason;
       const warning = document.getElementById(`approval-review-error-${msg.id}`);
       if (warning) {
-        warning.textContent = delegationErrorText(msg.reason);
-        warning.hidden = !msg.reason;
+        // It is above Tasks.
+        keepTasksPlace(() => {
+          warning.textContent = delegationErrorText(msg.reason);
+          warning.hidden = !msg.reason;
+        });
       }
     }
   }
@@ -869,11 +971,8 @@ function applyEvent(msg) {
     redrawChats();
   }
   else if (msg.type === "peers") {
-    // Tasks name peers and use their Rust versions when a CI fix hasn't run a check yet.
-    const names = JSON.stringify(state.peerNames ?? {});
-    const rust = (peers) => JSON.stringify((peers ?? []).filter((p) => p.rustc || p.rust_toolchains?.length)
-      .map((p) => [p.name, p.rustc, p.rust_toolchains?.map((f) => [f.share, f.rustc])]));
-    const rustChanged = rust(state.peers) !== rust(msg.peers);
+    const onCards = peersOnCards();
+    const onSome = peersOnSomeCards();
     state.peers = msg.peers;
     state.trusted = msg.trusted;
     state.ignored = msg.ignored;
@@ -895,7 +994,8 @@ function applyEvent(msg) {
     if (typeof startRender === "function") startRender();
     // The Plans view, open, shows each peer's plan steps and free slots as they change (#1499).
     renderPlansDialog();
-    if (JSON.stringify(state.peerNames) !== names || rustChanged) requestRedraw("tasks");
+    if (peersOnCards() !== onCards) requestRedraw("tasks");
+    else if (peersOnSomeCards() !== onSome) requestRedraw("tasks", { rows: true });
   }
 }
 

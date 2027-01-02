@@ -11061,6 +11061,17 @@ fn a_kept_task_card_is_drawn_again_as_the_clock_it_shows_moves_on() {
     redraws_cases("task-cards");
 }
 
+/// Issue #5173: with 60 plans and a reader in the middle, a setting read again, a card above
+/// that comes, goes or grows, the reader's own card changing, and a sort leave the card in view
+/// at its height and the focus on its disclosure (else the card's heading, never the page), and
+/// replace no unchanged card, also as the whole list is drawn; what a card says of a peer's queue
+/// or refused model draws it alone; a card the find hides or a group that goes hands the focus on;
+/// at the pane's very top, what comes first shows, unless the focus or selected text is in a card.
+#[test]
+fn an_update_keeps_the_readers_place_in_tasks_and_makes_no_unchanged_card_again() {
+    redraws_cases("tasks-place");
+}
+
 /// Runs one section of the closed set of statuses' cases (tests/status_set.test.cjs, #2620) in
 /// node, which loads app.js's functions (tests/app-loader.cjs) and the plan graph's scripts, as
 /// the page does, on the small fake page of tests/fake-page.cjs.
@@ -33474,7 +33485,9 @@ fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
 /// to date with, or of a collection it doesn't keep, reads nothing, and events during a read
 /// make one more read, not one each. Every 5 minutes the health panel and the machine invites
 /// are read only while their card shows, GitHub, Tracker and Remote access are asked, the parts
-/// no collection event follows are read with If-None-Match, and a hidden tab reads nothing
+/// no collection event follows are read with If-None-Match, and a hidden tab reads nothing.
+/// A notice of the page's state (#5173), with the parts it names or an older boss's without,
+/// draws only what changed in it, Tasks by the ids that did
 /// (tests/live_collections.test.cjs, run in node).
 #[test]
 fn the_stand_ins_collections_update_on_their_events_with_since_and_304s_not_on_a_timer() {

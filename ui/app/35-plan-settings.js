@@ -265,6 +265,7 @@ function renderMergeFreezeSetting() {
 }
 
 async function loadMergeFreezeSetting() {
+  const shown = JSON.stringify(state.mergeFreeze ?? null);
   try {
     const { freeze } = await api("/api/plans/merge-freeze");
     if (!savingMergeFreeze) state.mergeFreeze = freeze ?? null;
@@ -273,9 +274,11 @@ async function loadMergeFreezeSetting() {
     settingReadMessage("#plan-merge-freeze-error", err.message);
   }
   whenSettingsReady(renderMergeFreezeSetting);
-  // The pull request steps' cards say every merge is held; paused, Tasks draws on Resume.
+  // The pull request steps' cards say every merge is held, and only they are drawn again once
+  // that changed (#5173); paused, Tasks draws on Resume.
+  if (JSON.stringify(state.mergeFreeze ?? null) === shown) return;
   if (!state.tasks.some((t) => t.pull_request && t.plan && !t.for_peer && !t.finished_ms)) return;
-  if (typeof liveHold !== "function" || !liveHold({ part: "tasks", count: 0 })) renderTasks();
+  if (typeof liveHold !== "function" || !liveHold({ part: "tasks", count: 0 })) renderTasks({ rows: true });
 }
 
 /** Holds every merge, or releases them after asking: the boss then merges each ready one. */

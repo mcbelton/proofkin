@@ -716,6 +716,8 @@ async function scheduleRevealCases() {
       enabled: true, running: true, last_status: "running", last_run_unix: NOW / 1000, live_plan_id: 20 }]);
     const button = $("#schedule-list").querySelectorAll("button").find((b) => b.textContent === "Show in Tasks");
     assert.ok(button);
+    // A browser's click gives the button the focus.
+    button.focus();
     await fire(button, "click");
   };
   open();

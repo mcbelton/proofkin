@@ -272,30 +272,12 @@ pub(super) fn kept(me: Weak<Shared>, dir: &std::path::Path, version: u64) -> Pag
         })?;
         let mut notice = None;
         if let Some(Ok(last)) = s.page_state.peek().value {
-            let previous = &last.now;
-            let mut before: BTreeMap<_, _> =
-                previous.tasks.iter().map(|(id, row)| (id, row)).collect();
-            let mut changes = Vec::new();
-            for (id, row) in &now.tasks {
-                match before.remove(id) {
-                    None => changes.push((id.clone(), Change::Added)),
-                    Some(old) if old != row => changes.push((id.clone(), Change::Changed)),
-                    Some(_) => {}
-                }
-            }
-            changes.extend(before.into_keys().map(|id| (id.clone(), Change::Removed)));
-            let event = collection
-                .record(changes)
-                .or_else(|| (previous.fields != now.fields).then(|| collection.fields_changed()));
+            let version = collection.version();
+            notice = record_changes(&collection, &last.now, &now);
             // Peer settings that change nothing shown are kept too, at the same version, or
             // every read would find them changed again and wait.
-            if event.is_none() && previous.read == now.read {
+            if collection.version() == version && last.now.read == now.read {
                 return Ok(last);
-            }
-            // A stale read can discover an edit made outside the UI. Tell the
-            // reader once, not on every live update or on our own watermark.
-            if previous.fields["seq"] == now.fields["seq"] {
-                notice = event;
             }
         }
         Ok(Arc::new(StateChanges {
@@ -304,6 +286,78 @@ pub(super) fn kept(me: Weak<Shared>, dir: &std::path::Path, version: u64) -> Pag
             notice,
         }))
     })
+}
+
+/// Records in `collection` what changed from `previous` to `now`. Answers the notice for the
+/// open pages when no live event told of it: the collection's event, with `parts`, the fields
+/// of `GET /api/state` beside `tasks` whose shown content changed (see [`changed_parts`]):
+///
+/// ```json
+/// { "type": "collection", "collection": "state", "version": 43, "changes": [],
+///   "truncated": false, "parts": ["approvals", "peers"] }
+/// ```
+///
+/// `parts` is empty when only the tasks in `changes` did. A boss from before it leaves it out:
+/// then any field may have changed.
+fn record_changes(
+    collection: &Collection,
+    previous: &StateSnapshot,
+    now: &StateSnapshot,
+) -> Option<Value> {
+    let mut before: BTreeMap<_, _> = previous.tasks.iter().map(|(id, row)| (id, row)).collect();
+    let mut changes = Vec::new();
+    for (id, row) in &now.tasks {
+        match before.remove(id) {
+            None => changes.push((id.clone(), Change::Added)),
+            Some(old) if old != row => changes.push((id.clone(), Change::Changed)),
+            Some(_) => {}
+        }
+    }
+    changes.extend(before.into_keys().map(|id| (id.clone(), Change::Removed)));
+    let tasks_changed = !changes.is_empty();
+    // The version moves for the fields no page shows too: the answer's `ETag` covers them.
+    let mut event = collection
+        .record(changes)
+        .or_else(|| (previous.fields != now.fields).then(|| collection.fields_changed()))?;
+    // A stale read can discover an edit made outside the UI. Tell the
+    // reader once, not on every live update or on our own watermark.
+    if previous.fields["seq"] != now.fields["seq"] {
+        return None;
+    }
+    let parts = changed_parts(&previous.fields, &now.fields);
+    if !tasks_changed && parts.is_empty() {
+        return None;
+    }
+    event["parts"] = json!(parts);
+    Some(event)
+}
+
+/// The fields of the page state whose shown content differs, in alphabetical order. A field
+/// left out while it is empty, such as `backlog_needs_you`, differs when it comes or goes.
+/// The page shows neither the watermark, nor the feed page's version and totals, nor how many
+/// tasks and approvals there are: the lists themselves say so.
+fn changed_parts<'a>(before: &'a Value, now: &'a Value) -> Vec<&'a str> {
+    let names: BTreeSet<&str> = [before, now]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(|fields| fields.keys().map(String::as_str))
+        .collect();
+    names
+        .into_iter()
+        .filter(|&name| {
+            let (old, new) = (before.get(name), now.get(name));
+            let differs = |shown: &[&str]| {
+                let of = |field: Option<&'a Value>, key: &str| field.and_then(|f| f.get(key));
+                shown.iter().any(|key| of(old, key) != of(new, key))
+            };
+            match name {
+                "seq" => false,
+                "feed_page" => differs(&["next"]),
+                "counts" => differs(&["inbox", "inbox_error", "needs_you"]),
+                _ => old != new,
+            }
+        })
+        .collect()
 }
 
 impl StateChanges {
@@ -1885,6 +1939,161 @@ mod tests {
         .await
         .unwrap();
         assert!(plain.get("saved_runs").is_none(), "{plain}");
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// The state's notice (#5173) names exactly the parts whose shown content changed, beside
+    /// the tasks that did, and there is none when nothing shown changed. A new field of the
+    /// state fails this until it is listed here.
+    #[tokio::test]
+    async fn the_state_notice_names_each_changed_part_and_only_shown_changes_send_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let mut fields = snapshot(&server.shared).unwrap().fields;
+        fields["backlog_needs_you"] = json!([{ "number": 1 }]);
+        fields["lessons_need_you"] = json!([{ "repository": "example/app" }]);
+        let all = [
+            "approvals",
+            "auto_resumes",
+            "backlog_needs_you",
+            "builtin_checks",
+            "counts",
+            "feed",
+            "feed_page",
+            "ignored",
+            "lessons_need_you",
+            "me",
+            "peer_names",
+            "peers",
+            "projects",
+            "releases",
+            "run_links",
+            "run_superseded",
+            "saved_runs",
+            "squads",
+            "trusted",
+        ];
+        let mut sent: Vec<&str> = fields
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        sent.retain(|name| *name != "seq");
+        sent.sort_unstable();
+        assert_eq!(sent, all);
+
+        let task = |id: &str, title: &str| (id.to_owned(), json!({ "id": id, "title": title }));
+        let tasks = vec![task("1", "one"), task("2", "two")];
+        let state = |fields: &Value, tasks: &[(String, Value)]| StateSnapshot {
+            fields: fields.clone(),
+            tasks: tasks.to_vec(),
+            read: SettingsRead::now(&server.shared),
+        };
+        let collection = Collection::new("state");
+        let before = state(&fields, &tasks);
+        let notice = |now: &Value, rows: &[(String, Value)]| {
+            record_changes(&collection, &before, &state(now, rows))
+        };
+        let change = |fields: &mut Value, part: &str| match part {
+            "counts" => fields[part]["needs_you"] = json!(99),
+            "feed_page" => fields[part]["next"] = json!("older"),
+            _ => fields[part] = json!("changed"),
+        };
+        let wire = |changes: Value, parts: &[&str]| {
+            json!({
+                "type": "collection", "collection": "state", "version": collection.version(),
+                "changes": changes, "truncated": false, "parts": parts,
+            })
+        };
+
+        for part in all {
+            let mut now = fields.clone();
+            change(&mut now, part);
+            assert_eq!(notice(&now, &tasks), Some(wire(json!([]), &[part])));
+        }
+        for part in ["inbox", "inbox_error"] {
+            let mut now = fields.clone();
+            now["counts"][part] = json!("changed");
+            assert_eq!(notice(&now, &tasks), Some(wire(json!([]), &["counts"])));
+        }
+        for part in ["backlog_needs_you", "lessons_need_you"] {
+            let mut now = fields.clone();
+            now.as_object_mut().unwrap().remove(part);
+            assert_eq!(notice(&now, &tasks), Some(wire(json!([]), &[part])));
+        }
+
+        let mut several = fields.clone();
+        for part in ["releases", "me", "peers", "approvals"] {
+            change(&mut several, part);
+        }
+        let parts = ["approvals", "me", "peers", "releases"];
+        assert_eq!(notice(&several, &tasks), Some(wire(json!([]), &parts)));
+        let rows = [task("2", "new"), task("3", "three")];
+        let changes = json!([
+            { "id": "2", "kind": "changed" },
+            { "id": "3", "kind": "added" },
+            { "id": "1", "kind": "removed" },
+        ]);
+        assert_eq!(notice(&several, &rows), Some(wire(changes.clone(), &parts)));
+        let mut counted = fields.clone();
+        counted["counts"]["tasks"] = json!(99);
+        assert_eq!(notice(&counted, &rows), Some(wire(changes, &[])));
+
+        let version = collection.version();
+        assert_eq!(notice(&fields, &tasks), None);
+        assert_eq!(collection.version(), version, "the same snapshot");
+        for (part, key) in [
+            ("counts", "tasks"),
+            ("counts", "approvals"),
+            ("feed_page", "version"),
+            ("feed_page", "total"),
+            ("feed_page", "limit"),
+        ] {
+            let mut now = fields.clone();
+            now[part][key] = json!(99);
+            let version = collection.version();
+            assert_eq!(notice(&now, &tasks), None, "{part}.{key}");
+            assert!(
+                collection.version() > version,
+                "its ETag covers {part}.{key}"
+            );
+        }
+        // The live events that moved the watermark told of the rest.
+        several["seq"] = json!(fields["seq"].as_u64().unwrap() + 1);
+        assert_eq!(notice(&several, &rows), None);
+
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// A change no live event told of reaches the open pages as a notice with its part.
+    #[tokio::test]
+    async fn a_change_without_an_event_sends_its_part_to_the_open_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server, _profile) = serve(root.path()).await;
+        let s = server.shared.clone();
+        let mut sent = s.tx.subscribe();
+        // An event of the agent's start can come between two snapshots, which then send no
+        // notice: change it again until one does.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for n in 0.. {
+                s.page_state.refreshed().await;
+                *s.release_cards.lock().unwrap() = vec![json!({ "repository": n })];
+                s.page_state.refreshed().await;
+                while let Ok(text) = sent.try_recv() {
+                    let event: Value = serde_json::from_str(&text).unwrap();
+                    if event["collection"] == "state" && event["parts"] == json!(["releases"]) {
+                        assert_eq!(event["changes"], json!([]));
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a notice that names releases");
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }

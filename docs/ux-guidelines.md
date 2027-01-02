@@ -628,6 +628,17 @@ row again only once it changed, give `reconcileList()` the `create` and `update`
 including the day its times are said from (`stampDay()`), and a row is drawn again only once it
 differs. The connected peers, Needs you and the stand-in's Messages draw so.
 
+**An update never moves what the reader looks at** (#5173). Draw only the areas whose part of the
+state changed, and only the cards that changed: `requestRedraw("tasks", { rows: true, ids })`.
+Draw Tasks whole only for what every card may show; a card that then says the same stays the same
+element. What a card says beyond its own tasks, such as its place in a peer's queue, goes in
+`taskCardSetting()`, so a change of it draws that card. Whatever draws Tasks, or something above it
+in its pane, runs in `keepTasksPlace()`: the first card in view stays at its height on the screen as
+cards above it grow, go or come, and a focus whose control was drawn again goes to the like
+control, else to the card's heading, with `preventScroll`, never to the page. A pane at its very
+top stays at its top, so that what comes first shows, unless the focus or selected text is in a
+card. An update says nothing aloud that it didn't before.
+
 ## Live data
 
 Runs go on for minutes or hours on other machines, and the owner looks away. These rules keep

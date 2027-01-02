@@ -2649,6 +2649,7 @@ function planNode(planId, steps, plans = null) {
     if (stepsDrawn) return;
     stepsDrawn = true;
     details.append(stepList());
+    details.saySteps?.();
   };
   details.addEventListener("toggle", () => {
     openPlans.set(planId, details.open);
@@ -3592,15 +3593,30 @@ function initMoveDialog() {
   });
 }
 
-/** Draws Tasks, and what follows its tasks elsewhere on the page. With `rows` (a live update of
- * some tasks, #3184), only the cards of the items whose tasks changed are made again: the
- * others stay the same elements. Without it, anything a card shows may have changed, and every
- * card drawn is made again. */
+/** Draws Tasks, and what follows its tasks elsewhere on the page, keeping the reader's place
+ * (keepTasksPlace). With `rows` (a live update of some tasks, #3184), only the cards of the items
+ * whose tasks changed are made again, and those of the tasks `ids`, which the caller says did:
+ * the others stay the same elements. Without it, anything a card shows may have changed: every
+ * card is looked at anew, and only those that say something else are replaced (taskCardKept). */
 function renderTasks(options = {}) {
-  if (options?.rows !== true) {
+  return keepTasksPlace(() => drawTasks(options));
+}
+
+/** renderTasks with `rows`, for a draw put off while a menu is open: one put off whole has said
+ * so to taskCards already. */
+function renderTaskRows() {
+  renderTasks({ rows: true });
+}
+
+function drawTasks(options) {
+  const rows = options?.rows === true;
+  if (!rows) {
     taskCards().epoch += 1;
     // A task changed in place (its retry cancelled, say) may change group too (ui/task-groups.js).
     if (typeof taskGroupItems === "function") taskGroupItems.made = null;
+  } else if (options.ids?.length) {
+    const ids = new Set(options.ids);
+    for (const card of taskCards().byKey.values()) if (card.steps.some((s) => ids.has(s.id))) card.epoch = null;
   }
   const opened = openTaskDetails();
   if (opened.size) {
@@ -3608,7 +3624,7 @@ function renderTasks(options = {}) {
     for (const id of opened.keys()) if (!kept.has(id)) opened.delete(id);
   }
   // An open Priority menu on a plan's card stays put: the list is drawn again once it closes.
-  if (typeof deferWhileMenuOpen === "function" && deferWhileMenuOpen([$("#task-list")], renderTasks)) return;
+  if (typeof deferWhileMenuOpen === "function" && deferWhileMenuOpen([$("#task-list")], renderTaskRows)) return;
   // The Merging card in Settings says which pull requests wait and which are held (#1198).
   if (typeof renderMergeCard === "function") renderMergeCard();
   // The counts show on the pane's head and rail too: changed in place, the list hidden or not.
@@ -3638,6 +3654,10 @@ function renderTasks(options = {}) {
  * item didn't change since it was made, nor anything else (taskCards' epoch), is kept: the list
  * keeps its elements, its focus and its scroll (#3184). */
 function drawTaskList() {
+  return keepTasksPlace(drawTaskListNow);
+}
+
+function drawTaskListNow() {
   const list = $("#task-list");
   // A find with no match among the cards drawn folds Tasks to its heading: drawn, with every
   // card the find reads, it shows the matches drawn only now (#3184).
@@ -3709,29 +3729,106 @@ function drawTaskList() {
   if (typeof paneFindRefresh === "function") paneFindRefresh();
 }
 
-/** The cards Tasks made, by key (task:ID, plan:ID): { epoch, steps, links, node } each, with
- * the tasks and the links to other plans each was made from; `epoch` changes as renderTasks
- * draws the whole list again (#3184). */
+/** The cards Tasks made, by key (task:ID, plan:ID): { epoch, steps, links, clock, node } each, with
+ * the tasks and the links to other plans each was made from, those tasks' JSON (`text`) and what
+ * the card said (`says`, taskCardSays) as it was made; `epoch` changes as renderTasks draws the
+ * whole list again (#3184). */
 function taskCards() {
   taskCards.state ??= { epoch: 0, byKey: new Map() };
   return taskCards.state;
 }
 
 /** Card `key`'s node: the one made before while nothing else changed since, its tasks (`steps`)
- * say the same, the same objects or ones alike, and so does the clock it reads (taskCardClock);
- * else made by `make()` and kept. */
+ * say the same, the same objects or ones alike, and so do the clock (taskCardClock) and the
+ * setting (taskCardSetting) it reads; else made by `make()` and kept. Made again from the same
+ * tasks, it may say the same too: the one before then stays, as keyedRows keeps a row, with its
+ * focus, its selection and what is open in it (#5173). */
 function taskCardKept(key, steps, links, make) {
   const cards = taskCards();
   const was = cards.byKey.get(key);
-  const clock = taskCardClock(steps);
+  const clock = `${taskCardClock(steps)} ${taskCardSetting(steps)}`;
   if (was && was.epoch === cards.epoch && was.links === links && was.clock === clock && was.steps.length === steps.length
     && was.steps.every((s, i) => s === steps[i] || JSON.stringify(s) === JSON.stringify(steps[i]))) {
     was.steps = steps;
     return was.node;
   }
+  const text = JSON.stringify(steps);
+  const goOn = was && was.links === links && was.text === text ? taskCardGoesOn(steps) : null;
   const node = make();
-  cards.byKey.set(key, { epoch: cards.epoch, steps, links, clock, node });
+  const says = taskCardSays(node);
+  taskCardSaySteps(node);
+  if (goOn && was.says === says && taskCardStepsSame(was.node, node)) {
+    goOn(was.node);
+    if (node.paneFind !== undefined) was.node.paneFind = node.paneFind;
+    Object.assign(was, { epoch: cards.epoch, steps, clock });
+    return was.node;
+  }
+  cards.byKey.set(key, { epoch: cards.epoch, steps, links, clock, node, text, says });
   return node;
+}
+
+/** What `node`, a card just made or a part of it, says and shows, as a string to compare. Left
+ * out is what changes in place in a card that is kept: what the reader opened, the times the
+ * page's timer counts, the message to code owners, and where its lines need room. So are a
+ * plan's steps, which are drawn as they open (taskCardStepsSame). */
+function taskCardSays(node) {
+  if (node.nodeType === 3) return JSON.stringify(node.data);
+  const classes = (node.getAttribute("class") ?? "").split(/\s+/);
+  const is = (...names) => names.some((name) => classes.includes(name));
+  const attrs = node.getAttributeNames()
+    .filter((name) => !["class", "open"].includes(name) && !(name === "style" && is("plan-graph")))
+    .map((name) => [name, node.getAttribute(name)]);
+  const inPlace = is("elapsed", "progress-time", "approval-card");
+  const readers = is("task-details") ? "div" : is("plan-steps") ? "ol" : is("task-prompt-box") ? "button" : null;
+  const parts = inPlace ? [] : [...node.childNodes].filter((part) => !readers || part.localName !== readers);
+  return `<${node.localName} ${JSON.stringify([classes.filter((name) => name !== "clamped"), attrs])}${parts.map(taskCardSays).join("")}>`;
+}
+
+/** The list of steps drawn in `details`, a plan's Steps, or null before it opens. */
+function taskCardSteps(details) {
+  return [...details.children].find((part) => part.localName === "ol") ?? null;
+}
+
+/** Keeps what the steps in `card`, just made, say as they are drawn: now, or as their plan's
+ * Steps open. */
+function taskCardSaySteps(card) {
+  for (const details of card.querySelectorAll("details.plan-steps")) {
+    details.saySteps = () => {
+      const list = taskCardSteps(details);
+      if (list) list.cardSays = taskCardSays(list);
+    };
+    details.saySteps();
+  }
+}
+
+/** Whether card `old` shows the same plan's steps, and in the details read in it the same, as
+ * `fresh`, made in its place, does. */
+function taskCardStepsSame(old, fresh) {
+  const made = [...fresh.querySelectorAll("details.plan-steps")];
+  const steps = [...old.querySelectorAll("details.plan-steps")].every((details, i) => {
+    if (made[i].hasAttribute("open") && !details.hasAttribute("open")) return false;
+    const shown = taskCardSteps(details);
+    if (shown && !taskCardSteps(made[i])) made[i].drawSteps();
+    return (shown?.cardSays ?? null) === (taskCardSteps(made[i])?.cardSays ?? null);
+  });
+  if (!steps) return false;
+  // They are read and drawn as they open, and show a request made from them (Ask again).
+  const read = (card) => [...card.querySelectorAll(".task-details")]
+    .map((details) => [...details.children].filter((part) => part.localName === "div").map(taskCardSays).join(""));
+  return JSON.stringify(read(old)) === JSON.stringify(read(fresh));
+}
+
+/** Called before a card of `steps` is made again: what then has the card before it, kept after
+ * all, go on getting what changes in place, which the one made took over (the details being
+ * read, the message to code owners and the lines between its steps). */
+function taskCardGoesOn(steps) {
+  const messages = typeof approvalCards === "function" ? approvalCards() : new Map();
+  const held = steps.flatMap(({ id }) => [[openTaskDetails().get(id), "draw"], [messages.get(id), "node"]])
+    .filter(([entry]) => entry).map(([entry, field]) => [entry, field, entry[field]]);
+  return (card) => {
+    for (const [entry, field, was] of held) entry[field] = was;
+    for (const graph of card.querySelectorAll(".plan-graph")) if (graph.planLines) planLinesMade(graph.planLines, graph);
+  };
 }
 
 /** What of the clock a card of `steps` shows, beyond the times the page's timer changes in place:
@@ -3742,6 +3839,18 @@ function taskCardClock(steps) {
   const ticking = steps.some((s) => s.status === "running" && s.pull_request
     && (counting(s.progress?.peer_reviews, ["reviewing"]) || counting(s.progress?.peer_approvals, ["reviewing", "waiting_owner"])));
   return ticking ? `${stampDay()} ${Math.floor(Date.now() / 60000)}` : stampDay();
+}
+
+/** What a card of `steps` shows that its tasks don't say: the hold on every merge
+ * (state.mergeFreeze), which only a pull request step that hasn't ended says; a step's place in
+ * its peer's queue; the peers that refused its model; and the order its project's pull requests
+ * merge in. */
+function taskCardSetting(steps) {
+  const held = steps.some((s) => s.pull_request && !s.finished_ms) ? state.mergeFreeze ?? null : null;
+  const spots = typeof stepInLine === "function" ? steps.map((s) => stepInLine(s, state.peers)).filter(Boolean) : [];
+  const project = steps.find((s) => s.pull_request && s.shape?.project)?.shape.project;
+  const order = project ? (state.projects ?? []).find((p) => p.name === project)?.repos ?? null : null;
+  return JSON.stringify([held, spots, steps.flatMap((s) => stepModelSkips(s)), order]);
 }
 
 /** What plan `root`'s card says of the runs that its family builds on or that build on it, and

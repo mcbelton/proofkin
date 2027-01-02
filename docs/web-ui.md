@@ -142,6 +142,14 @@ searches, every card is drawn, so it finds what the others hold. A running task'
 its own card again, and only it: the other cards stay as they are, and so do the focus and
 where the list is scrolled.
 
+**Tasks keeps your place** ([#5173](https://github.com/mcbelton/proofkin/issues/5173)). When you
+have scrolled down, the first card in view stays where it is on the screen as cards above it
+come, go or grow. At the very top, new cards show as they come, unless the focus or text you
+selected is in a card.
+The focus stays on the control
+you were on, or goes to the card's heading if that control is gone. Changes elsewhere, such as
+to a peer, leave the cards as they are, with the text you selected and what you opened.
+
 **A change redraws only its own row** ([#3184](https://github.com/mcbelton/proofkin/issues/3184)).
 The Inbox, the feed and the Lead conversation keep each row's element while what it shows stays
 the same. When one request or message changes, only its row is drawn again; the others, the
@@ -1808,7 +1816,11 @@ reads the list again, so a skill saved from a terminal shows without a page relo
 Other reads don't wait, except those of a digital worker's New worker and Edit… dialogs.
 The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
 refresh. Its version doesn't advance just because a refresh checked the same data again.
-If a refresh finds a change without a live event, it notifies open pages. A page keeps
+If a refresh finds a change without a live event, it notifies open pages: the `state`
+`collection` event lists the tasks that changed in `changes`, and in `parts` the other fields
+of `GET /api/state` whose shown content did, such as `peers`, `me`, `approvals` or `releases`
+(#5173). `parts` is empty when only tasks changed. An agent from before `parts` leaves it out:
+any field may have changed then. A change to nothing the page shows sends no notice. A page keeps
 newer live updates when a cached reply arrives late, and reads the state again, up to six
 times with growing waits, until the reply is as new as those updates. After the sixth it stops
 until a later read catches up. A hidden tab doesn't read: it makes the read that came due once
