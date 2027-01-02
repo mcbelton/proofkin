@@ -11,11 +11,11 @@
 // some of Tasks' items (`rows`) draws only their cards again: the others' stay as they were.
 
 /** The scheduler's state: the panes asked for (`due`), those of them asked for whole and not
- * only for some rows (`whole`), the frame asked for, the asks since it was asked for, and the
- * frames waited for the asks to stop. */
+ * only for some rows (`whole`), the ids of Tasks' items said to have changed (`ids`), the frame
+ * asked for, the asks since it was asked for, and the frames waited for the asks to stop. */
 function redraws() {
   redraws.state ??= {
-    due: new Set(), whole: new Set(), frame: null, first: false, asked: 0, waited: 0, burstFrames: 8, frameMs: 16, budgetMs: 40,
+    due: new Set(), whole: new Set(), ids: new Set(), frame: null, first: false, asked: 0, waited: 0, burstFrames: 8, frameMs: 16, budgetMs: 40,
   };
   return redraws.state;
 }
@@ -27,11 +27,11 @@ function redrawOrder() {
 }
 
 /** Draws `pane` now, by the function that draws it: Tasks, unless `whole`, only the cards of
- * the items that changed. */
-function redrawPane(pane, whole = true) {
+ * the items that changed, those of `ids` among them. */
+function redrawPane(pane, whole = true, ids = []) {
   if (pane === "tasks") {
     if (whole) renderTasks();
-    else renderTasks({ rows: true });
+    else renderTasks({ rows: true, ids });
   } else if (pane === "peers") renderPeers();
   else if (pane === "inbox" && typeof renderInbox === "function") renderInbox();
   else if (pane === "needs-you" && typeof renderNeedsYou === "function") renderNeedsYou();
@@ -40,12 +40,13 @@ function redrawPane(pane, whole = true) {
 }
 
 /** Asks for `pane` (one of redrawOrder) to be drawn again, once, at a frame to come. With
- * `rows`, what changed is only some of its items (Tasks'): only their cards are drawn again,
- * unless another ask meanwhile wants it whole. */
-function requestRedraw(pane, { rows = false } = {}) {
+ * `rows`, what changed is only some of its items (Tasks'; `ids`, if known): only their cards are
+ * drawn again, unless another ask meanwhile wants it whole. */
+function requestRedraw(pane, { rows = false, ids = [] } = {}) {
   const s = redraws();
   s.due.add(pane);
   if (!rows) s.whole.add(pane);
+  for (const id of ids) s.ids.add(id);
   watchPageShown();
   if (s.frame) s.asked += 1;
   else redrawNextFrame();
@@ -97,8 +98,11 @@ function flushRedraws({ budgetMs = Infinity } = {}) {
     s.due.delete(pane);
     const whole = s.whole.delete(pane);
     if (pane === "needs-you" && (drawn.includes("tasks") || drawn.includes("inbox"))) continue;
+    const ids = pane === "tasks" ? [...s.ids] : [];
+    if (pane === "tasks") s.ids.clear();
     try {
-      redrawPane(pane, whole);
+      // Needs you is above Tasks: as it grows, the card read stays where it is.
+      keepTasksPlace(() => redrawPane(pane, whole, ids));
     } catch (err) {
       failed ??= err;
     }
@@ -112,6 +116,88 @@ function flushRedraws({ budgetMs = Infinity } = {}) {
 /** The time in ms, for budgets: performance.now(), else Date.now(). */
 function redrawClock() {
   return typeof performance === "object" && typeof performance?.now === "function" ? performance.now() : Date.now();
+}
+
+// ---------- the reader's place in Tasks (#5173) ----------
+
+/** Runs `draw`, which may change Tasks or what is above it, and keeps the reader's place: the
+ * first card in view stays at its height on the screen, also when cards above it grow, go or
+ * come (with none in view, nothing scrolls: the reader is elsewhere on the page), and a focus in
+ * a card that the draw took off the page, or the find hides, goes to the like control, else to
+ * the card's heading, without scrolling; one in Tasks but in no card, such as on the toggle of a
+ * group that went, goes to Tasks' own heading. A pane at its very top stays there, so what comes
+ * first shows, unless the focus or selected text is in a card: then someone reads there. Answers
+ * what `draw` does. */
+function keepTasksPlace(draw) {
+  const list = keepTasksPlace.on || typeof document !== "object" ? null : document.querySelector?.("#task-list");
+  if (!list) return draw();
+  const cards = () => [...list.querySelectorAll("[data-key]")].filter((n) => /^(task|plan):/.test(n.getAttribute("data-key")));
+  const scroller = tasksScroller();
+  const active = document.activeElement;
+  const inList = Boolean(active) && list.contains(active);
+  // Its card, not its group, which has a key too.
+  const old = inList ? active.closest('[data-key^="task:"], [data-key^="plan:"]') : null;
+  const picked = typeof getSelection === "function" ? getSelection() : null;
+  const reads = old !== null || Boolean(picked && !picked.isCollapsed && list.contains(picked.anchorNode));
+  const scrolled = Boolean(scroller) && (scroller.scrollTop > 0 || reads);
+  const before = scrolled || old ? cards() : [];
+  // Those from the first in view on, each with its height: the first may be gone after.
+  const head = document.querySelector("#tasks-pane .pane-head");
+  const top = scrolled && scroller.id === "tasks-pane" ? head?.getBoundingClientRect().bottom ?? 0 : 0;
+  const bottom = !scrolled ? 0 : scroller.id === "tasks-pane" ? scroller.getBoundingClientRect().bottom : scroller.clientHeight;
+  const below = scrolled ? before.map((node) => ({ key: node.getAttribute("data-key"), box: node.getBoundingClientRect() }))
+    .filter(({ box }) => box.height > 0 && box.bottom > top) : [];
+  const seen = below.some(({ box }) => box.top < bottom) ? below : [];
+  keepTasksPlace.on = true;
+  try {
+    return draw();
+  } finally {
+    keepTasksPlace.on = false;
+    // A card the find hides can't have the focus, nor show where the reader was.
+    const now = new Map(seen.length || old ? cards().filter((node) => !node.matches(".pane-find-miss"))
+      .map((node) => [node.getAttribute("data-key"), node]) : []);
+    // A card kept but hidden loses the focus too, at once or only as the browser next renders.
+    const gone = inList && (!active.isConnected || Boolean(active.closest(".pane-find-miss")));
+    if (gone && (focusIsLost() || document.activeElement === active)) tasksRefocus(active, old, before, now);
+    for (const { key, box } of seen) {
+      const at = now.get(key)?.getBoundingClientRect();
+      if (!at?.height) continue;
+      if (at.top !== box.top) scroller.scrollTop += at.top - box.top;
+      break;
+    }
+  }
+}
+
+/** What scrolls Tasks: its pane, or the page where the panes are under each other. */
+function tasksScroller() {
+  const pane = document.querySelector("#tasks-pane");
+  if (!pane || typeof getComputedStyle !== "function") return null;
+  return /auto|scroll/.test(getComputedStyle(pane)?.overflowY ?? "") ? pane : document.scrollingElement ?? null;
+}
+
+/** Whether the focus is on nothing, as once its element left the page. */
+function focusIsLost() {
+  const active = document.activeElement;
+  return !active || active === document.body || !active.isConnected;
+}
+
+/** Focuses what is like `focused`, which was in card `old` (null: in none): in the card's new
+ * element (`now`, by key), else that card's heading, else the next card's that still shows, else
+ * Tasks' own. A like control in a part now closed can't take the focus: the heading does. */
+function tasksRefocus(focused, old, before, now) {
+  const card = old ? now.get(old.getAttribute("data-key")) : null;
+  const like = card ? reconcileFocusLike(focused, old, card) : null;
+  // Disabled while the owner's request runs: the request gives it the focus back as it ends.
+  if (like?.disabled) return;
+  const at = before.indexOf(old);
+  const near = old ? [...before.slice(at), ...before.slice(0, at).reverse()]
+    .map((node) => now.get(node.getAttribute("data-key"))).find(Boolean) : null;
+  for (const target of [like, near?.querySelector(".task-title"), document.querySelector("#tasks-h")]) {
+    if (!target) continue;
+    if (target !== like && !target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+    target.focus({ preventScroll: true });
+    if (document.activeElement === target) return;
+  }
 }
 
 // ---------- a keyed list (#3184) ----------
@@ -143,7 +229,7 @@ function reconcileList(parent, items, { key, create, update = null, tail = [] })
     const node = old ? (update?.(old, item) ?? old) : create(item);
     // A node made anew in its place: the old one goes.
     if (old && node !== old) {
-      if (focused && old.contains(focused)) refocus = { node, like: reconcileFocusSelector(focused, old) };
+      if (focused && old.contains(focused)) refocus = { node, old };
       old.remove();
     }
     node.setAttribute("data-key", k);
@@ -151,18 +237,24 @@ function reconcileList(parent, items, { key, create, update = null, tail = [] })
   });
   for (const node of kept.values()) node.remove();
   let prev = null;
-  for (const node of [...nodes, ...tailed]) {
+  const all = [...nodes, ...tailed];
+  for (const node of all) {
     const there = prev ? prev.nextElementSibling : parent.firstElementChild;
     if (there !== node) {
-      if (prev) prev.after(node);
+      // One row out of the way moves to its place, after the nearest row before it that is in the
+      // list: those it passes, and those after it, keep their selection and scroll.
+      if (there?.nextElementSibling === node) {
+        let at = all.indexOf(there) - 1;
+        while (!parent.contains(all[at])) at -= 1;
+        all[at].after(there);
+      } else if (prev) prev.after(node);
       else parent.prepend(node);
     }
     prev = node;
   }
   if (focused?.isConnected && document.activeElement !== focused) focused.focus({ preventScroll: true });
   else if (refocus && !focused.isConnected) {
-    const target = refocus.like === null ? refocus.node
-      : refocus.like === "" ? null : refocus.node.querySelector(refocus.like);
+    const target = reconcileFocusLike(focused, refocus.old, refocus.node);
     if (target?.isConnected) target.focus({ preventScroll: true });
   }
   if (typeof top === "number" && parent.scrollTop !== top) parent.scrollTop = top;
@@ -200,6 +292,18 @@ function reconcileFocusSelector(focused, row) {
     if (value !== null) return `[${attr}="${value.replace(/["\\]/g, "\\$&")}"]`;
   }
   return "";
+}
+
+/** The element of `row`, drawn in place of `old`, that is like `focused` (in `old`): the one
+ * reconcileFocusSelector finds, or for one that nothing names, such as a disclosure, the one of
+ * its kind that says the same, in the same place among those that do. Null when there is none. */
+function reconcileFocusLike(focused, old, row) {
+  const selector = reconcileFocusSelector(focused, old);
+  if (selector === null) return row;
+  if (selector) return row.querySelector(selector);
+  const says = (node) => node.getAttribute("aria-label") ?? node.textContent.trim();
+  const alike = (root) => [...root.querySelectorAll(focused.localName)].filter((node) => says(node) === says(focused));
+  return says(focused) ? alike(row)[alike(old).indexOf(focused)] ?? null : null;
 }
 
 // ---------- a list shown a page at a time (#3184) ----------

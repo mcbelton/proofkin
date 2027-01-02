@@ -62,7 +62,9 @@ async function loadIdeas() {
     const { ideas } = await api("/api/ideas");
     if (seq !== ideaState.loadSeq) return;
     ideaState.flows = ideas ?? [];
-    renderIdeas();
+    // They are above Tasks: the card read there stays where it is (#5173).
+    if (typeof keepTasksPlace === "function") keepTasksPlace(renderIdeas);
+    else renderIdeas();
     if ($("#idea-dialog").open) renderIdeaPage();
   } catch (err) {
     if (seq === ideaState.loadSeq && !authLost) toast(err.message, "error");

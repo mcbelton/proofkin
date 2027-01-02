@@ -1,0 +1,30 @@
+{
+  "claims": [
+    {
+      "id": "E2E-CHANGED-RUNNER",
+      "area": "checks",
+      "claim": "scripts/e2e-changed.mjs, run in Git worktrees with stand-ins for npm, Cargo and Playwright, runs the browser specs a change adds or edits since the commit E2E_BASE gives, which must be in the checkout, or else since it left origin/main, and at most six more that its table names for changed ui/ files, each once and never a deleted one; E2E_ONLY runs exactly the spec it names and is refused when it names none. With no spec it passes without installing or building, but fails when the checkout lacks the commit it shares with origin's default branch, as a shallow clone can, and names the git fetch that gets it. It installs the packages, devDependencies whatever npm's settings say, when the lockfile changed, one it names, direct or transitive, is missing or has another version, or the last install didn't finish, and Chromium only when it doesn't start, and builds the test agent in the worktree's own target folder, where the specs get the program Cargo says it built, also with another build.target in its configuration. It passes only when Playwright's report has each chosen spec by its own path, not one of the same name in another folder. A network, proxy or tool that fails ends it with status 75 as the machine's failure; neither that message nor the tools' output it passes on has a proxy's password; an agent that doesn't compile ends it with Cargo's status, and specs that fail with Playwright's. The JSON report goes where the worker asks, and else to E2E_OUTPUT_DIR's folder as Playwright's configuration takes it, leaving another run's alone. Runs in one worktree take turns, and one that finds a stale lock leaves the lock another run took meanwhile. Playwright gets one browser worker for each four processors and what Git and the setup but the build leave of ten minutes, and what hangs is stopped with what it started, which on Unix also ends when the check itself is killed. The committed lockfile names e2e/package.json's dependencies with a version and checksum each, and ux.yml's three installs are npm ci --ignore-scripts; that npm's registry serves those checksums isn't claimed.",
+      "tests": [
+        "ui::the_e2e_check_runs_a_changes_browser_specs_and_sets_up_only_what_is_missing"
+      ]
+    },
+    {
+      "id": "E2E-CHANGED-STEP-BASE",
+      "area": "checks",
+      "claim": "A worker gives a step's check that runs e2e-changed.mjs the commit the step started from in E2E_BASE: in its checks after the model and in the model's run_check, whose server is told when that commit moves. No other check gets it. When that check fails, the worker says that it could not check whether it fails without the change, not that it passes there, where it would choose no spec. The worker reuses the model's passing run only when both started from the same commit.",
+      "tests": [
+        "lib::agent::pull_rounds::a_steps_e2e_check_is_told_the_steps_start_and_isnt_said_to_pass_without_the_change",
+        "lib::checks_mcp::the_tools_e2e_run_is_told_the_steps_start_and_reused_only_for_that_start",
+        "lib::checks_mcp::a_worker_starts_it_with_what_it_offers_and_tells_it_of_a_newer_commit"
+      ]
+    },
+    {
+      "id": "E2E-CHANGED-SLOT",
+      "area": "checks",
+      "claim": "A check that runs e2e-changed.mjs waits for a check slot even when its last five runs were quick, as runs with no browser spec are (#5195).",
+      "tests": [
+        "lib::check_slots::the_check_of_a_changes_browser_tests_takes_a_slot_however_quick_its_last_runs"
+      ]
+    }
+  ]
+}

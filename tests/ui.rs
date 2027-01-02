@@ -6505,10 +6505,22 @@ fn a_changed_standin_message_redraws_only_its_own_row() {
 
 /// Issue #3184: a Tasks card a live update keeps, as its tasks didn't change, is drawn again
 /// once the clock it shows moves on: each minute while a peer reviews its pull request (its
-/// "reviewing, N min" line), and on a new day for every card, its times read anew.
+/// "reviewing, N min" line), and on a new day for every card, its times read anew. A plan's card
+/// is too once the merge order of any project of its family changes (#5173).
 #[test]
 fn a_kept_task_card_is_drawn_again_as_the_clock_it_shows_moves_on() {
     redraws_cases("task-cards");
+}
+
+/// Issue #5173: with 60 plans and a reader in the middle, a setting read again, a card above
+/// that comes, goes or grows, the reader's own card changing, and a sort leave the card in view
+/// at its height and the focus on its disclosure (else the card's heading, never the page), and
+/// replace no unchanged card, also as the whole list is drawn; what a card says of a peer's queue
+/// or refused model draws it alone; a card the find hides or a group that goes hands the focus on;
+/// at the pane's very top, what comes first shows, unless the focus or selected text is in a card.
+#[test]
+fn an_update_keeps_the_readers_place_in_tasks_and_makes_no_unchanged_card_again() {
+    redraws_cases("tasks-place");
 }
 
 /// Runs one section of the closed set of statuses' cases (tests/status_set.test.cjs, #2620) in
@@ -7543,6 +7555,23 @@ fn the_release_bundle_keeps_the_pages_scripts_in_order_and_maps_them_back() {
     assert!(stdout.starts_with("ok: "), "{stdout}");
 }
 
+/// The worker's e2e check (#5195) picks a change's browser specs, sets up only what is missing
+/// and tells a failure of the machine from one of the specs (tests/e2e_changed.test.cjs, with
+/// stand-ins for npm, Cargo and Playwright).
+#[test]
+fn the_e2e_check_runs_a_changes_browser_specs_and_sets_up_only_what_is_missing() {
+    let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_changed.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the e2e check's tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+}
+
 #[test]
 fn the_page_builds_each_dialog_once_on_first_use() {
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dialogs.test.cjs");
@@ -7703,6 +7732,30 @@ fn the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_
     assert!(
         stdout.lines().any(|line| line.trim() == "# pass 8"),
         "all eight cases must run and pass: {stdout}"
+    );
+}
+
+/// Each run of the UX check's test agent (e2e/agent/start.mjs, tests/e2e_agent_isolation.test.cjs,
+/// #5195) is its own: two that overlap, beside an agent of neither, have a live agent, port and
+/// profile each, whatever settings they inherit; one that stops, fails to start, is cancelled or
+/// exits without stopping its agent ends that agent and removes its own folder only; an agent that
+/// can't be started doesn't hold its caller; and the Playwright configuration sets no agent's
+/// address and can write to a folder of the run's own.
+#[test]
+fn overlapping_ux_check_runs_each_have_their_own_agent_and_end_only_that_one() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_agent_isolation.test.cjs");
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the test agent's isolation tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 5"),
+        "all five cases must run and pass: {stdout}"
     );
 }
 
@@ -21027,7 +21080,9 @@ fn the_inbox_setup_controls_work_on_the_whole_page_with_its_scripts_in_order() {
 /// to date with, or of a collection it doesn't keep, reads nothing, and events during a read
 /// make one more read, not one each. Every 5 minutes the health panel and the machine invites
 /// are read only while their card shows, GitHub, Tracker and Remote access are asked, the parts
-/// no collection event follows are read with If-None-Match, and a hidden tab reads nothing
+/// no collection event follows are read with If-None-Match, and a hidden tab reads nothing.
+/// A notice of the page's state (#5173), with the parts it names or an older boss's without,
+/// draws only what changed in it, Tasks by the ids that did
 /// (tests/live_collections.test.cjs, run in node).
 #[test]
 fn the_stand_ins_collections_update_on_their_events_with_since_and_304s_not_on_a_timer() {
