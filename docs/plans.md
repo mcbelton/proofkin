@@ -1336,7 +1336,11 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   folder, so that member can be offline by the time of the resume. The patch goes in whole or not
   at all, and the model gets its text as external content: a skill it adds to `.proofkin/skills/`
   isn't followed as the repository's. While the step is on a squad, it goes to a member that can
-  take the patch, if there is one, rather than to a less busy one that would start over. A step
+  take the patch, if there is one, rather than to a less busy one that would start over, and
+  doesn't move from that member's queue to one that can't take it, nor from the queue of the
+  member that kept the work to any other when no patch has all of it. A check still goes to a member
+  that didn't make the work it checks, if there is one, even if it starts over there, also from its
+  maker's queue once such a member is online (#4923). A step
   whose member was away at the resume still goes on
   from its branch there if that member is back and gets the step when it starts; one pinned to
   that member, with no fallback squad, waits for it. When the first member was only told of the
@@ -1357,7 +1361,12 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
   handed on. When the member said as it stopped that it committed none of what it edited (the
   step may not change those files, say), the step goes on from an earlier attempt's kept work,
   or starts over and says why. When it said that the attempt undid all of the unfinished work it
-  was given, the next one starts over: that work isn't given again. A step that timed out
+  was given, the next one starts over: that work isn't given again. An attempt that stashed that
+  work (`git stash`) didn't undo it, so the next one goes on from all of it, also when the stash
+  left that work's new files in the folder, and from what the attempt added after it. Stashes of
+  other worktrees don't count. When the member can't tell whether what the attempt left has all of
+  that work, as when the attempt changed a file again after it stashed it, both are kept, and the
+  next one is told of both branches (#4923). A step that timed out
   with nothing done starts over without a note. Automatic, queued, web UI and command line resumes
   behave the same, and so does a step whose resume timed out again: it goes on from the newest kept
   work, or from the earlier work when that attempt did nothing. The card, the **Resume…** dialog and
@@ -1494,7 +1503,8 @@ proofkin runs resume <id> --start-over build --profile boss     # ... without th
     doesn't wait for the run's other steps: it runs that step again now, inside the same run,
     from its kept work and with twice the timeout that cancelled it (at most 7 days, when the
     button names the timeout instead). On another member than the one that kept that work, it is
-    given the work as a patch, if there is one that member can take (#4837). The steps skipped behind it, which are otherwise final
+    given the work as a patch, if there is one that member can take (#4837); if not, its card says
+    which work it isn't given and why (#4923). The steps skipped behind it, which are otherwise final
     in a running run, go back to waiting, and run once the step passes. The run ends when all
     its steps are done, as before. The retry is saved with the run, so a restart of the boss
     keeps the step running again (or waiting) and the steps behind it waiting. A resume queued

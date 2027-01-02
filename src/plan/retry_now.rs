@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::fan_in::BuiltOn;
-use super::left_work::{KeptPatch, Left};
+use super::left_work::{KeptPatch, Left, MAY_LACK_EARLIER};
 use super::step_clock::TimedOut;
 use super::{Plan, Step, StepState, timeout_text};
 use crate::protocol::Progress;
@@ -105,12 +105,25 @@ impl CutWork {
         works
     }
 
+    /// This work and where it is, as [`GoesOn::kept`] says it.
+    pub(super) fn kept(&self) -> String {
+        kept_on(self.edits, &self.peer)
+    }
+
     /// The branch that has it, as a task's prompt names it.
     fn branch(&self) -> String {
         match self.task_id {
             Some(task) => format!("a branch whose name ends with /{task}-<stamp> (p2p/…/{task}-…)"),
             None => "its task's branch".to_owned(),
         }
+    }
+}
+
+fn kept_on(edits: u64, member: &str) -> String {
+    match edits {
+        0 => format!("the work kept on {member}"),
+        1 => format!("1 edit kept on {member}"),
+        edits => format!("{edits} edits kept on {member}"),
     }
 }
 
@@ -162,11 +175,7 @@ impl GoesOn {
 
     /// The kept work and where it is: "87 edits kept on belton-devbox".
     pub fn kept(&self) -> String {
-        match self.edits {
-            0 => format!("the work kept on {}", self.member),
-            1 => format!("1 edit kept on {}", self.member),
-            edits => format!("{edits} edits kept on {}", self.member),
-        }
+        kept_on(self.edits, &self.member)
     }
 
     /// What its card and result say of it.
@@ -198,6 +207,10 @@ pub struct Retried {
     /// only names the branch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub given: bool,
+    /// Why the member it was sent to, another than the one that kept that work, isn't given its
+    /// patch (#4923).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_given: Option<String>,
     /// The steps skipped behind it that wait again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taken_back: Vec<String>,
@@ -277,6 +290,7 @@ impl Retries {
             work,
             as_patch: false,
             given: false,
+            not_given: None,
             taken_back: Vec::new(),
         };
         self.retried.insert(step.id.clone(), retried);
@@ -323,6 +337,18 @@ impl Retries {
             .flat_map(|(step, work)| work.beside.iter().chain([work]).map(move |w| (step, w)))
     }
 
+    /// Whether `step`, of a run that resumes another and starts it from `from`, starts over, as
+    /// `work` was built on other versions of earlier steps' work: it then does as when it is sent
+    /// (see [`Self::drop_outdated`]), and says so already before that.
+    pub(crate) fn over_if_outdated(&mut self, step: &Step, work: &CutWork, from: &BuiltOn) -> bool {
+        let outdated = work.outdated(from);
+        if outdated {
+            self.go_on(step, work.clone());
+            self.drop_outdated(step, from);
+        }
+        outdated
+    }
+
     /// Nothing goes on any more from the work kept of `step` that was built on other versions of
     /// earlier steps' work than `from`, what the step starts from now: it starts over, and says
     /// why. That work's branch is needed until the step passes, as before.
@@ -335,6 +361,7 @@ impl Retries {
             // The step stays one tried again: its timeout goes by that.
             let work = std::mem::take(&mut retried.work);
             (retried.as_patch, retried.given) = (false, false);
+            retried.not_given = None;
             let over = GoesOn::of(&work, How::Over, Some(work.why_outdated(step, from)));
             self.goes_on.insert(id.clone(), over);
             dropped.push(work);
@@ -462,6 +489,7 @@ pub(crate) fn retry(
         work,
         as_patch: false,
         given: false,
+        not_given: None,
         taken_back,
     })
 }
@@ -470,11 +498,25 @@ impl Retried {
     /// What its card and result say of it.
     pub(super) fn note(&self) -> String {
         format!(
-            "tried again now with timeout={}: its timeout={} cut it short{}",
+            "tried again now with timeout={}: its timeout={} cut it short{}{}",
             timeout_text(self.timeout),
             timeout_text(self.cut_at),
-            self.after_edits()
+            self.after_edits(),
+            self.without()
         )
+    }
+
+    /// The kept work the member it was sent to isn't given, and why.
+    fn without(&self) -> String {
+        let Some(why) = &self.not_given else {
+            return String::new();
+        };
+        let mut text = format!("; it isn't given {}: {why}", self.work.kept());
+        if why == MAY_LACK_EARLIER && !self.work.beside.is_empty() {
+            let earlier: Vec<String> = self.work.beside.iter().map(CutWork::kept).collect();
+            text.push_str(&format!(" ({})", earlier.join(", ")));
+        }
+        text
     }
 
     /// The edits the attempt cut short made, if its member reported any.
@@ -968,11 +1010,12 @@ impl RunRetries {
     }
 
     /// Whether what step `id` is sent with, such as its own earlier work, `holds` what its
-    /// timeout cut short before.
+    /// timeout cut short before; or, once it is cut short again, whether what it left does.
     pub(super) fn given(&self, id: &str, holds: bool) {
         self.change_if_needed(|retries| {
             if let Some(retried) = retries.retried.get_mut(id) {
                 retried.given = holds;
+                retried.not_given = None;
             }
         });
     }
@@ -1017,6 +1060,7 @@ impl RunRetries {
             if let Some(retried) = retries.retried.get_mut(id) {
                 retried.given = patch.is_ok();
                 retried.as_patch = resumed.is_none() && patch.is_ok() && !here;
+                retried.not_given = patch.as_ref().err().filter(|_| !here).cloned();
             }
             if let Some(goes_on) = resumed.filter(|goes_on| goes_on.how != how) {
                 *goes_on = GoesOn::of(work, how, None);
@@ -1147,6 +1191,7 @@ mod tests {
             work: CutWork::default(),
             as_patch: false,
             given: false,
+            not_given: None,
             taken_back: vec!["c".into()],
         };
         let [(step, answer)] = <[Asked; 1]>::try_from(retries.take_asks()).unwrap();
@@ -1316,6 +1361,7 @@ mod tests {
             work: work.clone(),
             as_patch: false,
             given: false,
+            not_given: None,
             taken_back: Vec::new(),
         };
         retries.retried("a", again);
@@ -1376,13 +1422,109 @@ mod tests {
             work,
             as_patch: false,
             given: false,
+            not_given: None,
             taken_back: Vec::new(),
         };
         retries.retried("a", again);
+        let note = "tried again now with timeout=2h: its timeout=1h cut it short after 1 edit";
+        assert_eq!(retries.note("a").unwrap(), note);
         assert_eq!(placed("w2"), None);
         assert!(!retries.now().as_patch("a"));
         let prompt = retries.of("a").unwrap().prompt();
         assert!(prompt.contains("/7-<stamp>") && prompt.contains("/8-<stamp>"));
+        // Issue #4923: its note says so, until the member that kept both gets it.
+        assert_eq!(
+            retries.note("a").unwrap(),
+            format!(
+                "{note}; it isn't given 1 edit kept on w1: its patch may lack what an attempt \
+                 before it left (1 edit kept on w1)"
+            )
+        );
+        assert!(placed("w1").is_some());
+        assert_eq!(retries.note("a").unwrap(), note);
+    }
+
+    /// Issue #4923: a step tried again now moves, as the member that kept its work is offline. Its
+    /// card and result say which work the other member isn't given, and why: that work may lack
+    /// what an attempt before it left. Its prompt names both branches.
+    #[tokio::test]
+    async fn a_step_tried_again_now_elsewhere_says_which_work_it_isnt_given() {
+        use crate::plan::{RunContext, SquadStore, run_plan_with};
+        let runs = tempfile::tempdir().unwrap();
+        let version = crate::llm::TAKEN_UP_SINCE;
+        let agent = crate::plan::testing::boss_with(&format!(
+            r#"{{ "name": "w2", "trust": {{ "own": true }},
+                 "hello": {{ "capabilities": ["copilot"], "version": "{version}",
+                             "shares": [{{ "name": "app", "access": "workspace-write",
+                                           "worktrees": true }}] }},
+                 "messages": [{{ "type": "load", "running": 0, "queued": 0, "slots": 2 }}],
+                 "steps": {{ "a": {{ "result": {{ "output": "built" }} }} }} }},
+               {{ "name": "w1", "online": false }}"#
+        ))
+        .await;
+        let plan = Plan::parse("a #any:app timeout=1h Build it").unwrap();
+        let earlier = CutWork {
+            peer: "w1".into(),
+            task_id: Some(7),
+            edits: 3,
+            ..CutWork::default()
+        };
+        let work = CutWork {
+            task_id: Some(8),
+            edits: 1,
+            cut_at: Some(3600),
+            patch: Some(KeptPatch::save(runs.path(), "run-1", "a patch").unwrap()),
+            beside: vec![earlier.clone()],
+            ..earlier
+        };
+        let error = "cancelled: it took longer than its timeout=1h";
+        let failed = StepState::failed(Some("w1".into()), error.into());
+        let mut states = BTreeMap::from([("a".to_owned(), failed)]);
+        let kept = Retries {
+            cut: BTreeMap::from([("a".to_owned(), work)]),
+            ..Retries::default()
+        };
+        let retried = retry(&plan, &mut states, &kept, "a").unwrap();
+        let retries = RunRetries::new(kept);
+        retries.retried("a", retried);
+        let mut ctx = RunContext {
+            retries,
+            ..RunContext::default()
+        };
+        ctx.recipients.runs_dir = Some(runs.path().to_path_buf());
+
+        let mut cards = Vec::new();
+        let squads = SquadStore::default();
+        let run = run_plan_with(&agent, &squads, &plan, &ctx, |_, state| {
+            if let StepState::Running {
+                progress: Some(progress),
+                ..
+            } = state
+            {
+                cards.push(progress.text.clone());
+            }
+        });
+        let states = tokio::time::timeout(Duration::from_secs(60), run).await;
+        let states = states.expect("the run ends");
+        let note = "tried again now with timeout=2h: its timeout=1h cut it short after 1 edit; it \
+                    isn't given 1 edit kept on w1: its patch may lack what an attempt before it \
+                    left (3 edits kept on w1)";
+        assert!(cards.iter().any(|card| card.contains(note)), "{cards:?}");
+        let StepState::Done {
+            peer,
+            note: Some(said),
+            ..
+        } = &states["a"]
+        else {
+            panic!("{:?}", states["a"]);
+        };
+        assert_eq!(peer, "w2");
+        assert!(said.contains(note), "{said}");
+        let task = crate::test_peers::sent(agent.id(), "a").pop().unwrap();
+        assert!(task.taken_up.is_none());
+        let named = |task_id: u64| task.prompt.contains(&format!("/{task_id}-<stamp>"));
+        assert!(named(7) && named(8), "{}", task.prompt);
+        agent.shutdown().await;
     }
 
     /// Issue #4837: a review's kept work holds the version of the work it reviewed. Once that

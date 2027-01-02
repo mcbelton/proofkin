@@ -2236,6 +2236,7 @@ async fn a_peers_tool_summary_shows_live_in_the_asking_chat_and_goes_with_its_tu
         patch: None,
         patch_too_large: false,
         patch_undone: false,
+        patch_may_lack: false,
         refused: false,
         stopped: None,
         model: None,

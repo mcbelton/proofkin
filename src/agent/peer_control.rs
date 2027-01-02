@@ -1473,6 +1473,7 @@ impl Inner {
                     patch: None,
                     patch_too_large: false,
                     patch_undone: false,
+                    patch_may_lack: false,
                     refused: false,
                     stopped: Some(why),
                     model: None,

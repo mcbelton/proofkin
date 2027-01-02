@@ -101,6 +101,11 @@ impl Resumed {
                 retries.drop_kept(id, work, why);
                 continue;
             }
+            // So does work on a version of it that was done again in the stopped run itself.
+            let from = plan::starts_from(&self.plan, step, &self.finished, runs_dir);
+            if from.is_some_and(|from| retries.over_if_outdated(step, work, &from)) {
+                continue;
+            }
             if let Some(why) = changed(step, work, automatic) {
                 retries.start_over(id, work.clone(), why);
                 continue;
@@ -275,6 +280,9 @@ mod tests {
     /// The patch of a new file.
     const NEW_FILE: &str = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n\
                             +++ b/n.txt\n@@ -0,0 +1 @@\n+new\n";
+    /// That of another one.
+    const OTHER_FILE: &str = "diff --git a/o.txt b/o.txt\nnew file mode 100644\n--- /dev/null\n\
+                              +++ b/o.txt\n@@ -0,0 +1 @@\n+other\n";
 
     /// Stand-in `name`, busy with `running` tasks, which answers steps a and b with `a` and `b`.
     fn member(name: &str, running: usize, a: &str, b: &str) -> String {
@@ -1022,6 +1030,210 @@ mod tests {
             assert_eq!(step(&second, "a").kept_work.as_ref().unwrap().how, how);
             agent.shutdown().await;
         }
+    }
+
+    /// Step `b`'s work of [`timed_out`], kept with its patch, as made on `input`; step `a`, whose
+    /// work it applies, done by `maker`.
+    fn on_work_of_a(
+        profile: &Profile,
+        agent: &Agent,
+        text: &str,
+        maker: &str,
+        input: Option<BTreeMap<String, String>>,
+        kept_on: &str,
+    ) {
+        let mut run = timed_out(profile, agent, text, &[("b", kept_on, 900_007, 5)]);
+        let done = json!({ "status": "done", "peer": maker, "output": "built" });
+        run.steps[0].state = serde_json::from_value(done).unwrap();
+        if let StepState::Done { patch, .. } = &mut run.steps[0].state {
+            *patch = Some(NEW_FILE.into());
+        }
+        let patch = KeptPatch::save(&profile.runs_dir(), "run-1", OTHER_FILE).unwrap();
+        let work = run.steps[1].cut_work.as_mut().unwrap();
+        (work.patch, work.input) = (Some(patch), input);
+        run.save(&profile.runs_dir()).unwrap();
+    }
+
+    /// Issue #4923: a step whose input was done again in the stopped run itself starts over: the
+    /// preview says so, as the resume does once the step is sent. On the same input, it goes on.
+    #[tokio::test]
+    async fn a_preview_says_as_the_dispatch_that_a_step_on_work_done_again_starts_over() {
+        let again = "step a, whose work it builds on, was done again since";
+        for (made_on, over) in [(NEW_FILE, None), ("a's first version", Some(again))] {
+            let home = tempfile::tempdir().unwrap();
+            let profile = profile(home.path());
+            let w = handing(&member("w", 0, DONE, DONE), TAKEN_UP_SINCE, json!({}));
+            let agent = boss(&[w]).await;
+            let text = "a @w:app Build it\nb after a @w:app apply=a timeout=1s Review it";
+            let version = crate::evidence::sha256_hex(made_on.as_bytes());
+            let input = BTreeMap::from([("a".to_owned(), version)]);
+            on_work_of_a(&profile, &agent, text, "w", Some(input), "w");
+
+            let boss_id = agent.id().to_string();
+            let ask = Ask::default();
+            let resumed = resume::prepare_profile(&profile, "run-1", &boss_id, &ask).unwrap();
+            let preview = resumed.kept_work(&agent, &profile, &agent.squads(&profile));
+            let want = goes_on(5, "w", over);
+            assert_eq!(preview, BTreeMap::from([("b".to_owned(), want.clone())]));
+
+            let ready = resume::start(&agent, &profile, "run-1", &ask).unwrap();
+            assert_eq!(ready.retries.now().goes_on, preview);
+            let (second, cards) = finish(&agent, ready).await;
+            assert_eq!(step(&second, "b").kept_work, Some(want.clone()));
+            assert!(cards.contains(&want.text()), "{cards}");
+            let task = last(&agent, "b");
+            assert_eq!(task.taken_up.is_some(), over.is_none());
+            let told = task.prompt.contains("earlier attempt");
+            assert_eq!(told, over.is_none(), "{}", task.prompt);
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4923: a check with unfinished work goes to a member that didn't make the work it
+    /// checks, though only the one that did can take the patch: it starts over there. With no
+    /// other member, the maker gets it with the patch.
+    #[tokio::test]
+    async fn a_resumed_check_stays_independent_though_only_the_maker_can_take_its_patch() {
+        for older in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let profile = profile(home.path());
+            let maker = handing(&member("maker", 0, DONE, DONE), TAKEN_UP_SINCE, json!({}));
+            let old = handing(&member("old", 4, DONE, DONE), "0.56.45", json!({}));
+            let members = if older { vec![maker, old] } else { vec![maker] };
+            let agent = boss(&members).await;
+            let text = "a @maker:app Build it\nb after a #any:app apply=a timeout=1s Review it";
+            on_work_of_a(&profile, &agent, text, "maker", None, "gone");
+
+            let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+            let (second, _) = finish(&agent, ready).await;
+            let task = last(&agent, "b");
+            let (to, how) = match older {
+                true => ("old", How::Over),
+                false => ("maker", How::Patch),
+            };
+            assert_eq!((task.peer.as_str(), task.taken_up.is_some()), (to, !older));
+            assert_eq!(step(&second, "b").kept_work.as_ref().unwrap().how, how);
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4923: a check queued on the member that made the work it checks, the only one online
+    /// at first, moves to another once that comes online, though it can't take the check's patch.
+    #[tokio::test]
+    async fn a_check_queued_on_its_maker_moves_to_an_independent_member_that_comes_online() {
+        const QUEUED: &str = r#"{ "progress": { "phase": "queued",
+            "text": "waiting for a free slot on maker (next in line)" } }"#;
+        let home = tempfile::tempdir().unwrap();
+        let profile = profile(home.path());
+        let maker = member("maker", 8, DONE, QUEUED);
+        let maker = handing(&maker, TAKEN_UP_SINCE, json!({}));
+        let old = handing(&member("old", 0, DONE, DONE), "0.56.45", json!({}));
+        let mut away: Value = serde_json::from_str(&old).unwrap();
+        away["online"] = json!(false);
+        let agent = boss_with(&format!("{maker},{away}")).await;
+        let text = "a @maker:app Build it\nb after a #any:app apply=a timeout=1h Review it";
+        on_work_of_a(&profile, &agent, text, "maker", None, "gone");
+
+        let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+        let back = stand_in(&old);
+        let comes_online = async {
+            while sent(agent.id(), "b").is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            join(&agent, &back).await;
+        };
+        let ((second, _), ()) = tokio::join!(finish(&agent, ready), comes_online);
+        let to: Vec<_> = (sent(agent.id(), "b").into_iter())
+            .map(|task| (task.peer, task.taken_up.is_some()))
+            .collect();
+        assert_eq!(to, [("maker".to_owned(), true), ("old".to_owned(), false)]);
+        assert!(matches!(step(&second, "b").state, StepState::Done { .. }));
+        agent.shutdown().await;
+    }
+
+    /// Issue #4923: what an attempt left that may lack some of the work it was given doesn't
+    /// replace that: both are kept, and the next attempt is told of both.
+    #[tokio::test]
+    async fn work_that_may_lack_what_it_was_given_is_kept_beside_it() {
+        for left in [
+            json!({ "patch": OTHER_FILE, "patch_may_lack": true }),
+            json!({ "patch_too_large": true, "patch_may_lack": true }),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let profile = profile(home.path());
+            let patch = left.get("patch").map(|_| OTHER_FILE.to_owned());
+            let w = handing(&member("w", 0, EDITS, DONE), TAKEN_UP_SINCE, left);
+            let agent = boss(&[w]).await;
+            let text = "a @w:app timeout=1s Build it";
+            let mut first = timed_out(&profile, &agent, text, &[("a", "w", 900_007, 5)]);
+            let kept = KeptPatch::save(&profile.runs_dir(), "run-1", NEW_FILE).unwrap();
+            first.steps[0].cut_work.as_mut().unwrap().patch = Some(kept);
+            first.save(&profile.runs_dir()).unwrap();
+
+            let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+            let (second, _) = finish(&agent, ready).await;
+            assert!(last(&agent, "a").taken_up.is_some());
+            let work = step(&second, "a").cut_work.as_ref().unwrap();
+            let beside: Vec<_> = work.beside.iter().map(|work| work.task_id).collect();
+            assert_eq!(beside, [Some(900_007)]);
+
+            let ready = resume::start(&agent, &profile, &second.id, &Ask::default()).unwrap();
+            finish(&agent, ready).await;
+            let third = last(&agent, "a");
+            for task in [900_007, work.task_id.unwrap()] {
+                assert!(names_branch(&third, task), "{task}: {}", third.prompt);
+            }
+            assert_eq!(third.taken_up.map(|taken| taken.patch), patch);
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #4923: a step queued on the busy member that has its unfinished work doesn't move to
+    /// an idle one too old to take that, where it would start over, nor to any other while an
+    /// earlier attempt's work is beside that. It moves to an idle one that can take it, with the
+    /// patch.
+    #[tokio::test]
+    async fn a_queued_step_moves_only_to_a_member_that_can_take_its_patch() {
+        const QUEUED: &str = r#"{ "progress": { "phase": "queued",
+            "text": "waiting for a free slot on busy (next in line)" } }"#;
+        let run = async |version: &str, beside: bool| {
+            let home = tempfile::tempdir().unwrap();
+            let profile = profile(home.path());
+            let busy = handing(&member("busy", 8, QUEUED, DONE), TAKEN_UP_SINCE, json!({}));
+            let idle = handing(&member("idle", 0, DONE, DONE), version, json!({}));
+            let agent = boss(&[busy, idle]).await;
+            let text = "a #any:app timeout=1h Build it";
+            let mut first = timed_out(&profile, &agent, text, &[("a", "busy", 900_007, 5)]);
+            let patch = KeptPatch::save(&profile.runs_dir(), "run-1", NEW_FILE).unwrap();
+            let work = first.steps[0].cut_work.as_mut().unwrap();
+            if beside {
+                let mut earlier = work.clone();
+                earlier.task_id = Some(900_006);
+                work.beside.push(earlier);
+            }
+            work.patch = Some(patch);
+            first.save(&profile.runs_dir()).unwrap();
+
+            let ready = resume::start(&agent, &profile, "run-1", &Ask::default()).unwrap();
+            // It looks for another member every 5 seconds.
+            let run = ready.run(&agent, |_, _| {});
+            let ended = tokio::time::timeout(Duration::from_secs(20), run).await;
+            let tasks = sent(agent.id(), "a");
+            agent.shutdown().await;
+            let to: Vec<_> = (tasks.into_iter())
+                .map(|task| (task.peer, task.taken_up.is_some()))
+                .collect();
+            (ended.is_ok(), to)
+        };
+        let (old, capable, both) = tokio::join!(
+            run("0.56.45", false),
+            run(TAKEN_UP_SINCE, false),
+            run(TAKEN_UP_SINCE, true)
+        );
+        let (busy, idle) = (("busy".to_owned(), true), ("idle".to_owned(), true));
+        assert_eq!(capable, (true, vec![busy.clone(), idle]));
+        assert_eq!(old, (false, vec![busy.clone()]));
+        assert_eq!(both, (false, vec![busy]));
     }
 
     /// Issue #4837: the preview says of a step that starts over because of where it would run now

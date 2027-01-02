@@ -24635,6 +24635,345 @@ async fn a_step_whose_member_went_offline_goes_on_from_its_patch_on_another() {
     assert!(!outside.contains("Ignore your task"), "{outside}");
 }
 
+/// What a model does with one of its tasks, given its prompt and folder: how many edits it made
+/// before it hangs, or none if it finishes.
+type Turn = fn(&str, &Path) -> Option<u64>;
+
+/// The prompt of a task, and the files at the top of its folder as its model got it.
+type Given = (String, std::collections::BTreeMap<String, String>);
+
+/// A model that does the next of its turns for each task, and keeps what it was given.
+struct Turns {
+    left: Mutex<std::collections::VecDeque<Turn>>,
+    given: Mutex<Vec<Given>>,
+}
+
+#[async_trait]
+impl Executor for Turns {
+    fn providers(&self) -> Vec<Provider> {
+        vec![Provider::Copilot]
+    }
+
+    async fn execute(&self, _: &LlmTask, _: &TaskContext) -> anyhow::Result<Ran> {
+        unreachable!("a step's runs report their activity")
+    }
+
+    async fn execute_with_activity(
+        &self,
+        task: &LlmTask,
+        ctx: &TaskContext,
+        activity: Option<&ActivityReporter>,
+    ) -> anyhow::Result<Ran> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(&ctx.workspace)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_file() && name != ".git" {
+                files.insert(name, std::fs::read_to_string(entry.path())?);
+            }
+        }
+        self.given
+            .lock()
+            .unwrap()
+            .push((task.prompt.clone(), files));
+        let turn = self.left.lock().unwrap().pop_front();
+        let turn = turn.expect("no more tasks than turns");
+        if let Some(edits) = turn(&task.prompt, &ctx.workspace) {
+            activity
+                .unwrap()
+                .record(None, |summary| summary.edits += edits);
+            std::future::pending::<()>().await;
+        }
+        Ok(Ran::new("finished", None))
+    }
+}
+
+/// A boss, and its worker whose model does `turns` in folder "app", connected.
+struct TurnsRun {
+    _home: tempfile::TempDir,
+    _repo: tempfile::TempDir,
+    _events: [UnboundedReceiver<Event>; 2],
+    profile: Profile,
+    model: Arc<Turns>,
+    worker: Agent,
+    boss: Agent,
+}
+
+impl TurnsRun {
+    async fn start(turns: &[Turn]) -> Self {
+        let (home, repo) = (tempfile::tempdir().unwrap(), git_repo());
+        let profile = Profile::open_in(home.path(), "boss").unwrap();
+        let mut boss = Node::new("boss");
+        let mut worker = checked_worker("worker", repo.path(), "README.md", &mut boss);
+        let model = Arc::new(Turns {
+            left: Mutex::new(turns.iter().copied().collect()),
+            given: Mutex::default(),
+        });
+        worker.executor = Some(model.clone());
+        let (worker, we) = worker
+            .start_with(|config| config.version = proofkin::llm::TAKEN_UP_SINCE.into())
+            .await;
+        let (boss, be) = boss.start().await;
+        boss.connect(worker.addr()).await.unwrap();
+        wait_for_peers(&boss, 1).await;
+        Self {
+            _home: home,
+            _repo: repo,
+            _events: [we, be],
+            profile,
+            model,
+            worker,
+            boss,
+        }
+    }
+
+    /// Plan `text`'s run, in which `step` times out.
+    async fn run_cut_short(&self, text: &str, step: &str) -> RunRecord {
+        let text = format!("track: off\nretro: off\n{text}");
+        let run = run_saved(&self.boss, &self.profile, &text).await;
+        assert_timed_out(&run, step);
+        run
+    }
+
+    /// The run that resumes `run`, with `step` run again for at most `limit`.
+    async fn resume(&self, run: &RunRecord, step: &str, limit: &str) -> RunRecord {
+        let again = proofkin::resume::GoOn::Again {
+            on: None,
+            timeout: Some(limit.into()),
+            model: None,
+            effort: None,
+        };
+        let ask = proofkin::resume::Ask {
+            steps: [(step.to_owned(), again)].into(),
+            ..Default::default()
+        };
+        let (run, _) = resume_saved(&self.boss, &self.profile, &run.id, &ask).await;
+        run
+    }
+
+    /// What each task's model was given, in order, once both agents stopped.
+    async fn end(self) -> Vec<Given> {
+        self.boss.shutdown().await;
+        self.worker.shutdown().await;
+        std::mem::take(&mut *self.model.given.lock().unwrap())
+    }
+}
+
+fn assert_timed_out(run: &RunRecord, step: &str) {
+    let state = state_in(run, step);
+    assert!(
+        matches!(state, StepState::Failed { error, .. } if error.contains("timeout=20s")),
+        "{state:?}"
+    );
+}
+
+/// Asserts that `step` of `run` went on from `edits` edits on the worker that kept them, and that
+/// its result's patch adds each of `files`.
+fn assert_went_on(run: &RunRecord, step: &str, edits: u64, files: &[&str]) {
+    let record = run.steps.iter().find(|s| s.step.id == step).unwrap();
+    let StepState::Done {
+        verified: true,
+        patch: Some(patch),
+        ..
+    } = &record.state
+    else {
+        panic!("{:?}", record.state);
+    };
+    assert_eq!(
+        serde_json::to_value(&record.kept_work).unwrap(),
+        serde_json::json!({ "edits": edits, "member": "worker", "how": "member", "reason": null })
+    );
+    for file in files {
+        assert!(patch.contains(&format!("+++ b/{file}")), "{file}: {patch}");
+    }
+}
+
+fn add_file(folder: &Path, name: &str) {
+    std::fs::write(folder.join(name), format!("{name}\n")).unwrap();
+}
+
+fn stash(folder: &Path, more: &[&str]) {
+    let mut args = vec!["-c", "user.name=t", "-c", "user.email=t@t"];
+    args.extend(["stash", "push", "-q"]);
+    args.extend(more);
+    git(folder, &args);
+}
+
+/// Issue #4923: a resumed step stashes the edits it was given, then times out. It didn't undo
+/// them, so the next resume's model gets them again, all of them also when a plain `git stash`
+/// left the new file in the folder, and with what the step added after it stashed them.
+#[tokio::test]
+async fn a_resume_after_a_timeout_with_stashed_edits_has_the_earlier_edits() {
+    tokio::join!(
+        resumes_after_stashing(None, |_, folder| {
+            stash(folder, &["--include-untracked"]);
+            assert!(!folder.join("first.txt").exists());
+            Some(1)
+        }),
+        resumes_after_stashing(None, |_, folder| {
+            stash(folder, &[]);
+            assert!(folder.join("first.txt").exists());
+            Some(1)
+        }),
+        resumes_after_stashing(Some("own.txt"), |_, folder| {
+            stash(folder, &[]);
+            add_file(folder, "own.txt");
+            Some(1)
+        }),
+    );
+}
+
+/// The second attempt `stashes`, and adds file `own`, if any, after it.
+async fn resumes_after_stashing(own: Option<&str>, stashes: Turn) {
+    let run = TurnsRun::start(&[
+        |_, folder| {
+            std::fs::write(folder.join("README.md"), "demo\nedited\n").unwrap();
+            add_file(folder, "first.txt");
+            Some(2)
+        },
+        stashes,
+        |_, folder| {
+            add_file(folder, "last.txt");
+            None
+        },
+    ])
+    .await;
+    let text = "work @worker:app verify=test attempts=1 timeout=20s Finish the work";
+    let first = run.run_cut_short(text, "work").await;
+    let second = run.resume(&first, "work", "20s").await;
+    assert_timed_out(&second, "work");
+    let third = run.resume(&second, "work", "10m").await;
+
+    let given = run.end().await;
+    assert_eq!(given.len(), 3);
+    for (_, files) in &given[1..] {
+        assert_eq!(files["README.md"], "demo\nedited\n");
+        assert_eq!(files["first.txt"], "first.txt\n");
+    }
+    let mut all = vec!["README.md", "first.txt", "last.txt"];
+    if let Some(own) = own {
+        assert!(given[2].1.contains_key(own), "{:?}", given[2].1);
+        all.push(own);
+    }
+    let edits = if own.is_some() { 1 } else { 2 };
+    assert_went_on(&third, "work", edits, &all);
+}
+
+/// Issue #4923: a step done again for the changes its approver asked for times out. The resume
+/// goes on from what that attempt left, which has the work the approver saw too.
+#[tokio::test]
+async fn a_resume_goes_on_from_the_changes_a_sign_off_asked_for() {
+    use proofkin::agent::Answer;
+    let run = TurnsRun::start(&[
+        |_, folder| {
+            add_file(folder, "seen.txt");
+            None
+        },
+        |prompt, folder| {
+            assert!(prompt.contains("Add a changelog line"), "{prompt}");
+            add_file(folder, "changelog.txt");
+            Some(1)
+        },
+        |_, folder| {
+            add_file(folder, "last.txt");
+            None
+        },
+    ])
+    .await;
+    let answers = {
+        let boss = run.boss.clone();
+        tokio::spawn(async move {
+            let mut asked = 0;
+            while asked < 2 {
+                for approval in boss.approvals() {
+                    let (answer, note) = match asked {
+                        0 => (Answer::Changes, "Add a changelog line"),
+                        _ => (Answer::Approve, "Good now"),
+                    };
+                    boss.answer(approval.id, answer, note).await.unwrap();
+                    asked += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let text = "impl @worker:app verify=test attempts=1 timeout=20s Do the work\n\
+                ok after impl approve @me changes=1 Ship it?";
+    let first = run.run_cut_short(text, "impl").await;
+    let second = run.resume(&first, "impl", "10m").await;
+    timeout(wait(), answers).await.unwrap().unwrap();
+
+    let given = run.end().await;
+    assert_eq!(given.len(), 3);
+    let (_, files) = &given[2];
+    assert!(
+        files.contains_key("seen.txt") && files.contains_key("changelog.txt"),
+        "{files:?}"
+    );
+    let all = ["seen.txt", "changelog.txt", "last.txt"];
+    assert_went_on(&second, "impl", 1, &all);
+    let signed_off = state_in(&second, "ok");
+    assert!(
+        matches!(signed_off, StepState::Done { .. }),
+        "{signed_off:?}"
+    );
+}
+
+/// Issue #4923: a step that joins the work of two others times out. The resume joins them again,
+/// and its model brings in what the first attempt added from the branch its prompt names.
+#[tokio::test]
+async fn a_resumed_fan_in_goes_on_from_the_branch_with_its_cut_short_work() {
+    let run = TurnsRun::start(&[
+        |_, folder| {
+            add_file(folder, "a.txt");
+            None
+        },
+        |_, folder| {
+            add_file(folder, "b.txt");
+            None
+        },
+        |_, folder| {
+            assert!(folder.join("a.txt").exists() && folder.join("b.txt").exists());
+            add_file(folder, "half.txt");
+            Some(1)
+        },
+        |prompt, folder| {
+            let (_, named) = prompt.split_once("name ends with /").expect("a branch");
+            let (task, _) = named.split_once("-<stamp>").unwrap();
+            let pattern = format!("refs/heads/p2p/**/{task}-*");
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(folder)
+                .args(["for-each-ref", "--format=%(refname)", &pattern])
+                .output()
+                .unwrap();
+            let branches = String::from_utf8(out.stdout).unwrap();
+            let [branch] = branches.lines().collect::<Vec<_>>()[..] else {
+                panic!("{pattern}: {branches}");
+            };
+            git(folder, &["checkout", "-q", branch, "--", "half.txt"]);
+            add_file(folder, "last.txt");
+            None
+        },
+    ])
+    .await;
+    let text = "a @worker:app Write a\n\
+                b after a @worker:app Write b\n\
+                join after a,b @worker:app apply=a,b verify=test attempts=1 timeout=20s Join them";
+    let first = run.run_cut_short(text, "join").await;
+    let second = run.resume(&first, "join", "10m").await;
+
+    let given = run.end().await;
+    assert_eq!(given.len(), 4);
+    let (_, files) = &given[3];
+    assert!(
+        files.contains_key("a.txt") && files.contains_key("b.txt"),
+        "{files:?}"
+    );
+    let all = ["a.txt", "b.txt", "half.txt", "last.txt"];
+    assert_went_on(&second, "join", 1, &all);
+}
+
 /// The fake model, whose first review leaves a scratch file and never ends. It keeps what each
 /// later review was asked, and whether the fix and that scratch file were there.
 struct ReviewCutShort {

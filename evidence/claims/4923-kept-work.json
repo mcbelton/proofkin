@@ -1,0 +1,49 @@
+{
+  "claims": [
+    {
+      "id": "KEPT-WORK-STASHED-4923",
+      "area": "plans",
+      "claim": "A resumed step that stashed the edits it was given and then timed out didn't undo them (issue #4923): a stash made since it got them has them, so its member says it kept nothing new, also when a plain git stash left only the new files of those edits in its folder, and the next resume goes on from all of the earlier edits. What it added after it stashed them is handed on together with them. One that left nothing and no such stash, also when it dropped its own stash, did undo them, and the next starts over.",
+      "tests": [
+        "lib::worktree::a_stopped_task_that_stashed_the_work_it_was_handed_didnt_undo_it",
+        "lib::worktree::a_stopped_task_says_when_it_undid_the_work_it_was_handed",
+        "agents::a_resume_after_a_timeout_with_stashed_edits_has_the_earlier_edits"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-NOT-GIVEN-4923",
+      "area": "plans",
+      "claim": "A step tried again now on another member than the one that kept its work, whose patch can't be handed on, says on its card which work that member isn't given and why, such as that the patch may lack what an attempt before it left (issue #4923). Such a patch still isn't handed on as if it were all of the work.",
+      "tests": [
+        "lib::plan::retry_now::a_step_tried_again_now_elsewhere_says_which_work_it_isnt_given",
+        "lib::plan::retry_now::a_patch_that_may_lack_earlier_work_isnt_given_to_another_member"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-PLACEMENT-4923",
+      "area": "plans",
+      "claim": "On a squad with members on older releases, a resumed check goes to an available member that didn't make the work it checks, even if only the maker can take the check's kept patch, and a step queued on a busy member that can take its kept patch doesn't move to an idle one that can't (issue #4923).",
+      "tests": [
+        "lib::resume::kept_work::a_resumed_check_stays_independent_though_only_the_maker_can_take_its_patch",
+        "lib::resume::kept_work::a_queued_step_moves_only_to_a_member_that_can_take_its_patch"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-PREVIEW-4923",
+      "area": "plans",
+      "claim": "A resume's preview compares what a step's kept work was built on with what the step would start from now, as its dispatch does: when a step whose work it applies was done again in the same run, both say that it starts over, and why (issue #4923).",
+      "tests": [
+        "lib::resume::kept_work::a_preview_says_as_the_dispatch_that_a_step_on_work_done_again_starts_over"
+      ]
+    },
+    {
+      "id": "KEPT-WORK-REWORK-AND-FAN-IN-4923",
+      "area": "plans",
+      "claim": "A resume goes on from work cut short while a step was done again for the changes a sign-off asked for, and while a step joined the work of several others (issue #4923). The first's result has the work the approver saw, what the cut-short attempt added and what the resume adds. The second joins the steps' work again, and its prompt names the branch with what the cut-short attempt added, which its model brings in.",
+      "tests": [
+        "agents::a_resume_goes_on_from_the_changes_a_sign_off_asked_for",
+        "agents::a_resumed_fan_in_goes_on_from_the_branch_with_its_cut_short_work"
+      ]
+    }
+  ]
+}

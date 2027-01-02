@@ -4,6 +4,7 @@
 //! once: each goes with the part of it already there, so only what it adds is merged.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use super::{Plan, Resume, Step, StepState};
 use crate::llm::policy::repository_path;
@@ -659,6 +660,20 @@ pub(super) fn applied_work(
         merges,
     });
     Ok((Some(patch), fan_in, there))
+}
+
+/// What `step` starts from in a run of `plan` whose steps are in `states`, with the evidence runs
+/// in `runs_dir`, as it is sent: kept work of it built on other versions isn't gone on from (see
+/// [`super::Retries`]). None if work it applies is missing.
+pub(crate) fn starts_from(
+    plan: &Plan,
+    step: &Step,
+    states: &BTreeMap<String, StepState>,
+    runs_dir: &Path,
+) -> Option<BuiltOn> {
+    let earlier_run = |base: &str| super::base_patch(runs_dir, base).ok();
+    let (_, _, from) = applied_work(plan, step, states, earlier_run).ok()?;
+    Some(from)
 }
 
 /// How many attempts a fan-in makes when its step names none (#2974): a second, told what

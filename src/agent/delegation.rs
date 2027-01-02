@@ -436,6 +436,9 @@ pub(crate) enum LeftWork {
     Patch(String),
     /// A patch over [`MAX_PATCH_BYTES`], so it wasn't sent.
     TooLarge,
+    /// The commit it kept, as [`Self::Patch`] or, without one, [`Self::TooLarge`], which may lack
+    /// some of the unfinished work it was handed (#4923).
+    MayLack(Option<String>),
 }
 
 impl LeftWork {
@@ -448,6 +451,24 @@ impl LeftWork {
             _ if too_large => Self::TooLarge,
             Some(_) => Self::Nothing,
             None => Self::None,
+        }
+    }
+
+    /// This work, which may lack some of what its task was handed if `may_lack`.
+    pub(super) fn lacking(self, may_lack: bool) -> Self {
+        match self {
+            Self::Patch(patch) if may_lack => Self::MayLack(Some(patch)),
+            Self::TooLarge if may_lack => Self::MayLack(None),
+            left => left,
+        }
+    }
+
+    /// This work as if it lacked nothing, and whether it may.
+    pub(crate) fn whole(self) -> (Self, bool) {
+        match self {
+            Self::MayLack(Some(patch)) => (Self::Patch(patch), true),
+            Self::MayLack(None) => (Self::TooLarge, true),
+            left => (left, false),
         }
     }
 }

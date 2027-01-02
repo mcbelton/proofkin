@@ -56,6 +56,9 @@ impl KeptPatch {
     }
 }
 
+/// Why work with other work kept beside it isn't handed to another member.
+pub(super) const MAY_LACK_EARLIER: &str = "its patch may lack what an attempt before it left";
+
 impl CutWork {
     /// The patch of this work, kept in `runs_dir`, else why there is none to hand on.
     pub(crate) fn patch_in(&self, runs_dir: Option<&Path>) -> Result<String, String> {
@@ -78,7 +81,7 @@ impl CutWork {
         let patch = self.patch_in(runs_dir)?;
         match self.beside.is_empty() {
             true => Ok(patch),
-            false => Err("its patch may lack what an attempt before it left".into()),
+            false => Err(MAY_LACK_EARLIER.into()),
         }
     }
 }
@@ -162,6 +165,8 @@ pub(super) struct Left {
     pub(super) none_kept: bool,
     /// Its member said that, as it undid all of the unfinished work it was given.
     pub(super) undone: bool,
+    /// Its member said this work may lack some of the unfinished work it was given.
+    pub(super) may_lack: bool,
 }
 
 /// Takes the patch of a step's work from the member it was sent to, if its timeout cuts it
@@ -201,8 +206,12 @@ impl Taking {
 
     /// Keeps the patch for the step's run to find once the step ends ([`RunRetries::take_left`]).
     async fn take(self) {
-        let mut left = Left::default();
-        match self.watch.take(LEFT_WAIT).await {
+        let (work, may_lack) = self.watch.take(LEFT_WAIT).await.whole();
+        let mut left = Left {
+            may_lack,
+            ..Left::default()
+        };
+        match work {
             LeftWork::Patch(patch) => {
                 left.made = self.started.adds(&patch);
                 match KeptPatch::save(&self.runs_dir, &self.run, &patch) {
@@ -225,7 +234,7 @@ impl Taking {
             }
             LeftWork::Nothing => left.none_kept = true,
             LeftWork::Undone => (left.none_kept, left.undone) = (true, true),
-            LeftWork::None => {}
+            LeftWork::None | LeftWork::MayLack(_) => {}
         }
         self.retries.keep_left(&self.step, left);
     }

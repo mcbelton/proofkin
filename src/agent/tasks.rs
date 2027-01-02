@@ -1895,7 +1895,7 @@ impl Inner {
                     moved_rounds::apply_handed_whole(wt, &taken.patch, &taken.changes).await?;
                 let (note, took_up) = match applied {
                     Ok(()) => {
-                        left.took_up();
+                        wt.took_up().await;
                         let note = format!(
                             "goes on from the work {} kept, handed on here",
                             taken.member
@@ -3492,7 +3492,7 @@ fn left_work(left: &Handover) -> LeftWork {
         return LeftWork::Nothing;
     }
     let too_large = left.size().is_some_and(|size| size > MAX_PATCH_BYTES);
-    LeftWork::answered(left.take(), too_large)
+    LeftWork::answered(left.take(), too_large).lacking(left.may_lack_handed())
 }
 
 /// What a step's progress says once attempt `used` of `attempts` started over for `why`: it is
