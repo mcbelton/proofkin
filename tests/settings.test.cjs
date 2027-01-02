@@ -1992,6 +1992,7 @@ async function mergingCases() {
   assert.equal(state(freeze), "Off");
 
   // With live updates paused (#2619), reading the setting draws Tasks on Resume, not now.
+  answer("GET /api/plans/merge-freeze", { freeze: { by: "you", at_ms: Date.UTC(2026, 11, 6, 9) } });
   drawn = 0;
   let waits = null;
   sandbox.liveHold = (op) => { waits = op; return true; };
@@ -1999,6 +2000,9 @@ async function mergingCases() {
   assert.equal(drawn, 0);
   assert.deepEqual(plain(waits), { part: "tasks", count: 0 });
   delete sandbox.liveHold;
+  await S.loadMergeFreezeSetting();
+  assert.equal(drawn, 0, "unchanged, it draws nothing (#5173)");
+  answer("GET /api/plans/merge-freeze", { freeze: null });
   await S.loadMergeFreezeSetting();
   assert.equal(drawn, 1, "live, it draws Tasks at once");
 

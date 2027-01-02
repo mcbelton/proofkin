@@ -452,7 +452,8 @@ function taskGroupsBar() {
   if (!host || typeof paneFilterBar !== "function") return null;
   taskGroupsToolbar = paneFilterBar(taskGroupsSpec(), {
     win: taskGroupsOptions.win, storage: taskGroupsOptions.storage, profile: taskGroupsOptions.profile,
-    onChange: () => renderTasks(),
+    // A filter or a sort changes which cards show and where, not what one says (#5173).
+    onChange: () => renderTasks({ rows: true }),
   });
   host.replaceChildren(taskGroupsToolbar.node);
   return taskGroupsToolbar;
@@ -577,7 +578,7 @@ function taskGroupsDraw(list, tasks, links, cardOf, focused = null) {
   });
   if (focused) {
     const toggle = list.querySelector(`[data-group-toggle="${focused}"]`);
-    if (toggle && document.activeElement !== toggle) toggle.focus();
+    if (toggle && document.activeElement !== toggle) toggle.focus({ preventScroll: true });
   }
   const hiding = shown.size < items.length;
   taskGroupsShownKeys = hiding ? shown : null;

@@ -38,6 +38,7 @@ use tokio::task::JoinHandle;
 use crate::check_history::{BinaryRun, BinaryTime, CheckTime, TestRun, TestTimes, Took};
 use crate::check_slots::CheckSlots;
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
+use crate::plan::on_heap;
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::pulls::ci::{Loaded, included_files, test_modules};
 use crate::spec::CHANGED;
@@ -2662,16 +2663,18 @@ async fn run_limited(
         notes.insert(0, why);
         return (done(true, notes.join("\n")), skipped);
     }
-    let (mut ran, tests) = run_where_found(
-        slots,
-        dir,
-        tests,
-        env,
-        limits.build,
-        &mut until,
-        builds,
-        &mut progress,
-    )
+    let (mut ran, tests) = on_heap(|| {
+        run_where_found(
+            slots,
+            dir,
+            tests,
+            env,
+            limits.build,
+            &mut until,
+            builds,
+            &mut progress,
+        )
+    })
     .await;
     let tests: Vec<&Selected> = tests.iter().collect();
     if let Ok(slots) = slots {
@@ -2728,17 +2731,19 @@ async fn run_limited(
     let mut anyway: Vec<String> = Vec::new();
     let mut counted: Vec<String> = added.iter().map(|t| t.name.clone()).collect();
     if !existing.is_empty() {
-        match on_start(
-            slots,
-            dir,
-            &start,
-            &existing,
-            env,
-            limits.build,
-            &mut until,
-            builds,
-            &mut progress,
-        )
+        match on_heap(|| {
+            on_start(
+                slots,
+                dir,
+                &start,
+                &existing,
+                env,
+                limits.build,
+                &mut until,
+                builds,
+                &mut progress,
+            )
+        })
         .await
         {
             Ok(before) => {

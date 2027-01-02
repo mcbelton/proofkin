@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "LISTING-LOCKED-GOES-5217",
+      "area": "worktree",
+      "claim": "A step takes its worktree, and finds its branch free, even when another worktree's `locked` file goes while git lists the worktrees: the listing is run again (#5217).",
+      "tests": [
+        "lib::worktree::a_locked_file_that_goes_during_a_listing_doesnt_fail_the_step"
+      ]
+    },
+    {
+      "id": "LISTING-RETRIES-BOUNDED-5217",
+      "area": "worktree",
+      "claim": "A worktree listing that keeps failing because files of other worktrees' metadata went is run again five times at most, over 1.55 seconds, and then fails with git's last error (#5217).",
+      "tests": [
+        "lib::worktree::a_listing_runs_again_five_times_at_most_then_fails_with_gits_last_error"
+      ]
+    },
+    {
+      "id": "LISTING-RETRIES-ONLY-LISTINGS-5217",
+      "area": "worktree",
+      "claim": "Only a worktree listing that failed on a missing file of another worktree's metadata is run again: not one that failed for another reason or on its own worktree's metadata, and never a git worktree command that changes something (#5217).",
+      "tests": [
+        "lib::worktree::only_a_listing_that_another_worktrees_missing_file_failed_runs_again"
+      ]
+    }
+  ]
+}

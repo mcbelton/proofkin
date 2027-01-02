@@ -23,6 +23,7 @@ use crate::check_cost::Meter;
 use crate::check_slots::{CheckSlots, SlotWait};
 use crate::factory::routing::Fallback;
 use crate::llm::Provider;
+use crate::plan::on_heap;
 use crate::profile::{INHERITED_CREDENTIAL_VARS, MODEL_SHELL_VAR};
 
 /// Most model attempts a task may ask for (each failed check run starts another).
@@ -1199,16 +1200,18 @@ pub(crate) async fn run_check_options(
     options: &CheckOptions,
     progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<Duration>) {
-    run_check_with_output(
-        slots,
-        name,
-        command,
-        dir,
-        timeout,
-        output_tail,
-        options,
-        progress,
-    )
+    on_heap(|| {
+        run_check_with_output(
+            slots,
+            name,
+            command,
+            dir,
+            timeout,
+            output_tail,
+            options,
+            progress,
+        )
+    })
     .await
 }
 
@@ -1222,16 +1225,18 @@ pub(crate) async fn run_check_live(
     progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
     let slots = CheckSlots::for_user();
-    run_check_with_output(
-        slots.as_ref(),
-        name,
-        command,
-        dir,
-        timeout,
-        output_tail,
-        options,
-        progress,
-    )
+    on_heap(|| {
+        run_check_with_output(
+            slots.as_ref(),
+            name,
+            command,
+            dir,
+            timeout,
+            output_tail,
+            options,
+            progress,
+        )
+    })
     .await
     .0
 }
@@ -1264,7 +1269,9 @@ async fn run_check_with_output(
     let admission: Result<_> = async {
         let slots = slots.map_err(|e| anyhow!("{:#}", e))?;
         let history = slots.history(name, command);
-        let slot = if !options.exclusive && history.is_quick() {
+        // Changes without browser tests pass at once: they don't say what the next one takes.
+        let varies = crate::e2e::changed_script(command).is_some();
+        let slot = if !options.exclusive && !varies && history.is_quick() {
             None
         } else {
             Some(

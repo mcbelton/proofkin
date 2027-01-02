@@ -16,10 +16,11 @@ use tokio::sync::mpsc;
 use super::{Event, Inner, Served, TaskRun};
 use crate::checks_mcp::{TaskRuns, ToolCheck};
 use crate::evidence::{
-    CHECK_TIMEOUT, CheckProgress, CheckResult, Evidence, EvidenceKind, run_built_in_reporting,
-    run_check_reporting, sha256_hex,
+    CHECK_TIMEOUT, CheckOptions, CheckProgress, CheckResult, Evidence, EvidenceKind,
+    run_built_in_reporting, run_check_live, sha256_hex,
 };
 use crate::llm::LlmTask;
+use crate::plan::on_heap;
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::Share;
 use crate::worktree::Worktree;
@@ -35,6 +36,10 @@ pub(super) struct StepChecks<'a> {
     pub(super) runs: Option<&'a TaskRuns>,
     pub(super) dir: &'a Path,
     pub(super) timeout: Duration,
+    /// The commit the step started from, if known.
+    pub(super) start: Option<&'a str>,
+    /// Where a command's output also goes as it comes.
+    pub(super) live: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl StepChecks<'_> {
@@ -47,14 +52,17 @@ impl StepChecks<'_> {
         if let Some(runs) = self.runs
             && self.timeout == crate::checks_mcp::RUN_TIMEOUT
             && let Some(result) = runs
-                .reuse(self.dir, ToolCheck::Command(name, command))
+                .reuse(self.dir, ToolCheck::Command(name, command, self.start))
                 .await
         {
             return result;
         }
-        run_check_reporting(name, command, self.dir, self.timeout, report)
-            .await
-            .0
+        let options = CheckOptions {
+            env: crate::e2e::step_environment(command, self.start),
+            live: self.live.clone(),
+            ..CheckOptions::default()
+        };
+        run_check_live(name, command, self.dir, self.timeout, &options, report).await
     }
 
     pub(super) async fn changed(
@@ -69,7 +77,7 @@ impl StepChecks<'_> {
         {
             return result;
         }
-        crate::changed_tests::run(self.dir, start, ci, self.timeout, &[], report).await
+        on_heap(|| crate::changed_tests::run(self.dir, start, ci, self.timeout, &[], report)).await
     }
 }
 

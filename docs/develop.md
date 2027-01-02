@@ -321,6 +321,25 @@ an expected result. The limit defaults to 300 seconds; set `PROOFKIN_TEST_WAIT_S
 override it in nonnegative whole seconds. A passing test continues as soon as the result
 arrives. Keep timeouts that check absence or timing fixed, with a comment explaining why.
 
+## Browser tests on a worker
+
+The node tests and `cargo test` above don't open a browser. The web UI's browser tests are
+Playwright's, in `e2e/` ([The UX check](web-ui.md#the-ux-check)), and CI runs them in
+shards. A worker can run the ones a step's change touches, if its owner gives it a folder check for
+them (issue [#5195](https://github.com/mcbelton/proofkin/issues/5195); it applies once a
+release has the check, and no worker has it until its owner adds it):
+
+```powershell
+proofkin share add proofkin D:\src\proofkin --access full --worktrees `
+  --check test="cargo test --locked" --check e2e="node scripts/e2e-changed.mjs" --profile alice
+```
+
+It runs the specs the change adds or edits, and at most 6 that its table names for changed files
+of `ui/`, and passes at once when there are none. It needs Node.js 22.12 or later, `git`, the Rust
+toolchain, and the network when a package or the browser is missing. `proofkin doctor` says
+whether it can run. [Giving a worker the UX check](web-ui.md#giving-a-worker-the-ux-check) has the
+rest: what it sets up, its limits, how it fails, and what a run keeps of it.
+
 ## Evidence-driven development
 
 This section is about how Proofkin itself is built. To run EDD on your own projects with

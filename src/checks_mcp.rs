@@ -472,14 +472,19 @@ pub async fn deps_passed(server: &mut McpServer, dir: &Path) {
 /// The argument of [`server`] that names the commit check `changed` compares with.
 const CHANGED_FROM_ARG: &str = "--changed-from";
 
+/// The argument of [`server`] that names the commit the task started from, for its checks.
+const STEP_BASE_ARG: &str = "--step-base";
+
 /// Tells the server [`server`] made that the task's work now starts from `commit` (its
-/// worktree moved onto the repository's newer commit): its check `changed` compares with it,
-/// as the runtime's does. A server that doesn't offer `changed` stays as it is.
+/// worktree moved onto the repository's newer commit): its checks, `changed` too, compare with
+/// it, as the runtime's do. A server that wasn't given such a commit stays as it is.
 pub fn moved_to(server: &mut McpServer, commit: &str) {
-    if let Some(at) = server.args.iter().rposition(|arg| arg == CHANGED_FROM_ARG)
-        && let Some(arg) = server.args.get_mut(at + 1)
-    {
-        commit.clone_into(arg);
+    for name in [CHANGED_FROM_ARG, STEP_BASE_ARG] {
+        if let Some(at) = server.args.iter().rposition(|arg| arg == name)
+            && let Some(arg) = server.args.get_mut(at + 1)
+        {
+            commit.clone_into(arg);
+        }
     }
 }
 
@@ -712,7 +717,8 @@ impl RunLog {
 /// Only these two calls run the same check as the step verifier. In particular, a
 /// named-test build, a claims gate and a perf run without its baseline aren't candidates.
 pub(crate) enum ToolCheck<'a> {
-    Command(&'a str, &'a str),
+    /// Its name and command, and the commit the step started from, if known.
+    Command(&'a str, &'a str, Option<&'a str>),
     /// From where, and whether it leaves a selection too large for this worker to the pull
     /// request's CI.
     Changed(&'a Start<'a>, bool),
@@ -721,21 +727,21 @@ pub(crate) enum ToolCheck<'a> {
 impl ToolCheck<'_> {
     fn name(&self) -> &str {
         match self {
-            Self::Command(name, _) => name,
+            Self::Command(name, ..) => name,
             Self::Changed(..) => CHANGED,
         }
     }
 
     fn command(&self) -> &str {
         match self {
-            Self::Command(_, command) => command,
+            Self::Command(_, command, _) => command,
             Self::Changed(..) => "built-in changed",
         }
     }
 
     fn eligible(&self) -> bool {
         match self {
-            Self::Command(name, command) => {
+            Self::Command(name, command, _) => {
                 !crate::spec::is_built_in(name)
                     && !name.eq_ignore_ascii_case(crate::pulls::CLAIMS_CHECK)
                     && !matches!(*name, CLAIMS_GATE | crate::perf::CHECK)
@@ -759,7 +765,13 @@ impl ToolCheck<'_> {
         field(&mut hash, dir.as_os_str().as_encoded_bytes());
         field(&mut hash, self.name().as_bytes());
         let command = match self {
-            Self::Command(_, command) => *command,
+            Self::Command(_, command, start) => {
+                for (key, value) in crate::e2e::step_environment(command, *start) {
+                    field(&mut hash, key.as_bytes());
+                    field(&mut hash, value.as_bytes());
+                }
+                *command
+            }
             Self::Changed(start, ci) => {
                 field(&mut hash, start.commit.as_bytes());
                 for path in [start.prefix, start.repo, start.root] {
@@ -1017,6 +1029,10 @@ pub struct Offers {
     /// files, against the tests CI ran that this file lists, without running any test.
     #[arg(long, value_name = "FILE")]
     pub claims_tests: Option<PathBuf>,
+    /// The commit the task started from, which the check of its change's browser tests
+    /// compares with, as the runtime's does.
+    #[arg(long, value_name = "COMMIT")]
+    pub step_base: Option<String>,
 }
 
 impl Offers {
@@ -1102,6 +1118,9 @@ impl Offers {
         }
         if let Some(path) = &self.claims_tests {
             args.extend(["--claims-tests".to_owned(), path.display().to_string()]);
+        }
+        if let Some(commit) = &self.step_base {
+            args.extend([STEP_BASE_ARG.to_owned(), commit.clone()]);
         }
         args
     }
@@ -2208,18 +2227,25 @@ impl Checks {
                 (r, None)
             }
             Asked::Check(name) => {
-                let run = crate::evidence::run_check_in(
+                let command = &self.checks[name];
+                let start = self.offers.step_base.as_deref();
+                let options = crate::evidence::CheckOptions {
+                    env: crate::e2e::step_environment(command, start),
+                    ..Default::default()
+                };
+                let run = crate::evidence::run_check_options(
                     self.slots.as_ref(),
                     name,
-                    &self.checks[name],
+                    command,
                     &self.dir,
                     timeout,
+                    &options,
                     &mut count,
                 );
                 recorded(
                     runs_file.filter(|_| timeout == RUN_TIMEOUT),
                     &self.dir,
-                    ToolCheck::Command(name, &self.checks[name]),
+                    ToolCheck::Command(name, command, start),
                     run,
                     |_| true,
                 )
@@ -3256,7 +3282,7 @@ pub(crate) mod tests {
             text.starts_with("check lint failed (exit code 3, ") && text.contains("broken"),
             "{text}"
         );
-        let verify = |name| ToolCheck::Command(name, &server.checks[name]);
+        let verify = |name| ToolCheck::Command(name, &server.checks[name], None);
         let result = runs.reuse(dir.path(), verify("test")).await.unwrap();
         assert!(result.output.trim_end().ends_with("all good"));
         let different_env = crate::evidence::TOOL_EXTRAS
@@ -3265,9 +3291,12 @@ pub(crate) mod tests {
         assert!(different_env.is_none());
         assert!(runs.reuse(dir.path(), verify("lint")).await.is_none());
         assert!(
-            runs.reuse(dir.path(), ToolCheck::Command("test", "echo different"))
-                .await
-                .is_none()
+            runs.reuse(
+                dir.path(),
+                ToolCheck::Command("test", "echo different", None)
+            )
+            .await
+            .is_none()
         );
         let other = TaskRuns::in_folder(home.path()).unwrap();
         assert!(other.reuse(dir.path(), verify("test")).await.is_none());
@@ -3275,7 +3304,7 @@ pub(crate) mod tests {
         server.checks.insert("claims".into(), "echo pass".into());
         assert_eq!(call(&mut server, "claims").await["isError"], false);
         assert!(
-            runs.reuse(dir.path(), ToolCheck::Command("claims", "echo pass"))
+            runs.reuse(dir.path(), ToolCheck::Command("claims", "echo pass", None))
                 .await
                 .is_none()
         );
@@ -4012,7 +4041,9 @@ pub(crate) mod tests {
             ("test".to_owned(), "cargo test --locked".to_owned()),
         ]);
         let (repo, root) = (Path::new("/repos/app"), Path::new("/work/app"));
-        let offers = Offers::full_access(Some(("abc123", Path::new("sub/"))), repo, root, &folder);
+        let mut offers =
+            Offers::full_access(Some(("abc123", Path::new("sub/"))), repo, root, &folder);
+        offers.step_base = Some("abc123".into());
         assert_eq!(
             offers,
             Offers {
@@ -4024,6 +4055,7 @@ pub(crate) mod tests {
                 named_tests: true,
                 test_command: Some("cargo test --locked".into()),
                 claims_tests: None,
+                step_base: Some("abc123".into()),
             }
         );
         let program = Path::new("/opt/proofkin");
@@ -4036,6 +4068,7 @@ pub(crate) mod tests {
         moved_to(&mut started, "def456");
         let moved = Offers {
             changed_from: Some("def456".into()),
+            step_base: Some("def456".into()),
             ..offers
         };
         assert_eq!(read(&started).1, moved);
@@ -4909,10 +4942,38 @@ pub(crate) mod tests {
         runs.record_checks();
         let mut server = checks(&package).counting_in(runs.0.clone());
         assert_eq!(call(&mut server, "test").await["isError"], false);
-        let check = || ToolCheck::Command("test", &server.checks["test"]);
+        let check = || ToolCheck::Command("test", &server.checks["test"], None);
         assert!(runs.reuse(&package, check()).await.is_some());
         std::fs::write(repo.path().join("shared"), "c").unwrap();
         assert!(runs.reuse(&package, check()).await.is_none());
+    }
+
+    /// The model's run of a change's browser tests is told the commit the step started from, as
+    /// the runtime's is, and no other check is. The runtime takes its pass for its own only when
+    /// both started from the same commit.
+    #[tokio::test]
+    async fn the_tools_e2e_run_is_told_the_steps_start_and_reused_only_for_that_start() {
+        let repo = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        let says = "console.log(`base ${process.env.E2E_BASE ?? \"none\"}`);\n";
+        write_files(dir, &[("e2e-changed.mjs", says), ("other.mjs", says)]);
+        let command = "node e2e-changed.mjs";
+        let commands = BTreeMap::from([
+            ("e2e".to_owned(), command.to_owned()),
+            ("other".to_owned(), "node other.mjs".to_owned()),
+        ]);
+        let (runs, mut tool) = step_tool(dir, home.path(), commands);
+        tool.offers.step_base = Some("abc123".into());
+        let ran = call(&mut tool, "e2e").await;
+        assert!(text_of(&ran).contains("\n\nbase abc123"), "{ran}");
+        let other = call(&mut tool, "other").await;
+        assert!(text_of(&other).contains("\n\nbase none"), "{other}");
+
+        let from = |start| runs.reuse(dir, ToolCheck::Command("e2e", command, start));
+        assert!(from(Some("abc123")).await.is_some());
+        assert!(from(Some("def456")).await.is_none());
+        assert!(from(None).await.is_none());
     }
 
     /// Cargo aliases outside the checkout stand in for two versions of the test runner, so
@@ -4927,7 +4988,7 @@ pub(crate) mod tests {
             let alias = format!("[alias]\nnextest = \"{runner}\"\n");
             write_files(outside.path(), &[(".cargo/config.toml", &alias)]);
             let of = async |command| {
-                ToolCheck::Command("test", command)
+                ToolCheck::Command("test", command, None)
                     .snapshot(outside.path(), &repo)
                     .await
             };
