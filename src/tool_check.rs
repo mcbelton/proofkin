@@ -11,8 +11,9 @@ use futures_util::future::BoxFuture;
 
 use crate::llm::copilot::UPDATE_CLI;
 use crate::llm::copilot::step_shell::{Answer, NoSandbox, RUN_LIMIT, StepShell};
-use crate::llm::policy::tools::{NeededFor, Search, TOOLS, Tool, Version, version_in};
+use crate::llm::policy::tools::{NeededFor, RUST, Search, TOOLS, Tool, Version, version_in};
 use crate::protocol::ToolReport;
+use crate::work_drive::MissingDrive;
 
 /// What finds out about the tools, for a worker's report.
 pub trait ToolCheck: Send + Sync {
@@ -261,15 +262,33 @@ async fn check() -> (Vec<ToolReport>, Option<anyhow::Error>) {
 }
 
 /// `proofkin doctor`'s lines on the tools, and whether all work in a shell has what it needs on
-/// Windows. Elsewhere its verdict stays what it was without them.
-pub(crate) async fn doctor_lines() -> (Vec<String>, bool) {
+/// Windows. Elsewhere its verdict stays what it was without them. `missing`: the work drive that
+/// isn't mounted, whose own line stands for the tools it took away.
+pub(crate) async fn doctor_lines(missing: Option<&MissingDrive>) -> (Vec<String>, bool) {
     let (reports, no_shell) = check().await;
     let mut lines = Vec::new();
     if let Some(error) = no_shell {
         lines.push(format!("  A model's shell doesn't start here: {error:#}"));
     }
-    lines.extend(reports.iter().map(doctor_line));
+    lines.extend(tool_lines(&reports, missing));
     (lines, !cfg!(windows) || all_work_has_its_tools(&reports))
+}
+
+/// The lines of `reports`, without the tools that `missing` explains: those not found that were
+/// on it, and a Rust that says no version whose toolchains were. A tool that answers otherwise,
+/// such as with a version too old, is elsewhere, and keeps its line.
+fn tool_lines(reports: &[ToolReport], missing: Option<&MissingDrive>) -> Vec<String> {
+    let (not_found, no_version) = (Why::NotFound.text(), Why::NoVersion(None).text());
+    let explained = |report: &ToolReport| {
+        let (Some(missing), Some(why)) = (missing, &report.why) else {
+            return false;
+        };
+        let no_toolchain = report.name == RUST.name && why.starts_with(&no_version);
+        (*why == not_found && missing.explains(&report.name))
+            || (no_toolchain && missing.has_toolchains())
+    };
+    let shown = reports.iter().filter(|report| !explained(report));
+    shown.map(doctor_line).collect()
 }
 
 fn needed_for(report: &ToolReport) -> Option<NeededFor> {
@@ -338,9 +357,7 @@ pub(crate) fn cleaned(reports: Vec<ToolReport>) -> Vec<ToolReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::policy::tools::{
-        GIT, MSVC, NODE, POWERSHELL, RUST, WINDOWS_SDK, no_powershell,
-    };
+    use crate::llm::policy::tools::{GIT, MSVC, NODE, POWERSHELL, WINDOWS_SDK, no_powershell};
 
     /// What a tool printed in the sandbox, ending with `code`.
     fn said(text: &str, code: i64) -> Answer {
@@ -628,6 +645,73 @@ mod tests {
             ]
         );
         assert_eq!(lines.len(), TOOLS.len());
+    }
+
+    /// #5056: no advice to install what is on the missing work drive; the rest stays.
+    #[tokio::test]
+    async fn doctor_gives_no_advice_to_install_tools_a_missing_work_drive_took_away() {
+        use crate::work_drive::missing::tests::missing_w;
+        let not_found = || said("bash: command not found", 127);
+        let gone = [
+            (&NODE, not_found()),
+            (&RUST, not_found()),
+            (&MSVC, not_found()),
+        ];
+        let reports_gone = reports(&gone).await;
+        let missed = |reports: &[ToolReport], missing: Option<&MissingDrive>| {
+            let lines = tool_lines(reports, missing);
+            let missed = lines.iter().filter(|line| line.starts_with("  MISS"));
+            missed.cloned().collect::<Vec<_>>().join("\n")
+        };
+        let said = missed(&reports_gone, Some(&missing_w(true)));
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains(MSVC.help), "{said}");
+        let said = missed(&reports_gone, Some(&missing_w(false)));
+        assert!(
+            said.contains(NODE.help) && !said.contains(RUST.help),
+            "{said}"
+        );
+        let said = missed(&reports_gone, None);
+        for tool in [&NODE, &RUST, &MSVC] {
+            assert!(said.contains(tool.help), "{said}");
+        }
+
+        let hung = Answer {
+            hung: true,
+            ..not_found()
+        };
+        let said = missed(&reports(&[(&RUST, hung)]).await, Some(&missing_w(true)));
+        assert!(said.contains("didn't answer"), "{said}");
+    }
+
+    /// #5056: a tool that is there and won't do is no fault of the missing work drive, though
+    /// one of its name was there too; a rustup that finds no toolchain is.
+    #[tokio::test]
+    async fn doctor_keeps_what_is_wrong_with_a_tool_that_isnt_on_the_missing_work_drive() {
+        let missing = crate::work_drive::missing::tests::missing_w(true);
+        for (tool, answer, why) in [
+            (&NODE, said("v16.20.2", 0), "is too old"),
+            (
+                &POWERSHELL,
+                said("PowerShell 7.8.0-rc.1", 0),
+                "is a preview",
+            ),
+            (&NODE, said("Permission denied", 126), "can't be started"),
+            (&NODE, said("v24.18.0", 3), "but failed (exit code 3)"),
+            (&NODE, said("a syntax error", 1), "said no version"),
+            (&GIT, said("git: command not found", 127), "not found"),
+            (&RUST, said("Permission denied", 126), "can't be started"),
+        ] {
+            let lines = tool_lines(&reports(&[(tool, answer)]).await, Some(&missing));
+            let kept = |line: &String| line.starts_with("  MISS") && line.contains(why);
+            assert!(lines.iter().any(kept), "{} {why}: {lines:#?}", tool.name);
+        }
+        let no_toolchain = said("error: could not create home directory", 1);
+        let lines = tool_lines(&reports(&[(&RUST, no_toolchain)]).await, Some(&missing));
+        assert!(
+            !lines.iter().any(|line| line.contains("MISS")),
+            "{lines:#?}"
+        );
     }
 
     #[test]

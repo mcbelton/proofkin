@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "WORK-DRIVE-MISSING-5056",
+      "area": "setup",
+      "claim": "On Windows, when the drive of a profile's work folder, or of a toolchain cache a variable puts there, isn't mounted, one check gives one message with its letter and the profile, and the way back: restart Windows, or run proofkin setup work-drive. A folder missing on a drive that is there isn't a missing drive; another volume on the letter of the setup's own drive is. Proofkin doctor leaves out the advice to install the tools that aren't found and that drive explains: Rust when CARGO_HOME or RUSTUP_HOME is on it, and Node.js, Git or a tool of a folder's checks when PATH has a folder on it named for that tool. It keeps the others' lines, those of a tool the sandbox gave no answer of, and every line when the drive is there (issue #5056).",
+      "tests": [
+        "lib::setup::doctor_leaves_out_a_checks_tools_that_a_missing_work_drive_took_away",
+        "lib::tool_check::doctor_gives_no_advice_to_install_tools_a_missing_work_drive_took_away",
+        "lib::work_drive::missing::a_folder_missing_on_a_drive_that_is_there_is_no_missing_drive",
+        "lib::work_drive::missing::a_missing_cache_drive_explains_only_the_tools_on_it",
+        "lib::work_drive::missing::a_missing_work_folder_drive_is_named_with_its_profile_and_the_way_back"
+      ]
+    }
+  ]
+}
