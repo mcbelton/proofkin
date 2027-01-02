@@ -29,7 +29,10 @@
 // - `standin-rows`: a change to one stand-in message draws its row in Messages alone, the others
 //   and the focus untouched, as does a newer message coming first;
 // - `task-cards`: a Tasks card a live update keeps is drawn again as the clock it shows moves
-//   on: each minute while a peer reviews its pull request, and every card on a new day.
+//   on: each minute while a peer reviews its pull request, and every card on a new day; and a
+//   plan's as the merge order of any project of its family changes;
+// - `tasks-place`: whatever an update brings, a reader in the middle of 60 plans keeps the card in
+//   view at its height, the focus, and the elements of every card that says the same (#5173).
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -394,6 +397,26 @@ function reconcileCases() {
   Element.prototype.after = after;
   assert.equal(moves, 0);
 
+  // One row that moves down: only it moves, so text selected in any other row stays selected (a
+  // browser drops the selection of what leaves its place).
+  const order = (text) => draw([...text].map((id) => ({ id, name: id.toUpperCase() })));
+  for (const [from, to] of [["abc", "bac"], ["abcd", "bcad"], ["abcd", "bcda"], ["abc", "bxac"]]) {
+    order(from);
+    const moved = [];
+    const own = {};
+    for (const name of ["after", "before", "append", "prepend"]) {
+      own[name] = Element.prototype[name];
+      Element.prototype[name] = function counted(...rows) {
+        for (const r of rows) if (r instanceof Element && r.parentNode === list) moved.push(r.getAttribute("data-key"));
+        return own[name].apply(this, rows);
+      };
+    }
+    order(to);
+    Object.assign(Element.prototype, own);
+    assert.equal(keys().join(""), to);
+    assert.deepEqual(moved, ["a"], `${from} to ${to}: the rows moved`);
+  }
+
   // An update that answers a new row: it takes the old one's place, which is removed, and the
   // focus goes to its element of the same data-focus.
   const made = (item) => sandbox.el("li", {}, sandbox.el("button", { type: "button", "data-focus": "open", text: item.name }));
@@ -653,6 +676,8 @@ function standinRowsCases() {
 }
 
 function taskCardsCases() {
+  // A time says its day, as the page's does.
+  sandbox.stamp = (ms) => `T${ms} seen on ${sandbox.stampDay()}`;
   const reviewed = task(2, "running", {
     pull_request: { number: 7, url: "https://github.com/o/r/pull/7" },
     progress: { peer_reviews: [{ peer: "w1", state: "reviewing", since_ms: NOW - 2 * MIN }] },
@@ -698,6 +723,24 @@ function taskCardsCases() {
   sandbox.renderTasks({ rows: true });
   assert.deepEqual(continued(10), ["Continued in plan 40 · done"], "the card says the plan it goes on in ended");
 
+  // A plan of project web resumed by one of project shop: the card says each project's merge order,
+  // and says it again as the resumed run's project, not the first, changes its own.
+  const repos = (...slugs) => slugs.map((repo) => ({ repo }));
+  const opens = (id, plan, project, repo, more) => task(id, "failed", {
+    plan, step: `pr${id}`, pull_request: { title: "x" }, shape: { project, repo, repo_host: "github.com" }, finished_ms: NOW, ...more,
+  });
+  const order = (id) => planCard(id).querySelectorAll(".plan-pull-repos")
+    .map((list) => list.children.map((li) => li.children[0].textContent).join(" "));
+  const web = { name: "web", repos: repos("o/a", "o/b") };
+  sandbox.state.projects = [web, { name: "shop", repos: repos("o/c", "o/d") }];
+  sandbox.state.tasks = [opens(51, 50, "web", "o/a", { run: "r50" }), opens(52, 50, "web", "o/b", { run: "r50" }),
+    opens(61, 60, "shop", "o/c", { run: "r60", resumes: "r50" }), opens(62, 60, "shop", "o/d", { run: "r60", resumes: "r50" })];
+  sandbox.renderTasks();
+  assert.deepEqual(order(50), ["o/a o/b", "o/c o/d"]);
+  sandbox.state.projects = [web, { name: "shop", repos: repos("o/d", "o/c") }];
+  sandbox.renderTasks({ rows: true });
+  assert.deepEqual(order(50), ["o/a o/b", "o/d o/c"], "the card says the resumed run's project's new order");
+
   // A failed step a queued resume follows waits on no one; once its retry is cancelled in place
   // (the same task object), its family needs its owner, drawn whole.
   const queued = task(22, "failed", { plan: 20, step: "b", retry: { kind: "queued" }, finished_ms: NOW });
@@ -727,6 +770,10 @@ function taskCardsCases() {
   const first = box();
   first.focus();
   sandbox.renderTasks();
+  assert.equal(box(), first, "drawn whole, a card that says the same stays");
+  assert.equal(document.activeElement, first, "with its focus");
+  sandbox.state.tasks = [task(3, "done", { finished_ms: NOW, title: "Renamed" }), sandbox.state.tasks[1]];
+  sandbox.renderTasks();
   assert.notEqual(box(), first, "the card is made again");
   assert.equal(document.activeElement, box(), "its new checkbox has the focus");
   const toggle = $("#task-list").querySelector("[data-group-toggle]");
@@ -736,8 +783,315 @@ function taskCardsCases() {
   assert.equal(document.activeElement, toggle, "the group's draw leaves the focus where it is");
 }
 
+/// Issue #5173: where a reader of 60 plans is, whatever an update brings. The browser's part is
+/// played: each card has a height, the pane scrolls, and an element taken off the page loses the
+/// focus to <body>.
+async function tasksPlaceCases() {
+  const heights = new Map();
+  const pane = $("#tasks-pane");
+  const list = $("#task-list");
+  const planCards = () => list.querySelectorAll("[data-plan]");
+  const box = (top, height) => ({ x: 0, y: top, left: 0, right: 0, width: 400, top, height, bottom: top + height });
+  // Approval 1's card is above the list: its warning, once it shows, pushes the cards down.
+  const warning = document.createElement("p");
+  warning.setAttribute("id", "approval-review-error-1");
+  warning.hidden = true;
+  pane.append(warning);
+  sandbox.state.approvals = [{ id: 1 }];
+  // Where the panes are under each other, the page scrolls, with `above` px of it over Tasks.
+  const page = { scrollTop: 0, clientHeight: 800, above: 0 };
+  Element.prototype.getBoundingClientRect = function laidOut() {
+    if (this === pane) return box(0, 800);
+    if (this.matches(".pane-head")) return box(0, 40);
+    let top = 40 + (warning.hidden ? 0 : 90) - pane.scrollTop + page.above - page.scrollTop;
+    for (const card of planCards()) {
+      const height = heights.get(card.getAttribute("data-plan")) ?? 500;
+      if (card === this) return box(top, height);
+      top += height;
+    }
+    return box(0, 0);
+  };
+  const remove = Element.prototype.remove;
+  Element.prototype.remove = function removed() {
+    remove.call(this);
+    if (this.contains(document.activeElement)) document.activeElement = body;
+  };
+  // What the find hides (display: none) takes no focus.
+  const focus = Element.prototype.focus;
+  Element.prototype.focus = function focused(options) {
+    if (!this.closest(".pane-find-miss")) focus.call(this, options);
+  };
+  Object.assign(pane, { scrollTop: 0, scrollHeight: 30000, clientHeight: 800 });
+  let freeze = null;
+  const made = {};
+  const planNode = sandbox.planNode;
+  Object.assign(sandbox, {
+    getComputedStyle: () => ({ overflowY: "auto" }), openOverlaps: new Set(), openRounds: new Set(),
+    stepRetryRequests: new Set(), stepRetryErrors: new Map(), api: async () => ({ freeze }),
+    planNode: (id, ...rest) => {
+      made[id] = (made[id] ?? 0) + 1;
+      return planNode(id, ...rest);
+    },
+  });
+  const plan = (id, more = {}) => task(id * 10, "running", {
+    plan: id, step: "build", paused: { overlaps: [{ plan: 900, message: "Plan 900 changes it too", files: ["a.rs"] }] }, ...more,
+  });
+  const plans = Array.from({ length: 60 }, (_, i) => plan(100 + i));
+  sandbox.state.tasks = plans;
+  sandbox.renderTasks();
+  const card = (id) => list.querySelector(`[data-plan="${id}"]`);
+  const shared = () => card(130).querySelectorAll("summary").find((s) => s.textContent === "View shared files");
+  const offset = () => card(130).getBoundingClientRect().top;
+  const problems = [];
+  const check = (got, want, what) => {
+    if (got !== want) problems.push(`${what}: ${got}, not ${want}`);
+  };
+  /// The reader at plan 130, its disclosure open with the focus, as `act` brings an update.
+  const reading = async (what, act, { changed = [], whole = false, focus = "View shared files" } = {}) => {
+    pane.scrollTop += offset() - 60;
+    shared().parentNode.setAttribute("open", "");
+    shared().focus();
+    const before = new Map(planCards().map((n) => [n.getAttribute("data-plan"), n]));
+    for (const id of Object.keys(made)) delete made[id];
+    document.scrolledTo = null;
+    await act();
+    sandbox.flushRedraws();
+    check(document.scrolledTo, null, `${what}: what a focus scrolled to`);
+    check(offset(), 60, `${what}: the card in view's offset`);
+    const active = document.activeElement;
+    check(active === body ? "<body>" : active.textContent, focus, `${what}: the focus`);
+    const others = Object.keys(made).filter((id) => !changed.includes(Number(id)));
+    // Drawn whole, each card is made to see what it says, and those that say the same stay.
+    if (!whole) check(others.length, 0, `${what}: unchanged cards made`);
+    const replaced = planCards().filter((n) => {
+      const id = n.getAttribute("data-plan");
+      return before.has(id) && before.get(id) !== n && !changed.includes(Number(id));
+    });
+    check(replaced.length, 0, `${what}: unchanged cards replaced`);
+  };
+  const live = (tasks) => () => {
+    sandbox.state.tasks = tasks;
+    sandbox.requestRedraw("tasks", { rows: true });
+  };
+  sandbox.state.mergeFreeze = null;
+  plans.unshift(plan(99, { pull_request: { title: "x" } }));
+  sandbox.state.tasks = plans;
+  sandbox.renderTasks({ rows: true });
+  await reading("the merge freeze read again, unchanged", () => sandbox.loadMergeFreezeSetting());
+  await reading("the merges held", async () => {
+    freeze = { by: "Alice", at_ms: NOW };
+    await sandbox.loadMergeFreezeSetting();
+  }, { changed: [99] });
+  check(made[99], 1, "the merges held: the pull request step's card made");
+  // Reads that overlap, and one that a save overtakes: an older answer that comes last is dropped,
+  // so the setting and the card go on saying the same.
+  const api = sandbox.api;
+  const held = freeze;
+  const answers = [];
+  sandbox.api = () => new Promise((resolve, reject) => { answers.push({ resolve, reject }); });
+  const saysHeld = () => /held/i.test(card(99).textContent);
+  const agree = (want, what) => {
+    sandbox.flushRedraws();
+    check(Boolean(sandbox.state.mergeFreeze), want, `${what}: the setting says held`);
+    check(saysHeld(), want, `${what}: the card says held`);
+  };
+  agree(true, "before the reads");
+  const older = sandbox.loadMergeFreezeSetting();
+  const newer = sandbox.loadMergeFreezeSetting();
+  answers[1].resolve({ freeze: null });
+  await newer;
+  agree(false, "the newer read answered");
+  answers[0].resolve({ freeze: held });
+  await older;
+  agree(false, "the older read answered last");
+  const overtaken = sandbox.loadMergeFreezeSetting();
+  const save = sandbox.changeMergeFreezeSetting();
+  answers[3].resolve({ freeze: held });
+  await save;
+  answers[2].resolve({ freeze: null });
+  for (let i = 0; i < 5; i += 1) await null;
+  agree(true, "a read from before a save answered after it");
+  check(answers.length, 5, "and it is read again: reads and saves");
+  answers[4].resolve({ freeze: held });
+  await overtaken;
+  agree(true, "that read again answered");
+  // The newest read failed: the older one's answer is still the latest known.
+  const good = sandbox.loadMergeFreezeSetting();
+  const bad = sandbox.loadMergeFreezeSetting();
+  answers[6].reject(new Error("offline"));
+  await bad;
+  answers[5].resolve({ freeze: null });
+  await good;
+  agree(false, "the newest read failed");
+  sandbox.api = api;
+  await sandbox.loadMergeFreezeSetting();
+  agree(true, "read again");
+  await reading("a card above comes", live([...plans, plan(200)]), { changed: [200] });
+  await reading("a card above goes", live(plans), { changed: [200] });
+  heights.set("159", 1700);
+  await reading("a card above that grew is drawn", () => {
+    heights.set("159", 500);
+    pane.scrollTop += offset() - 60;
+    sandbox.state.tasks = plans.map((t) => (t.plan === 159 ? { ...t, progress: { text: "Much more" } } : t));
+    const draw = sandbox.planNode;
+    sandbox.planNode = (...args) => {
+      heights.set("159", 1700);
+      return draw(...args);
+    };
+    sandbox.requestRedraw("tasks", { rows: true });
+    sandbox.flushRedraws();
+    sandbox.planNode = draw;
+  }, { changed: [159] });
+  await reading("its own card changes", live(plans.map((t) => (t.plan === 130 ? { ...t, progress: { text: "Next" } } : t))), { changed: [130, 159] });
+  sandbox.state.tasks = plans;
+  sandbox.renderTasks({ rows: true });
+  await reading("the whole list drawn again", () => sandbox.renderTasks(), { whole: true });
+  // What a request of the owner's shows on one card: drawn whole, that card alone is replaced.
+  await reading("another plan pausing", () => {
+    sandbox.pauseRequests.set("140:", "Pausing…");
+    sandbox.renderTasks();
+  }, { whole: true, changed: [140] });
+  assert.match(card(140).textContent, /Pausing…/);
+  sandbox.pauseRequests.clear();
+  sandbox.renderTasks();
+  // Its steps opened since it was made, the card is kept with them; folded again too.
+  const steps = card(130).querySelector("details.plan-steps");
+  for (const open of [false, true]) {
+    if (open) steps.setAttribute("open", "");
+    else steps.removeAttribute("open");
+    sandbox.openPlans.set(130, open);
+    await reading(`drawn whole, its steps ${open ? "open" : "folded"}`, () => sandbox.renderTasks(), { whole: true });
+    check(card(130).querySelector("details.plan-steps") === steps && steps.hasAttribute("open"), open, `its steps, ${open ? "open" : "folded"}`);
+  }
+  // The filters' toolbar draws Tasks as this does: the cards it keeps are the same elements.
+  await reading("the sort changed and back", async () => {
+    const sort = document.querySelector("#task-filter-host select");
+    const was = sort.value;
+    for (const value of ["oldest", was]) {
+      sort.value = value;
+      await fire(sort, "change");
+    }
+  });
+  // What a card says of a peer, beyond its own task: only that card is drawn again.
+  vm.runInContext(fs.readFileSync(path.join(ui, "plan-priority.js"), "utf8"), sandbox, { filename: "plan-priority.js" });
+  vm.runInContext(statement("const MOVE_WAITING_PHASES"), sandbox, { filename: "app.js" });
+  const queued = plans.map((t) => (t.plan === 140 ? { ...t, progress: { phase: "queued" } } : t.plan === 141
+    ? { ...t, status: "waiting", card: { kind: "model", peer: "w1", model: { name: "m-1" } } } : t));
+  sandbox.state.tasks = queued;
+  sandbox.renderTasks();
+  const w1 = (place, more = {}) => peersOf([{
+    ...peer(1, 1), queue: { ranked: true, tasks: [{ origin: { plan: 140, step: "build" }, place }] }, ...more,
+  }]);
+  await reading("a step queued at a peer", () => send(w1(2)), { changed: [140] });
+  assert.match(card(140).textContent, /2nd in line on w1/);
+  await reading("its place moving up", () => send(w1(1)), { changed: [140] });
+  assert.match(card(140).textContent, /1st in line on w1/);
+  await reading("the same peers again", () => send(w1(1)));
+  const refusal = { provider: "copilot", model: "m-1", since_ms: NOW - MIN, skipped_until_ms: NOW + MIN };
+  await reading("a peer's model refused", () => send(w1(1, { model_warnings: [refusal] })), { changed: [141] });
+  assert.match(card(141).textContent, /refused m-1/);
+  // Above Tasks, a request's warning shows.
+  await reading("a sign-off left to the owner", () => send({ type: "approval-review-changed", id: 1, reason: "No answer" }));
+  assert.equal(warning.hidden, false);
+  // The card with the focus no longer matches the find, which hides it: the nearest that shows has it.
+  const found = (ids) => plans.map((t) => (ids.includes(t.plan) ? { ...t, progress: { text: "findme" } } : t));
+  const query = sandbox.paneFindQuery;
+  sandbox.paneFindQuery = () => "findme";
+  live(found([130, 140]))();
+  sandbox.flushRedraws();
+  shared().focus();
+  live(found([140]))();
+  sandbox.flushRedraws();
+  check(document.activeElement.closest("[data-plan]")?.getAttribute("data-plan"), "140", "its card hidden by the find, the focus is in plan");
+  // A card that says the same is kept as the find hides it, and the browser takes the focus off it
+  // at once or only as it next renders; a focus that went elsewhere meanwhile stays there.
+  const elsewhere = document.createElement("button");
+  body.append(elsewhere);
+  for (const [what, during, want] of [
+    ["before the browser drops the focus", () => {}, "140"],
+    ["once the browser dropped the focus", () => { document.activeElement = body; }, "140"],
+    ["the focus moved elsewhere", () => elsewhere.focus(), "elsewhere"],
+  ]) {
+    sandbox.paneFindQuery = query;
+    sandbox.renderTasks({ rows: true });
+    const kept = card(130);
+    shared().focus();
+    sandbox.paneFindQuery = () => "findme";
+    sandbox.keepTasksPlace(() => {
+      sandbox.renderTasks({ rows: true });
+      during();
+    });
+    check(card(130) === kept && kept.matches(".pane-find-miss"), true, `${what}: its card is kept, hidden`);
+    const at = document.activeElement;
+    check(at === elsewhere ? "elsewhere" : at.closest("[data-plan]")?.getAttribute("data-plan"), want, `${what}: the focus is in`);
+  }
+  elsewhere.remove();
+  sandbox.paneFindQuery = query;
+  // The toggle of a group that goes: the focus goes to Tasks' heading, not to some card.
+  live([...plans, task(5, "done", { finished_ms: NOW })])();
+  sandbox.flushRedraws();
+  const toggle = list.querySelectorAll("[data-group-toggle]").find((b) => b.getAttribute("data-group-toggle") !== "running");
+  toggle.focus();
+  live(plans)();
+  sandbox.flushRedraws();
+  check(toggle.isConnected, false, "the finished task's group stays");
+  check(document.activeElement.getAttribute("id"), "tasks-h", "its group gone, the focus is on");
+  // At its very top the pane stays there, so that what comes first shows.
+  pane.scrollTop = 0;
+  document.activeElement = body;
+  live([...plans, plan(201)])();
+  sandbox.flushRedraws();
+  check(pane.scrollTop, 0, "at the top, a card that comes first scrolls the pane by");
+  // But with the focus or selected text in a card, someone reads there.
+  live(plans)();
+  sandbox.flushRedraws();
+  sandbox.getSelection = () => ({ isCollapsed: false, anchorNode: planCards()[3].querySelector(".task-title") });
+  live([...plans, plan(201)])();
+  sandbox.flushRedraws();
+  check(pane.scrollTop, 500, "at the top with text selected in a card, a card that comes first scrolls the pane by");
+  delete sandbox.getSelection;
+  live(plans)();
+  sandbox.flushRedraws();
+  pane.scrollTop = 0;
+  // The panes under each other: the page scrolls. With Tasks wholly below the window, the reader is
+  // at what is above it, and nothing scrolls; a card's first pixel in view is enough to keep it.
+  const columns = sandbox.getComputedStyle;
+  sandbox.getComputedStyle = () => ({ overflowY: "visible" });
+  document.scrollingElement = page;
+  document.activeElement = body;
+  page.above = 2000;
+  const top = planCards()[0].getBoundingClientRect().top;
+  for (const [scrolled, want, what] of [
+    [300, 300, "Tasks far below the window"],
+    [top - 800, top - 800, "the first card right below the window"],
+    [top - 799, top - 299, "the first card's top in view"],
+  ]) {
+    page.scrollTop = scrolled;
+    live([...plans, plan(201)])();
+    sandbox.flushRedraws();
+    check(page.scrollTop, want, `${what}, a card that comes first leaves the page at`);
+    live(plans)();
+    sandbox.flushRedraws();
+  }
+  Object.assign(page, { scrollTop: 0, above: 0 });
+  sandbox.getComputedStyle = columns;
+  delete document.scrollingElement;
+  planCards()[0].querySelector("summary").focus();
+  live([...plans, plan(201)])();
+  sandbox.flushRedraws();
+  check(pane.scrollTop, 500, "at the top with the focus in a card, a card that comes first scrolls the pane by");
+  // Last, the disclosure gone: the card's heading has the focus. Then the card too: one still there.
+  const title = card(130).querySelector(".task-title").textContent;
+  await reading("the focused control goes", live(plans.map((t) => (t.plan === 130 ? { ...t, paused: null } : t))), { changed: [130], focus: title });
+  card(130).querySelector(".task-title").focus();
+  live(plans.filter((t) => t.plan !== 130))();
+  sandbox.flushRedraws();
+  assert.equal(problems.join("\n"), "", "the reader's place");
+  assert.ok(list.contains(document.activeElement), "the focused card gone, the focus is on one still in Tasks");
+}
+
 const sections = {
-  coalesce: coalesceCases, collapsed: collapsedCases, background: backgroundCases, details: detailsCases,
+  coalesce: coalesceCases, "tasks-place": tasksPlaceCases, collapsed: collapsedCases, background: backgroundCases, details: detailsCases,
   reconcile: reconcileCases, window: windowCases, chunks: chunksCases,
   "peer-rows": peerRowsCases, "needs-you-rows": needsYouRowsCases, "standin-rows": standinRowsCases,
   "task-cards": taskCardsCases,

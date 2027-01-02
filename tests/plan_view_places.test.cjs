@@ -1005,7 +1005,9 @@ async function dialogCases() {
   const opener = $("#plan-graph-btn-7");
   await viewGraph(7);
   assert.equal(focusedStep(), "design");
-  tasksAre(running());
+  const on = running();
+  on[1].progress = { ...on[1].progress, text: "editing src/main.rs" };
+  tasksAre(on);
   assert.notEqual($("#plan-graph-btn-7"), opener, "the plan's card was drawn again");
   await press("Escape");
   assert.ok(!dialog.open);
