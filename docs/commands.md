@@ -531,6 +531,63 @@ that helps. For example:
   is brought, the lines don't change that verdict.
 - **What each `MISS` means** and what helps: [troubleshooting](troubleshooting.md#a-tool-a-models-shell-needs-is-missing).
 
+### Doctor and project tools
+
+([#5035](https://github.com/mcbelton/proofkin/issues/5035); the design is
+[Versions per project](versions-per-project.md).) One repository can hold several projects that
+need different versions. `proofkin doctor --profile <name>` says for each project folder of each
+shared folder, and for each tool, which file asks for which version and whether this machine's
+own copy fits. For example, for a folder shared as `suite`:
+
+```text
+  Versions the project folders of profile boss ask for, and whether this machine's own fit:
+  MISS dotnet suite/platform  platform/global.json says 8.0.100; this machine has no .NET SDK on PATH
+  MISS python suite/runtime   runtime/pyproject.toml (requires-python) says >=3.11,<3.12; this machine's Python 3.13.1 doesn't fit
+  OK   node suite/web         web/.nvmrc says 20; this machine's Node 20.20.2 fits
+                              web/.nvmrc says 20, web/package.json (engines.node) says >=22; the first counts
+  OK   python suite/runtime/tool runtime/tool/.python-version says 3.13; this machine's Python 3.13.1 fits
+```
+
+- **Only information.** The lines don't change doctor's verdict or its other lines, such as
+  [other stacks' tools](lifecycle.md#other-stacks-tools). Nothing is installed.
+- **What a file says is shown as written.** A range such as `>=20` stays a range. What can't be
+  compared (`lts/iron`, `$(Framework)`, a URL in `packageManager`) has neither `OK` nor `MISS`,
+  even when the tool is missing, and no version is guessed for it. Such a URL isn't shown, as it
+  may hold a password or a token.
+- **A prerelease isn't its release.** An SDK `9.0.100-preview.1` doesn't meet a pin of `9.0.100`.
+  A minimum such as `rust-version` takes one: Rust `1.92.0-nightly` meets `1.92`.
+- **The machine's own** is what `PATH` finds. For Rust that is rustup's default toolchain; the
+  Rust lines above it say whether the one a folder pins is installed.
+- **Nothing of the repository runs.** Its files are only read, and links in it aren't followed.
+
+Within one folder, the first file in this order counts:
+
+| Tool | Files, in order |
+|---|---|
+| Node.js | `.nvmrc`, `.node-version`, `package.json` `devEngines.runtime`, `.tool-versions`, `mise.toml`, `engines.node` |
+| npm, pnpm, Yarn | `packageManager`, `devEngines.packageManager`, `engines.<name>`, else the lockfile's manager |
+| Python | `.python-version`, `.tool-versions`, `mise.toml`, `requires-python` |
+| .NET | `global.json`, else `TargetFramework(s)` in the `.csproj` files, then `Directory.Build.props` |
+| Rust | `rust-toolchain.toml`, `rust-toolchain`, `rust-version` as the minimum |
+| Go | `go.mod`, then `go.work`: in each `toolchain`, else `go` |
+| Java | `.java-version`, `.tool-versions`, `mise.toml` |
+
+- **Each tool on its own** comes from the nearest folder upward that asks for it, up to the top of
+  the shared folder. A folder that names its package manager has only that one: `engines.npm`
+  beside a named pnpm asks for nothing.
+- **Files that disagree** are named in a line below, as for `suite/web` above.
+- **`mise.toml` and `.tool-versions`:** only a plain version is taken, not `latest`, an alias, a
+  template, a path or an address.
+- **Java:** `8` and `1.8` are the same version.
+- **.NET:** `global.json` follows its `rollForward` (`latestPatch` when it has none), and counts
+  for the folders below it too. Without one, the SDK must build the highest target framework,
+  and the line names the project file that has it, with that file's own targets.
+  .NET Framework (`net48`) asks for no SDK.
+- **Where it doesn't look:** `.git`, `node_modules`, `.venv`, `target`, `vendor`, and what the
+  repository's `.gitignore` files and `.git/info/exclude` name, even a tracked file. It reads at
+  most 200 project folders, 8 levels below the top, and 256 KiB of a file. Doctor names each limit
+  it met and each file it couldn't read.
+
 ## Cancelling tasks
 
 `/cancel <n>` (or **Cancel** in the web UI) stops a task you started. For a delegated task
