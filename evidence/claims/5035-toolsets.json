@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "TOOLSETS-5035",
+      "area": "checks",
+      "claim": "Proofkin can tell which versions of Node, npm, pnpm, Yarn, Python, the .NET SDK, Rust, Go and Java each project folder of a checkout asks for, and in which file. Within a folder the first source in the order of docs/versions-per-project.md counts, and a later one that no version meets together with it is noted with both files' names; what a folder doesn't say comes from the nearest folder above that does, except that a folder that names its package manager has only that one, and a global.json above counts before a target framework, with a note where its SDK doesn't build that one. A range stays a range, packageManager keeps its hash, and a template, an MSBuild property or an address is never taken for a version (issue #5035).",
+      "tests": [
+        "lib::toolsets::each_folder_of_a_repository_gets_its_own_versions_and_their_files",
+        "lib::toolsets::within_a_folder_the_first_file_in_the_designs_order_counts",
+        "lib::toolsets::each_tool_comes_from_the_nearest_folder_upward_that_asks_for_it",
+        "lib::toolsets::files_of_one_folder_that_disagree_are_noted_with_both_names",
+        "lib::toolsets::a_package_manager_keeps_its_version_and_hash_but_never_an_address",
+        "lib::toolsets::dotnet_reads_a_commented_global_json_and_plain_target_frameworks"
+      ]
+    },
+    {
+      "id": "TOOLSETS-DOCTOR-5035",
+      "area": "checks",
+      "claim": "proofkin doctor --profile says for each project folder of a shared folder and each tool it asks for what it asks, in which file, and whether the machine's own version fits; a range is shown as the file has it, and what can't be compared is called neither a fit nor a misfit. It notes files that disagree and what wasn't read, and its lines on the tools the checks need stay as they were (issue #5035).",
+      "tests": [
+        "lib::setup::doctor_says_what_each_project_folder_asks_for_and_keeps_its_lines_on_the_checks_tools",
+        "lib::check_tools::doctor_keeps_unknown_versions_unknown_and_says_what_it_didnt_read"
+      ]
+    },
+    {
+      "id": "TOOLSETS-READ-5035",
+      "area": "security",
+      "claim": "Finding those versions only reads the checkout: it starts no program, runs no task, hook or plugin of a mise.toml, and follows no link out of the checkout. It passes over .git, node_modules, .venv, target, vendor and what the checkout's own ignore files name, looks at no more than 200 project folders and 8 levels below the top, and reads no more than 256 KiB of a file. It names each limit it met, each link in a version file's place and each broken file, and the other folders still resolve (issue #5035).",
+      "tests": [
+        "lib::toolsets::a_mise_file_gives_plain_versions_and_nothing_in_it_runs",
+        "lib::toolsets::links_are_never_followed_out_of_the_checkout",
+        "lib::toolsets::folders_of_packages_and_what_git_ignores_are_passed_over",
+        "lib::toolsets::past_a_limit_it_says_so_and_keeps_what_it_found",
+        "lib::toolsets::broken_and_oversized_files_are_named_and_the_other_folders_still_resolve"
+      ]
+    }
+  ]
+}
