@@ -19,7 +19,7 @@
       ]
     },
     {
-      "id": "TOOLSETS-READ-5035",
+      "id": "TOOLSETS-LIST-5035",
       "area": "checks",
       "claim": "Proofkin takes a version from a list only in a mise.toml, reads the named character classes of a .gitignore as git does, and asks a tool its version with the folders its own PATH leads to, an empty one too (issue #5035).",
       "tests": [
