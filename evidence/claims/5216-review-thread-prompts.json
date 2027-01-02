@@ -8,6 +8,7 @@
         "lib::pulls::reviews::a_threads_code_is_the_hunks_end_within_both_limits",
         "lib::pulls::reviews::a_short_discussion_is_whole_and_comes_before_its_code",
         "lib::pulls::reviews::a_long_discussion_keeps_its_ends_whole_and_counts_what_it_leaves_out",
+        "lib::pulls::reviews::a_discussion_of_exactly_the_limit_is_whole",
         "lib::pulls::reviews::a_rounds_prompt_has_the_comments_in_order_then_the_end_of_the_code",
         "lib::pulls::peer_review::a_fix_check_reads_the_commented_code_and_one_that_cant_tell_leaves_the_thread",
         "lib::signoff::a_declined_threads_prompt_has_the_reply_then_the_end_of_the_code",

@@ -19,16 +19,22 @@ use crate::inbox::actions::handlers::ActionKind;
 use crate::inbox::actions::runs::{On, Runs, Status};
 use crate::inbox::triage::one_line;
 use crate::inbox::{Ref, cut};
-use crate::pulls::reviews::{MAX_THREAD_TEXT_CHARS, thread_text};
+use crate::pulls::reviews::{MAX_THREAD_TEXT_CHARS, PageInfo, thread_text};
 use crate::standin::{Asking, ModelUse, stand_in_label};
 
 /// The step the model is asked for when it answers the replies on the handler's threads.
 pub const REPLIES_STEP: &str = "inbox review replies";
-/// GitHub's GraphQL query of a pull request's review threads, with their comments.
+/// GitHub's GraphQL query of a pull request's review threads, with the first page of their
+/// comments.
 const THREADS_QUERY: &str = "query ReviewThreads($owner: String!, $name: String!, $number: \
     Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
     reviewThreads(first: 100) { nodes { id isResolved path line originalLine comments(first: \
-    50) { nodes { databaseId body diffHunk author { login } pullRequestReview { databaseId } } } } } } } }";
+    50) { pageInfo { hasNextPage endCursor } nodes { databaseId body diffHunk author { login } \
+    pullRequestReview { databaseId } } } } } } } }";
+/// GitHub's GraphQL query of a later page of a review thread's comments.
+const COMMENTS_QUERY: &str = "query ReviewThreadComments($id: ID!, $after: String!) { node(id: \
+    $id) { ... on PullRequestReviewThread { comments(first: 100, after: $after) { pageInfo { \
+    hasNextPage endCursor } nodes { body author { login } } } } } }";
 
 /// What the handler proposed on a pull request, as its runs keep it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -163,14 +169,7 @@ pub(in crate::inbox::actions) async fn own(
         let data = repository.graphql(THREADS_QUERY, variables).await?;
         let threads = &data["repository"]["pullRequest"]["reviewThreads"]["nodes"];
         for thread in threads.as_array().into_iter().flatten() {
-            let comments: Vec<&Value> = thread["comments"]["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .collect();
-            let Some(first) = comments.first() else {
-                continue;
-            };
+            let first = &thread["comments"]["nodes"][0];
             let review = first["pullRequestReview"]["databaseId"].as_u64();
             if !review.is_some_and(|review| posted.reviews.contains(&review)) {
                 continue;
@@ -181,6 +180,7 @@ pub(in crate::inbox::actions) async fn own(
                 node: thread["id"].as_str().map(str::to_owned),
                 thread: None,
             };
+            let comments = all_comments(repository, thread).await?;
             let said = comments[1..].iter().map(|comment| {
                 let who = comment["author"]["login"].as_str().unwrap_or("someone");
                 (who, comment["body"].as_str().unwrap_or_default())
@@ -259,6 +259,31 @@ pub(in crate::inbox::actions) async fn own(
     }
     found.truncate(MAX_THREADS);
     Ok(found)
+}
+
+/// Every comment of the review thread `thread` of [`THREADS_QUERY`]'s answer, oldest first, its
+/// later pages read from GitHub: a page it can't read fails, since an answer there could be
+/// what settles the replies before it.
+async fn all_comments(repository: &Repository, thread: &Value) -> Result<Vec<Value>, String> {
+    let mut comments = Vec::new();
+    let mut page = thread["comments"].clone();
+    let mut cursor: Option<String> = None;
+    loop {
+        let Value::Array(nodes) = page["nodes"].take() else {
+            return Err("GitHub didn't give all the comments of a review thread".to_owned());
+        };
+        comments.extend(nodes);
+        cursor = PageInfo::deserialize(&page["pageInfo"])
+            .map_err(anyhow::Error::from)
+            .and_then(|info| info.next(cursor.as_deref()))
+            .map_err(|e| format!("reading a review thread's comments: {e:#}"))?;
+        if cursor.is_none() {
+            return Ok(comments);
+        }
+        let variables = json!({ "id": thread["id"], "after": cursor });
+        let mut data = repository.graphql(COMMENTS_QUERY, variables).await?;
+        page = data["node"]["comments"].take();
+    }
 }
 
 /// The handler's own thread at `at`, on line `line` of `path`, that `first` began, still `open`

@@ -327,6 +327,46 @@ async fn a_new_heads_review_resolves_the_threads_it_fixed_and_answers_those_that
     );
 }
 
+/// The owner's answer in a thread settles the replies before it wherever it is: here past the
+/// first two pages of the thread's comments, as GitHub gives them. The new head's review gets
+/// only Ben's reply after it.
+#[tokio::test]
+async fn an_owners_answer_past_the_first_pages_of_a_thread_settles_the_replies_before_it() {
+    let squad = Squad::new(policies(false));
+    let passed = json!([check_run("build", Some("success"))]);
+    let runs = [head_of(12), moved(12)].map(|head| (head, passed.clone()));
+    squad.github(hub(widgets_at(&head_of(12)), keyed(runs.to_vec())));
+    squad.asks("t1", &format!("Could you review {}?", widgets_pr(12)));
+    let model = Model::new(vec![replies("Thanks, Ada! I left a comment.")]);
+    squad.look(&model).await;
+    let found = json!([{
+        "path": "src/cache.rs", "line": 2, "text": "cache() keeps every entry: cap it at 100.",
+    }]);
+    squad.ends(1, &reviewed("Adds a widget cache.", found));
+    assert_eq!(squad.look(&model).await.runs, 1);
+
+    squad.github(|kept| {
+        kept["pulls"] = widgets_at(&moved(12));
+        let said = |id: usize, login: &str, body: String| json!({ "id": id, "to": 301, "user": { "login": login }, "body": body });
+        let mut all: Vec<Value> = (1..=160)
+            .map(|n| said(900 + n, "ben", format!("Settled question {n}.")))
+            .collect();
+        all.push(said(1100, "octo", "I answered all of these.".to_owned()));
+        all.push(said(1101, "ben", "Capped it at 100.".to_owned()));
+        kept["replies"] = json!(all);
+    });
+    squad.alice().at(NOW + 5 * MINUTE);
+    squad.asks(
+        "t2",
+        &format!("Ben pushed to {}: look again?", widgets_pr(12)),
+    );
+    assert_eq!(squad.look(&model).await.waiting, 1);
+    let plans = squad.web.plans();
+    let thread = "  E1, on src/cache.rs line 2: cache() keeps every entry: cap it at 100.\n\n  \
+                  ben replied: Capped it at 100.\n\n  On this code";
+    assert!(plans[1].contains(thread), "{}", plans[1]);
+}
+
 /// Each head is reviewed once: asked again about a pull request whose head was reviewed, the
 /// handler starts no review and posts nothing again, and its model, offered only the reply, is
 /// told that the review stands.

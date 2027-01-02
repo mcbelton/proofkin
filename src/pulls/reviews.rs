@@ -1353,13 +1353,13 @@ pub(super) struct Page<Node> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct PageInfo {
+pub(crate) struct PageInfo {
     has_next_page: bool,
     end_cursor: Option<String>,
 }
 
 impl PageInfo {
-    pub(super) fn next(self, previous: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn next(self, previous: Option<&str>) -> Result<Option<String>> {
         if !self.has_next_page {
             return Ok(None);
         }
@@ -2239,7 +2239,12 @@ pub(crate) fn thread_text(comments: &[String], hunk: &str, max: usize) -> String
     if !code.is_empty() {
         code = format!("On this code, which ends at the commented line:\n{code}");
     }
-    let size = |part: &str| part.chars().count() + 2;
+    // Each part that isn't empty, with the blank line after it, which the last doesn't have.
+    let size = |part: &str| match part.chars().count() {
+        0 => 0,
+        chars => chars + 2,
+    };
+    let max = max.saturating_add(2);
     let all = comments.iter().map(|part| size(part)).sum::<usize>() + size(&code);
     let mut from = 1;
     if let [first, between @ .., last] = comments
@@ -4224,6 +4229,31 @@ mod tests {
             parts.push("On this code, which ends at the commented line:\n+commented();".to_owned());
             assert!(text == parts.join("\n\n"), "{size}: {text}");
             assert_eq!(text.chars().count() <= MAX_THREAD_TEXT_CHARS, size == 1000);
+        }
+    }
+
+    /// Issue #5216: a discussion of exactly the limit, its blank lines counted, is there whole,
+    /// with code and without; one character more leaves out the comment between.
+    #[test]
+    fn a_discussion_of_exactly_the_limit_is_whole() {
+        for hunk in ["", "+commented();"] {
+            let code = match hunk {
+                "" => String::new(),
+                _ => format!("\n\nOn this code, which ends at the commented line:\n{hunk}"),
+            };
+            let between = MAX_THREAD_TEXT_CHARS - 6000 - 4 - code.chars().count();
+            let said = |between: usize| ["a".repeat(3000), "é".repeat(between), "c".repeat(3000)];
+
+            let whole = said(between);
+            let text = thread_text(&whole, hunk, MAX_THREAD_TEXT_CHARS);
+            assert_eq!(text.chars().count(), MAX_THREAD_TEXT_CHARS, "{hunk:?}");
+            assert!(text == whole.join("\n\n") + &code, "{hunk:?}: {text}");
+
+            let over = said(between + 1);
+            let text = thread_text(&over, hunk, MAX_THREAD_TEXT_CHARS);
+            let left_out = "(1 comment after the first is left out here.)";
+            let kept = [over[0].as_str(), left_out, over[2].as_str()].join("\n\n") + &code;
+            assert!(text == kept, "{hunk:?}: {text}");
         }
     }
 
