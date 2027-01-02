@@ -215,6 +215,18 @@ of it:
   merges on its own a plan's pull request that changes `.proofkin/`, even with automatic
   merges on: it leaves the merge to you
   ([changes to `.proofkin/` wait for you](plans.md#what-the-boss-does-by-itself)).
+- A skill that fits in a plan's pull request can go over the limit once merged, as its base
+  branch grew it too. The pull request step measures each skill it changes as merged into the
+  base as it is now, and its card warns before anyone merges it, you included: *repository
+  skill .proofkin/skills/review.md would be 65,774 bytes once merged into main, over the 65,536
+  byte limit: steps would leave it out*. It only warns: shorten the skill, or merge it anyway.
+  When the size can't be measured, as while the pull request conflicts with its base, or has a
+  new head whose base can't be read, the card says so. Azure DevOps gives the base only once a
+  pull request's policies pass: until then, a new head's card says that the size isn't known
+  instead of the last head's size. The boss measures it too when it watches
+  the pull request without its peer, also while its checks run or fail, unless it has no linked
+  clone of the repository. A peer on an older release doesn't warn. For a lessons pull request,
+  see [below](#the-boss-merges-lessons).
 - Beside its skills, a repository can keep its plan conventions in
   `.proofkin/plan-conventions.md`. The plan drafter applies them to the plans it drafts for
   the repository's folders (see [plan-conventions.md](plan-conventions.md)).
@@ -653,6 +665,21 @@ head it fails on, with the pull request's link and the failing checks' names, ea
 span. A lessons pull request isn't a plan step, so no CI-fix round runs for it by itself;
 apart from the [repair](#the-boss-has-lessons-pull-requests-repaired) below, it waits until you
 or someone else edits the line.
+
+**When the merged skill would be over its limit, the pull request says so**
+([#5014](https://github.com/mcbelton/proofkin/issues/5014)). At each look, whatever the merge
+setting, the boss measures the skill as merged into the branch as it is now, even when the pull
+request didn't change and its checks passed. Over 65,536 bytes, it comments with the skill, its
+merged size and the limit, and fails the head's `proofkin` status. One retargeted to another
+branch isn't measured. Unless merging is `off` or you hold it, the boss then puts the newest
+lessons back in the queue until the rest fit once merged, keeping any the branch has too. When
+none fits, as when the branch's skill is over the limit already, it closes the pull request,
+rejecting no lesson, and those the branch doesn't have wait for a
+[compaction](#the-boss-offers-a-compaction-of-the-development-skill). If GitHub doesn't close
+it, the boss keeps it as its open pull request and tries again at each look. A compaction, a
+pull request with other changes than its lessons, or one for which no compaction can make room,
+as when the branch's skill has no lessons, is left to you. The status passes again once the
+skill fits and the other checks pass, or goes back to the failed or pending one it replaced.
 
 Each repository's merge setting decides who merges it. For a compaction, `auto` works
 like `ask`:

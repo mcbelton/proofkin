@@ -1,0 +1,44 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-MERGED-SIZE-ON-BASE-5014",
+      "area": "github",
+      "claim": "When the boss closes a lessons pull request because none of its lessons fits once merged, only the lessons its base doesn't have go back to the queue. Those the base has already neither wait again nor are rejected (#5014).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lesson_the_base_has_doesnt_wait_again_once_its_pull_request_makes_way"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-DROPS-ALL-OTHERS-5014",
+      "area": "github",
+      "claim": "When the merged skill fits only without all of the lessons its base lacks, the boss drops them all from a lessons pull request that has a lesson the base has too, and leaves it open with that one (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::all_lessons_the_base_lacks_are_dropped_when_the_skill_fits_only_without_them"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-LOST-PUSH-UNLISTED-5014",
+      "area": "github",
+      "claim": "The boss finds that GitHub took the commit that drops lessons, though its reply was lost, by comparing it with the pull request's final head: also when GitHub's list of at most 250 commits leaves it out, an owner's close rejects none of the dropped lessons (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::lessons_dropped_by_a_lost_push_github_no_longer_lists_arent_rejected"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-LOST-PUSH-NOT-LOCAL-5014",
+      "area": "github",
+      "claim": "Once a lessons pull request merged or closed, the lessons dropped by a push whose reply was lost go back to the queue also when the boss's clone no longer has that commit (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::lessons_dropped_by_a_lost_push_the_clone_no_longer_has_go_back_to_the_queue"
+      ]
+    },
+    {
+      "id": "PLAN-PULL-SKILL-SIZE-HELD-BASE-5014",
+      "area": "github",
+      "claim": "When a plan's pull request on Azure Repos moves to a new head that policies hold, so that Azure DevOps doesn't give its base, its step's card no longer shows the merged skill size of the earlier head, but says that the size isn't known (#5014).",
+      "tests": [
+        "azure_repos::on_azure_repos_a_new_head_waiting_for_policies_drops_the_last_heads_skill_size"
+      ]
+    }
+  ]
+}

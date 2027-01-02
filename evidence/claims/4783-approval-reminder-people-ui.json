@@ -1,0 +1,28 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-REMINDER-UI-4783",
+      "area": "web-ui",
+      "claim": "In Settings, a repository's reminder to code owners is off at first, its fields show only while it is on, and a wrong number, day or time is said at its field before anything is sent to the agent; a time zone the agent doesn't know is said at that field, which keeps what was typed. Its row says when it reminds and within which hours, each with its own Reset. Tested on a fake page with a fake API.",
+      "tests": [
+        "ui::approval_reminders_are_off_at_first_and_their_hours_are_checked_before_they_are_saved"
+      ]
+    },
+    {
+      "id": "APPROVAL-PEOPLE-UI-4783",
+      "area": "web-ui",
+      "claim": "The dialog of a repository's messages says how many people its CODEOWNERS names are confirmed, or why that can't be read. Confirm people… saves who a login is only once the owner agreed to it in the agent's words, and removes a person only once the owner confirmed it; both questions open on Cancel. Names show as text. Tested on a fake page with a fake API.",
+      "tests": [
+        "ui::code_owners_are_confirmed_and_removed_only_after_the_owner_is_asked"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-CARD-4783",
+      "area": "web-ui",
+      "claim": "A pull request step's card says when the reminder of its message is due and then what became of it, for the channel and for the mail. Don't remind asks first, opening on Cancel, and one press stops both. Tested on a fake page with a fake API.",
+      "tests": [
+        "ui::a_steps_card_says_when_its_reminder_is_due_and_dont_remind_asks_first"
+      ]
+    }
+  ]
+}

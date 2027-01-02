@@ -3,16 +3,21 @@
 //! from a file in a repository, so what a pull request changes can't turn them on.
 //!
 //! They are the repository's own, by its host, owner and name: one name can be on two hosts.
-//! A repository has three, each with its [`Origin`] and its own Reset, and each change is
+//! A repository has six, each with its [`Origin`] and its own Reset, and each change is
 //! recorded in the settings history (see [`crate::settings_history`]):
 //!
-//! - whether messages are sent (by default off), which needs a channel;
+//! - whether messages are sent (by default off), which needs a channel or mail;
 //! - the one Teams channel they go to (by default none);
-//! - whether they mention the whole channel (by default not).
+//! - whether they mention the whole channel (by default not);
+//! - whether they also go by mail to the people who can approve (by default not, also while a
+//!   channel gets them);
+//! - whether one reminder follows, and after how many working hours (by default off);
+//! - the working hours that counts (by default Monday to Friday, 9 to 17, by the boss's clock).
 //!
 //! What a repository's settings come to is its [`Effective`] value: they, and what limits them:
 //! where the repository is connected, the tenant's Work IQ policy and Work IQ's budgets. The
-//! most restrictive wins, and it is named.
+//! most restrictive wins, and it is named. What stops only the channel, as its refused posts do,
+//! doesn't stop the mail (see [`Limit::stops`]).
 //!
 //! Every repository the boss's pull request steps can work on is listed, also one that only a
 //! worker's folder is connected to (see [`Connections`]). One that is connected nowhere any
@@ -25,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::outbox;
+use super::reminder::{Remind, Reminder, WorkingHours};
 use crate::agent::PeerInfo;
 use crate::github::RepoStore;
 use crate::inbox::repos::{ChannelRef, Invalid};
@@ -50,10 +56,27 @@ pub enum Setting {
     On,
     Channel,
     MentionChannel,
+    Mail,
+    Remind,
+    WorkingHours,
+}
+
+/// A way a message goes out. Each has its own log and its own outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Channel,
+    Mail,
 }
 
 impl Setting {
-    pub const ALL: [Self; 3] = [Self::On, Self::Channel, Self::MentionChannel];
+    pub const ALL: [Self; 6] = [
+        Self::On,
+        Self::Channel,
+        Self::MentionChannel,
+        Self::Mail,
+        Self::Remind,
+        Self::WorkingHours,
+    ];
 
     /// Its name, as the file, the settings history and an [`Invalid`] value name it.
     pub fn name(self) -> &'static str {
@@ -61,6 +84,9 @@ impl Setting {
             Self::On => "on",
             Self::Channel => "channel",
             Self::MentionChannel => "mention_channel",
+            Self::Mail => "mail",
+            Self::Remind => "remind",
+            Self::WorkingHours => "working_hours",
         }
     }
 }
@@ -76,6 +102,12 @@ pub struct RepoMessages {
     channel: Option<ChannelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mention_channel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remind: Option<Remind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    working_hours: Option<WorkingHours>,
     /// Settings a newer release wrote, kept as they are.
     #[serde(flatten)]
     newer: Map<String, Value>,
@@ -89,6 +121,9 @@ impl RepoMessages {
             on: None,
             channel: None,
             mention_channel: None,
+            mail: None,
+            remind: None,
+            working_hours: None,
             newer: Map::new(),
         }
     }
@@ -108,12 +143,43 @@ impl RepoMessages {
         self.mention_channel.unwrap_or(false)
     }
 
+    /// Whether its messages also go by mail to the people who can approve.
+    pub fn mail(&self) -> bool {
+        self.mail.unwrap_or(false)
+    }
+
+    /// Whether the owner chose `route` for its messages, whether they are on or not.
+    pub fn chose(&self, route: Route) -> bool {
+        match route {
+            Route::Channel => self.channel.is_some(),
+            Route::Mail => self.mail(),
+        }
+    }
+
+    /// Whether a reminder follows each message, and after how many working hours.
+    pub fn remind(&self) -> Remind {
+        self.remind.unwrap_or_default()
+    }
+
+    /// The working hours that counts.
+    pub fn working_hours(&self) -> WorkingHours {
+        self.working_hours.clone().unwrap_or_default()
+    }
+
+    /// When its reminders go, if at all, or why that can't be told.
+    pub fn reminder(&self) -> Result<Option<Reminder>> {
+        Reminder::of(self.remind(), &self.working_hours())
+    }
+
     /// `setting`'s own value, null while it isn't set.
     fn own(&self, setting: Setting) -> Value {
         match setting {
             Setting::On => json!(self.on),
             Setting::Channel => json!(self.channel),
             Setting::MentionChannel => json!(self.mention_channel),
+            Setting::Mail => json!(self.mail),
+            Setting::Remind => json!(self.remind),
+            Setting::WorkingHours => json!(self.working_hours),
         }
     }
 
@@ -121,8 +187,10 @@ impl RepoMessages {
     /// Reset gives it.
     pub fn origin(&self, setting: Setting) -> Origin {
         let default = match setting {
-            Setting::On | Setting::MentionChannel => json!(false),
+            Setting::On | Setting::MentionChannel | Setting::Mail => json!(false),
             Setting::Channel => Value::Null,
+            Setting::Remind => json!(Remind::default()),
+            Setting::WorkingHours => json!(WorkingHours::default()),
         };
         let own = self.own(setting);
         let set_at = (!own.is_null()).then_some(Level::Repository);
@@ -155,6 +223,19 @@ impl RepoMessages {
         if let Some(mention) = change.mention_channel {
             next.mention_channel = mention;
         }
+        if let Some(mail) = change.mail {
+            next.mail = mail;
+        }
+        if let Some(remind) = change.remind {
+            let read = remind.map(|text| text.parse()).transpose();
+            next.remind = read.map_err(|e| invalid(Setting::Remind, format!("{e:#}")))?;
+        }
+        if let Some(hours) = change.working_hours {
+            let read = hours.map(|text| text.parse().and_then(WorkingHours::checked));
+            let read = read.transpose();
+            next.working_hours =
+                read.map_err(|e| invalid(Setting::WorkingHours, format!("{e:#}")))?;
+        }
         next.validate()?;
         *self = next;
         Ok(())
@@ -162,11 +243,11 @@ impl RepoMessages {
 
     fn validate(&self) -> Result<()> {
         let Some(channel) = &self.channel else {
-            if self.on() {
+            if self.on() && !self.mail() {
                 return Err(invalid(
                     Setting::Channel,
-                    "messages to code owners need a Teams channel while they are on: choose \
-                     one, or turn them off",
+                    "messages to code owners need a Teams channel or mail while they are on: \
+                     choose a channel, turn mail on, or turn them off",
                 ));
             }
             return Ok(());
@@ -201,6 +282,11 @@ pub struct Change {
     pub on: Option<Option<bool>>,
     pub channel: Option<Option<ChannelRef>>,
     pub mention_channel: Option<Option<bool>>,
+    pub mail: Option<Option<bool>>,
+    /// As [`Remind`] reads it.
+    pub remind: Option<Option<String>>,
+    /// As [`WorkingHours`] reads them.
+    pub working_hours: Option<Option<String>>,
 }
 
 impl Change {
@@ -211,6 +297,9 @@ impl Change {
             Setting::On => change.on = Some(None),
             Setting::Channel => change.channel = Some(None),
             Setting::MentionChannel => change.mention_channel = Some(None),
+            Setting::Mail => change.mail = Some(None),
+            Setting::Remind => change.remind = Some(None),
+            Setting::WorkingHours => change.working_hours = Some(None),
         }
         change
     }
@@ -226,6 +315,9 @@ impl Change {
             Setting::MentionChannel => {
                 change.mention_channel = Some(serde_json::from_value(value)?);
             }
+            Setting::Mail => change.mail = Some(serde_json::from_value(value)?),
+            Setting::Remind => change.remind = Some(serde_json::from_value(value)?),
+            Setting::WorkingHours => change.working_hours = Some(serde_json::from_value(value)?),
         }
         Ok(change)
     }
@@ -549,6 +641,9 @@ impl Listed {
                     .channel()
                     .map_or_else(|| "none".to_owned(), ChannelRef::describe),
                 Setting::MentionChannel => switch(settings.mention_channel()),
+                Setting::Mail => switch(settings.mail()),
+                Setting::Remind => settings.remind().to_string(),
+                Setting::WorkingHours => settings.working_hours().describe(),
             };
             let name = setting.name().replace('_', "-");
             text += &format!("  {name}: {value} ({})\n", origin.shown);
@@ -584,6 +679,11 @@ impl Listed {
             "channel": settings.channel(),
             "channel_shown": settings.channel().map(ChannelRef::describe),
             "mention_channel": settings.mention_channel(),
+            "mail": settings.mail(),
+            "remind": settings.remind(),
+            "working_hours": settings.working_hours(),
+            "working_hours_parts": settings.working_hours().parts(),
+            "working_hours_shown": settings.working_hours().describe(),
             "origins": origins,
             "agents": agents,
             "offline": offline,
@@ -755,6 +855,16 @@ pub enum Limit {
 }
 
 impl Limit {
+    /// Whether it stops what goes by `route`: what is about the channel doesn't stop the mail.
+    pub fn stops(&self, route: Route) -> bool {
+        match self {
+            Self::NoChannel | Self::Policy { .. } | Self::RefusalsUnread(_) => {
+                route == Route::Channel
+            }
+            Self::NotConnected { .. } | Self::NoAccount(_) | Self::Budget(_) => true,
+        }
+    }
+
     /// It in words, with who can change it.
     pub fn describe(&self) -> String {
         match self {
@@ -803,9 +913,11 @@ fn not_connected(offline: &[String]) -> String {
 /// What a repository's settings come to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effective {
-    /// Whether its messages are sent: they are on, and nothing stops them.
+    /// Whether its messages are sent: they are on, and nothing stops them in the channel or by
+    /// mail.
     pub sends: bool,
-    /// What stops them, or would once they are on: first what holds longest.
+    /// What stops them, or would once they are on: first what holds longest. With both a channel
+    /// and mail, it may be only the channel's.
     pub limits: Vec<Limit>,
     /// It in words, with what limits it.
     pub shown: String,
@@ -820,11 +932,14 @@ impl Effective {
                 offline: offline.clone(),
             });
         }
-        if settings.on() && settings.channel().is_none() {
+        let channel = settings.channel();
+        if settings.on() && channel.is_none() && !settings.mail() {
             limits.push(Limit::NoChannel);
         }
         limits.extend(workiq.no_account.clone().map(Limit::NoAccount));
-        limits.extend(workiq.denied_in(settings.channel()));
+        if channel.is_some() || !settings.mail() {
+            limits.extend(workiq.denied_in(channel));
+        }
         let tightest = workiq.tightest();
         limits.extend(
             tightest
@@ -832,29 +947,48 @@ impl Effective {
                 .cloned()
                 .map(Limit::Budget),
         );
-        let shown = match (settings.on(), limits.first(), settings.channel()) {
-            (false, ..) => "Off: nothing is sent".to_owned(),
-            (true, Some(limit), _) => format!("On, but nothing is sent: {}", limit.describe()),
-            (true, None, channel) => {
-                let to = channel.map(ChannelRef::describe).unwrap_or_default();
-                let mut shown = format!("On, in {to}");
+        let goes = |route| settings.chose(route) && !limits.iter().any(|l| l.stops(route));
+        let (posts, mails) = (goes(Route::Channel), goes(Route::Mail));
+        let to = channel.map(ChannelRef::describe).unwrap_or_default();
+        let shown = match (settings.on(), limits.first()) {
+            (false, _) => "Off: nothing is sent".to_owned(),
+            (true, Some(limit)) if !posts && !mails => {
+                format!("On, but nothing is sent: {}", limit.describe())
+            }
+            (true, limit) => {
+                let mut shown = match (posts, mails) {
+                    (true, true) => format!("On, in {to} and by mail"),
+                    (true, false) => format!("On, in {to}"),
+                    _ => "On, by mail".to_owned(),
+                };
                 if let Some(budget) = tightest {
                     shown.push_str(&format!(": {}", budget.describe()));
                 }
-                if workiq.policy_in(channel) == Policy::NotKnown {
+                if posts && workiq.policy_in(channel) == Policy::NotKnown {
                     shown.push_str(
                         "; whether the tenant's Work IQ policy allows it isn't known until the \
                          first message",
                     );
                 }
+                if let Some(limit) = limit {
+                    shown.push_str(&format!(
+                        "; nothing is posted in {to}: {}",
+                        limit.describe()
+                    ));
+                }
                 shown
             }
         };
         Self {
-            sends: settings.on() && limits.is_empty(),
+            sends: settings.on() && (posts || mails),
             limits,
             shown,
         }
+    }
+
+    /// What stops what goes by `route`, first what holds longest.
+    pub fn stop(&self, route: Route) -> Option<&Limit> {
+        self.limits.iter().find(|limit| limit.stops(route))
     }
 }
 
@@ -1114,16 +1248,17 @@ mod tests {
         let boss = boss(&dir);
         let connections = on_dev(&boss, &["acme/web"]);
         let web = repo("github.com", "acme/web");
-        let refused = |with: Change, why: &str| {
+        let refused_for = |field: &str, with: Change, why: &str| {
             let before = std::fs::read_to_string(ApprovalMessages::path(&boss)).ok();
             let history = History::load(&History::path(&boss.dir)).unwrap();
             let error = change(&boss, &connections, &web, with).unwrap_err();
-            assert_eq!(Invalid::field_of(&error), Some("channel"), "{error:#}");
+            assert_eq!(Invalid::field_of(&error), Some(field), "{error:#}");
             assert!(error.to_string().contains(why), "{error:#}");
             let after = std::fs::read_to_string(ApprovalMessages::path(&boss)).ok();
             assert_eq!(after, before);
             assert_eq!(History::load(&History::path(&boss.dir)).unwrap(), history);
         };
+        let refused = |with: Change, why: &str| refused_for("channel", with, why);
         let to = |channel| Change {
             channel: Some(Some(channel)),
             mention_channel: Some(Some(true)),
@@ -1148,6 +1283,19 @@ mod tests {
         let saved = ApprovalMessages::load(&boss).unwrap().of(&web);
         assert_eq!(saved.channel(), Some(&channel("Web", "Reviews")));
 
+        // Nor is what is valid beside a wrong reminder or wrong working hours saved.
+        let remind = |remind: &str, hours: &str| Change {
+            mention_channel: Some(Some(true)),
+            remind: Some(Some(remind.into())),
+            working_hours: Some(Some(hours.into())),
+            ..Change::default()
+        };
+        let week = "mon-fri 09:00-17:00";
+        refused_for("remind", remind("41h", week), "1h to 40h");
+        let hours = |hours, why| refused_for("working_hours", remind("8h", hours), why);
+        hours("mon-fri 17:00-09:00", "end on the day they begin");
+        hours("mon-fri 09:00-17:00 Mars/Base", "no time zone “Mars/Base”");
+
         // A channel's ID alone is enough.
         let id = ChannelRef {
             channel_id: Some("19:reviews@thread.tacv2".into()),
@@ -1166,13 +1314,27 @@ mod tests {
             let origins = settings.origins().into_iter();
             origins.map(|(_, origin)| origin.shown).collect()
         };
-        let unset = ["Default: off", "Default: none", "Default: off"];
+        let unset = [
+            "Default: off",
+            "Default: none",
+            "Default: off",
+            "Default: off",
+            "Default: off",
+            "Default: mon-fri 09:00-17:00",
+        ];
         assert_eq!(shown(&RepoMessages::new(web.clone())), unset);
 
         let mut all = turn_on("Web");
         all.mention_channel = Some(Some(false));
+        all.mail = Some(Some(true));
+        all.remind = Some(Some("8H".into()));
+        all.working_hours = Some(Some("mon-thu 8:00-16:30 europe/berlin".into()));
         let set = change(&boss, &connections, &web, all).unwrap();
-        assert_eq!(shown(&set), ["Set for this repository"; 3]);
+        assert_eq!(shown(&set), ["Set for this repository"; 6]);
+        assert_eq!(set.remind(), Remind::After(8));
+        let hours = set.working_hours().to_string();
+        assert_eq!(hours, "mon-thu 08:00-16:30 Europe/Berlin");
+        assert_eq!(ApprovalMessages::load(&boss).unwrap().of(&web), set);
         // Set to its default: its own, but not modified.
         assert!(set.origin(Setting::On).modified);
         assert!(!set.origin(Setting::MentionChannel).modified);
@@ -1184,6 +1346,11 @@ mod tests {
         assert_eq!(shown(&off)[0], "Default: off");
         assert_eq!(shown(&off)[1..], shown(&set)[1..]);
         reset(Setting::Channel);
+        assert!(!reset(Setting::Mail).mail());
+        let unreminded = reset(Setting::Remind);
+        assert_eq!(unreminded.remind(), Remind::Off);
+        assert_eq!(unreminded.working_hours(), set.working_hours());
+        reset(Setting::WorkingHours);
         assert_eq!(shown(&reset(Setting::MentionChannel)), unset);
         // Resetting what isn't set changes nothing.
         reset(Setting::On);
@@ -1201,12 +1368,44 @@ mod tests {
             [(&Value::Null, &json!(true)), (&json!(true), &Value::Null)]
         );
         assert_eq!((&changes[0].by, changes[0].via), (&By::Owner, Via::Cli));
-        assert_eq!(history.settings.len(), 3, "{history:?}");
+        assert_eq!(history.settings.len(), 6, "{history:?}");
+        let hours = history.changes("approval_messages.corp.ghe.com/acme/web.app.working_hours");
+        assert_eq!(hours[0].after, json!("mon-thu 08:00-16:30 Europe/Berlin"));
         let label = &history.to_json(&Values::new(), Some(key))["settings"][0]["label"];
         assert_eq!(
             label,
             "Messages to code owners of corp.ghe.com/acme/web.app: on or off"
         );
+    }
+
+    /// #4783: mail is off until the owner turns it on, also while the channel is on. Messages
+    /// can be on with it and no channel, but not with neither.
+    #[test]
+    fn mail_is_off_until_it_is_turned_on_and_is_enough_to_have_messages_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let boss = boss(&dir);
+        let connections = on_dev(&boss, &["acme/web"]);
+        let web = repo("github.com", "acme/web");
+        let set = |with: Change| change(&boss, &connections, &web, with);
+        assert!(!set(turn_on("Web")).unwrap().mail());
+
+        let only_mail = Change {
+            channel: Some(None),
+            mail: Some(Some(true)),
+            ..Change::default()
+        };
+        let mailed = set(only_mail).unwrap();
+        assert!(mailed.on() && mailed.mail() && mailed.channel().is_none());
+        let saved = ApprovalMessages::load(&boss).unwrap();
+        let listed = saved.listed(&connections, &workiq(Policy::Allowed, 9, 9));
+        assert!(listed[0].effective.sends, "{listed:?}");
+
+        let refused = set(Change::reset(Setting::Mail)).unwrap_err().to_string();
+        assert!(
+            refused.contains("need a Teams channel or mail"),
+            "{refused}"
+        );
+        assert_eq!(ApprovalMessages::load(&boss).unwrap(), saved);
     }
 
     #[test]
@@ -1346,7 +1545,7 @@ mod tests {
         let boss = boss(&dir);
         let web = repo("github.com", "acme/web");
         let saved = json!({
-            "repos": [{ "host": "github.com", "slug": "acme/web", "mail": ["ada@example.com"] }],
+            "repos": [{ "host": "github.com", "slug": "acme/web", "digest": ["weekly"] }],
             "working_hours": "9-17",
         });
         let path = ApprovalMessages::path(&boss);

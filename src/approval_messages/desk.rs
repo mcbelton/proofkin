@@ -8,6 +8,9 @@
 //! just before a message asks for it ([`approval_read`]), when it has an account for its host, and
 //! asks for nothing it finds otherwise, such as one from another branch than the step's.
 //!
+//! What goes in a channel and what goes by mail (see [`super::mail`]) each have an outbox, and
+//! are sent beside each other: neither waits for the other, or is sent again for it.
+//!
 //! The owner's Ask for approval ([`super::ask`]) looks at pull requests and posts through the same
 //! desk, so that both have one log, one turn to send, and one way to read a pull request.
 
@@ -27,10 +30,15 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::ask::Previews;
-use super::message::{MAX_PEOPLE, Message, PullRequest, Rendered, listing};
-use super::outbox::{Asked, Draft, Outbox, Outcome, Over, Report, Sender, State, Still};
+use super::mail::{self, Whom, not_mailed};
+use super::message::{self, MAX_PEOPLE, Message, PullRequest, Rendered, listing};
+use super::outbox::{
+    Asked, Draft, Outbox, Outcome, Over, ReminderState, Report, Sender, State, Still, To,
+};
+use super::people;
+use super::reminder::{Remind, Reminder};
 use super::settings::{
-    ApprovalMessages, Connections, Effective, Limit, Place, RepoMessages, Setting, WorkIq,
+    ApprovalMessages, Connections, Effective, Limit, Place, RepoMessages, Route, Setting, WorkIq,
 };
 use crate::agent::PeerInfo;
 use crate::inbox::repos::{ChannelRef, Invalid};
@@ -43,6 +51,7 @@ use crate::repo_account::RepoRef;
 use crate::repo_settings::same_repo;
 use crate::workiq::account::CLI_USER;
 use crate::workiq::audit::{Clock, SystemClock};
+use crate::workiq::client::Client;
 use crate::workiq::context::client_for_profile;
 use crate::workiq::notice;
 use crate::workiq::write_check::Answer;
@@ -110,7 +119,12 @@ struct Inner {
 /// See the module's documentation.
 pub struct Desk {
     profile: Profile,
+    /// What goes in channels.
     pub(super) outbox: Outbox,
+    /// What goes by mail.
+    pub(super) mails: Outbox,
+    /// Whom the directory lately had as members, of those a mail goes to.
+    pub(super) checked: mail::Checked,
     /// What the owner was shown of messages they may send.
     pub(super) previews: Previews,
     pace: Duration,
@@ -134,7 +148,9 @@ fn log(error: &anyhow::Error) {
 impl Desk {
     fn new(profile: &Profile, clock: Arc<dyn Clock>, pace: Duration) -> Arc<Self> {
         Arc::new(Self {
-            outbox: Outbox::new(&profile.dir, clock),
+            outbox: Outbox::new(&profile.dir, clock.clone()),
+            mails: Outbox::mails(&profile.dir, clock),
+            checked: mail::Checked::default(),
             previews: Previews::default(),
             profile: profile.clone(),
             pace,
@@ -233,8 +249,11 @@ impl Desk {
             if sending.is_none() {
                 let desk = self.clone();
                 sending = Some(Box::pin(async move {
-                    if let Err(error) = desk.outbox.send_due(&*desk).await {
-                        log(&error);
+                    let mailer = Mailer(&desk);
+                    let posts = desk.outbox.send_due(&*desk);
+                    let (posted, mailed) = tokio::join!(posts, desk.mails.send_due(&mailer));
+                    for error in [posted.err(), mailed.err()].iter().flatten() {
+                        log(error);
                     }
                 }));
             }
@@ -271,7 +290,7 @@ impl Desk {
         for (repo, number, why) in ended {
             match why {
                 Some(why) => self.over(&repo, number, why),
-                None => self.outbox.unqueue(&repo, number),
+                None => self.unqueue(&repo, number),
             }
         }
         if followed.is_empty() {
@@ -285,32 +304,64 @@ impl Desk {
         for followed in followed {
             let (repo, number) = (&followed.repo, followed.number);
             let (settings, effective) = setup.of(repo);
-            match (&followed.said, settings.channel()) {
-                (
-                    Said::Needed {
-                        needed, builds_on, ..
-                    },
-                    Some(to),
-                ) if effective.sends => {
-                    let report = report_of(repo, needed, *builds_on, to);
-                    if let Err(error) = self.outbox.report(report) {
-                        log(&error);
-                    }
+            let (needed, builds_on) = match &followed.said {
+                Said::Needed {
+                    needed, builds_on, ..
+                } => (needed, *builds_on),
+                Said::NotNeeded { approved: true } => {
+                    self.over(repo, number, Over::Approved);
+                    continue;
                 }
-                (Said::NotNeeded { approved: true }, _) => self.over(repo, number, Over::Approved),
-                // Its worker may be back soon: what waits stays, and [`Desk::draft`] says why
-                // none of it is sent meanwhile.
-                (Said::Needed { .. }, Some(_))
-                    if settings.on()
-                        && matches!(effective.limits[..], [Limit::NotConnected { .. }]) => {}
-                _ => self.outbox.unqueue(repo, number),
+                _ => {
+                    self.unqueue(repo, number);
+                    continue;
+                }
+            };
+            // Working hours that can't be counted stop only the reminder: its card says why.
+            let remind = settings.reminder().ok().flatten();
+            for route in [Route::Channel, Route::Mail] {
+                let outbox = self.outbox_of(route);
+                let to = match route {
+                    _ if !settings.on() => None,
+                    Route::Channel => settings.channel().cloned().map(To::Channel),
+                    Route::Mail if !settings.mail() => None,
+                    Route::Mail => Some(To::Mail(Whom::of(&self.profile, repo, needed))),
+                };
+                let mut stops = (effective.limits.iter()).filter(|limit| limit.stops(route));
+                match (to, stops.next(), stops.next()) {
+                    (Some(to), None, _) => {
+                        let remind = remind.clone();
+                        let report = report_of(&self.profile, repo, needed, builds_on, to, remind);
+                        if let Err(error) = outbox.report(report) {
+                            log(&error);
+                        }
+                    }
+                    // Its worker may be back soon: what waits stays, and [`Desk::drafted`] says
+                    // why none of it is sent meanwhile.
+                    (Some(_), Some(Limit::NotConnected { .. }), None) => {}
+                    _ => outbox.unqueue(repo, number),
+                }
             }
         }
     }
 
+    fn outbox_of(&self, route: Route) -> &Outbox {
+        match route {
+            Route::Channel => &self.outbox,
+            Route::Mail => &self.mails,
+        }
+    }
+
+    fn unqueue(&self, repo: &RepoRef, number: u64) {
+        self.outbox.unqueue(repo, number);
+        self.mails.unqueue(repo, number);
+    }
+
     fn over(&self, repo: &RepoRef, number: u64, why: Over) {
-        if let Err(error) = self.outbox.over(repo, number, why) {
-            log(&error);
+        for outbox in [&self.outbox, &self.mails] {
+            if let Err(error) = outbox.over(repo, number, why) {
+                log(&error);
+            }
         }
     }
 
@@ -331,51 +382,167 @@ impl Desk {
     }
 
     /// Leaves pull request `number` of `repo` out of every message from now on, as the owner's
-    /// Not this one asks. What is sent stays in Teams.
+    /// Not this one asks. What is sent stays in Teams and in mailboxes.
     pub fn leave_out(&self, repo: &RepoRef, number: u64) -> Result<()> {
         ensure!(number > 0, "no pull request has the number 0");
-        self.outbox.leave_out(repo, number)
+        self.outbox.leave_out(repo, number)?;
+        self.mails.leave_out(repo, number)
+    }
+
+    /// Sends no reminder about pull request `number` of `repo` from now on, as the owner's Don't
+    /// remind asks. The message that asks for its approval stays as it is.
+    pub fn dont_remind(&self, repo: &RepoRef, number: u64) -> Result<()> {
+        ensure!(number > 0, "no pull request has the number 0");
+        self.outbox.dont_remind(repo, number)?;
+        self.mails.dont_remind(repo, number)
+    }
+
+    /// What the card of a pull request that a message asked for says of its reminder, which goes
+    /// by `route` as the message did: `state`
+    /// (`waiting`, `off`, `sending`, `sent`, `cant-send` or `may-have-been-sent`), the same in
+    /// words as `text`, and when as `at_ms`. One that can't be sent now, and goes once it can, is
+    /// `pending`. None when there is nothing to say.
+    fn reminder_card(&self, route: Route, repo: &RepoRef, number: u64) -> Result<Option<Value>> {
+        let by = match route {
+            Route::Channel => "",
+            Route::Mail => " by mail",
+        };
+        let cant = |why: &str| {
+            let why = why.trim_end_matches('.');
+            let text = format!("Can't send the reminder{by}: {why}.");
+            json!({ "state": "cant-send", "text": text, "why": why })
+        };
+        let Some(state) = self.outbox_of(route).reminder(repo, number)? else {
+            let (settings, effective) = self.setup()?.of(repo);
+            let followed = self.followed(repo, number);
+            let needed = followed.is_some_and(|known| matches!(known.said, Said::Needed { .. }));
+            let uncounted = settings.reminder().err().filter(|_| needed);
+            return Ok(uncounted
+                .filter(|_| effective.stop(route).is_none())
+                .map(|why| cant(&said_of(&why))));
+        };
+        Ok(Some(match state {
+            ReminderState::Waiting { at_ms } => json!({
+                "state": "waiting",
+                "text": format!("Reminds them{by} once, unless the approval comes first."),
+                "at_ms": at_ms,
+            }),
+            ReminderState::Stopped { why } => {
+                let mut card = cant(&why);
+                card["pending"] = json!(true);
+                card
+            }
+            ReminderState::Off => {
+                let (settings, _) = self.setup()?.of(repo);
+                if !settings.on() || settings.remind() == Remind::Off {
+                    return Ok(None);
+                }
+                json!({ "state": "off", "text": "No reminder follows: you stopped it." })
+            }
+            ReminderState::Sending => {
+                json!({ "state": "sending", "text": "The reminder is being sent." })
+            }
+            ReminderState::Ended(asked) => {
+                let pull = asked.pulls.iter().find(|pull| pull.number == number);
+                message_json(&asked, pull.map_or(&[], |pull| &pull.people))
+            }
+        }))
     }
 
     /// What the card of pull request `number` of `repo` says of its message: `state` (`none`,
     /// `unreported`, `left-out`, `waiting`, `sending`, `sent`, `cant-send` or
-    /// `may-have-been-sent`), the same in words as `text`, and what else is known of it.
+    /// `may-have-been-sent`), the same in words as `text`, and what else is known of it, such as
+    /// its `reminder`. That of its mail is `mail` in it, or all of it where nothing is said of
+    /// the channel.
     pub fn card(&self, repo: &RepoRef, number: u64) -> Result<Value> {
+        let mut card = self.card_of(Route::Channel, repo, number)?;
+        let mail = self.card_of(Route::Mail, repo, number)?;
+        if mail["state"] == "none" {
+            return Ok(card);
+        }
+        if card["state"] == "none" {
+            return Ok(mail);
+        }
+        // What stops both is said once; how a mail ended is always said.
+        let same = |key: &str| card[key] == mail[key];
+        let said = same("state") && (same("text") || !mail["why"].is_null() && same("why"));
+        if !said || mail["at_ms"].is_i64() {
+            card["mail"] = mail;
+        }
+        Ok(card)
+    }
+
+    fn card_of(&self, route: Route, repo: &RepoRef, number: u64) -> Result<Value> {
+        let by = match route {
+            Route::Channel => "",
+            Route::Mail => " by mail",
+        };
         let cant = |why: &str| {
             let why = why.trim_end_matches('.');
-            json!({ "state": "cant-send", "text": format!("Can't send: {why}."), "why": why })
+            json!({
+                "state": "cant-send",
+                "text": format!("Can't send{by}: {why}."),
+                "why": why,
+            })
         };
-        Ok(match self.outbox.state(repo, number)? {
+        let outbox = self.outbox_of(route);
+        Ok(match outbox.state(repo, number)? {
             State::LeftOut => json!({
                 "state": "left-out",
                 "text": "Left out: no message asks for this approval.",
             }),
             State::Waiting { at_ms } => {
-                let (settings, _) = self.setup()?.of(repo);
-                let to = settings.channel().map(ChannelRef::describe);
-                let place = to.as_deref().unwrap_or("Teams");
+                let (place, to, left) = match (route, outbox.waits_for(repo, number)) {
+                    (Route::Mail, Some(To::Mail(whom))) => {
+                        let left = match not_mailed(&whom.left_out) {
+                            left if left.is_empty() => left,
+                            left => format!(" {left}"),
+                        };
+                        let to = whom.describe();
+                        (format!("by {to}"), Some(to), left)
+                    }
+                    (Route::Mail, _) => ("by mail".to_owned(), None, String::new()),
+                    (Route::Channel, _) => {
+                        let (settings, _) = self.setup()?.of(repo);
+                        let to = settings.channel().map(ChannelRef::describe);
+                        let place = to.as_deref().unwrap_or("Teams");
+                        (format!("in {place}"), to, String::new())
+                    }
+                };
                 json!({
                     "state": "waiting",
-                    "text": format!("Waiting to send: it asks for approval in {place}."),
+                    "text": format!("Waiting to send: it asks for approval {place}.{left}"),
                     "at_ms": at_ms,
                     "to": to,
                 })
             }
             State::Stopped { why } => cant(&why),
-            State::Sending => sending(),
+            State::Sending => sending(route == Route::Mail),
             State::Asked(asked) => {
                 let people = (asked.pulls.iter())
                     .find(|pull| pull.number == number)
                     .map(|pull| pull.people.clone())
                     .unwrap_or_default();
                 let mut card = message_json(&asked, &people);
-                card["people"] = people.into();
+                card["people"] = match &asked.mail {
+                    Some(mailed) => mailed.people.clone(),
+                    None => people,
+                }
+                .into();
+                if matches!(asked.outcome, Outcome::Sent { .. })
+                    && let Some(reminder) = self.reminder_card(route, repo, number)?
+                {
+                    card["reminder"] = reminder;
+                }
                 card
             }
             State::NotAsked => {
                 let setup = self.setup()?;
                 let (settings, effective) = setup.of(repo);
-                match self.followed(repo, number).filter(|_| settings.on()) {
+                // Without either, it is a channel that is missing.
+                let chosen = settings.chose(route) || route == Route::Channel && !settings.mail();
+                let followed = self.followed(repo, number);
+                match followed.filter(|_| settings.on() && chosen) {
                     Some(followed) => match followed.said {
                         Said::Unreported => json!({
                             "state": "unreported",
@@ -384,7 +551,7 @@ impl Desk {
                                      asks for one: upgrade it.",
                         }),
                         Said::Unread(why) => cant(&why),
-                        Said::Needed { .. } => match effective.limits.first() {
+                        Said::Needed { .. } => match effective.stop(route) {
                             Some(limit) => cant(&limit.describe()),
                             None => json!({ "state": "none" }),
                         },
@@ -419,27 +586,34 @@ impl Desk {
     /// messages are on or not, or why none can be sent now.
     pub(super) fn chosen(&self, repo: &RepoRef) -> Result<Chosen> {
         let setup = self.setup()?;
-        let (settings, _) = setup.of(repo);
-        let channel = setup.channel_by_hand(repo)?;
+        let (settings, effective) = setup.of(repo);
+        let mail = settings.mail();
+        // What stops a mail stops a post too.
+        if let Some(limit) = effective.stop(Route::Mail).filter(|_| mail) {
+            bail!("nothing can be sent for {repo} now: {}", limit.describe());
+        }
+        let (channel, no_post) = match setup.channel_by_hand(repo) {
+            Ok(channel) => (Some(channel), None),
+            Err(error) if !mail => return Err(error),
+            Err(_) if settings.channel().is_none() => (None, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
         Ok(Chosen {
             repo: settings.repo.clone(),
             asked_by: asked_by(&setup.profile)?,
             channel,
+            no_post,
+            mail,
             mention_channel: settings.mention_channel(),
             workiq: setup.workiq,
             profile: setup.profile,
         })
     }
 
-    /// What the boss finds of `pull`, of `repo`, for a message the owner asks for: its head and
-    /// its facts when it waits only for an approval, else what isn't ready, in words. Where the
-    /// boss has no account that reads it, the word of a step that follows it now counts, as for
-    /// the queue's messages.
-    pub(super) async fn look(
-        &self,
-        repo: &RepoRef,
-        pull: &PullRef,
-    ) -> Result<(String, PullRequest), String> {
+    /// What the boss finds of `pull`, of `repo`, for a message the owner asks for, when it waits
+    /// only for an approval, else what isn't ready, in words. Where the boss has no account that
+    /// reads it, the word of a step that follows it now counts, as for the queue's messages.
+    pub(super) async fn look(&self, repo: &RepoRef, pull: &PullRef) -> Result<Looked, String> {
         let followed = self.followed(repo, pull.number);
         let (needed, builds_on) = match followed.as_ref().map(|known| &known.said) {
             Some(Said::Needed {
@@ -453,16 +627,21 @@ impl Desk {
             head: None,
             branch: followed.as_ref().and_then(|known| known.branch.as_deref()),
             pusher: needed.and_then(|needed| needed.pusher.as_deref()),
+            other_pushers: needed.map_or(&[], |needed| &needed.other_pushers),
             boss_merges: needed.is_some_and(|needed| needed.boss_merges),
         };
         let found = |seen: &ApprovalNeeded| {
             let mut facts = PullRequest {
                 builds_on,
-                ..seen.message()
+                ..people::message(&self.profile, repo, seen)
             };
             // Only a step that follows it says who merges it.
             facts.after_approval = facts.after_approval.filter(|_| needed.is_some());
-            (seen.head.clone(), facts)
+            Looked {
+                head: seen.head.clone(),
+                whom: Whom::of(&self.profile, repo, seen),
+                pull: facts,
+            }
         };
         let here = followed.as_ref().is_some_and(|known| !known.away);
         let looking = approval_read::look(&self.profile, repo, told);
@@ -488,12 +667,26 @@ impl Desk {
     pub(super) fn shown(&self, asked: &Asked) -> Value {
         let last = Last {
             messages: Vec::new(),
-            sending: self.outbox.sending(),
+            sending: self.sending(),
         };
         let mut shown = last.shown(asked);
         shown["pulls"] = asked.pulls.iter().map(|pull| pull.number).collect();
         shown
     }
+
+    /// The IDs of the messages this process is sending now.
+    fn sending(&self) -> Vec<String> {
+        let outboxes = [&self.outbox, &self.mails];
+        outboxes.into_iter().filter_map(Outbox::sending).collect()
+    }
+}
+
+/// A pull request that waits only for an approval, as [`Desk::look`] finds it.
+pub(super) struct Looked {
+    pub head: String,
+    pub pull: PullRequest,
+    /// Who of those who can approve it gets a mail.
+    pub whom: Whom,
 }
 
 /// See [`Desk::chosen`].
@@ -501,22 +694,31 @@ pub(super) struct Chosen {
     pub profile: Profile,
     /// The repository, as its settings write it.
     pub repo: RepoRef,
-    /// The channel as it is saved: it may have no IDs yet while messages are off.
-    pub channel: ChannelRef,
+    /// The channel as it is saved: it may have no IDs yet while messages are off. None without
+    /// one, and while none can be posted there: then it goes by mail alone.
+    pub channel: Option<ChannelRef>,
+    /// Why nothing can be posted in the channel that is saved.
+    pub no_post: Option<String>,
+    /// Whether it goes by mail too.
+    pub mail: bool,
     pub mention_channel: bool,
     pub asked_by: String,
     pub workiq: WorkIq,
 }
+
+/// The Work IQ account a message goes out as, with its holder's folder, as the owner was shown
+/// it.
+pub(super) type Account = (PathBuf, WorkIqAccount);
 
 /// Who asks for a message, for the last check of the settings before its post.
 #[derive(Clone, Copy)]
 pub(super) enum By<'a> {
     Queue,
     /// The owner, with the channel as it was saved when they looked at the message, and the
-    /// account it was to be posted as, with its holder's folder.
+    /// account it was to be posted as.
     Owner {
         channel: &'a ChannelRef,
-        account: &'a (PathBuf, WorkIqAccount),
+        account: &'a Account,
     },
 }
 
@@ -560,10 +762,25 @@ impl Setup {
         if !settings.on() {
             return Err(format!("messages are off for {repo}"));
         }
-        if let Some(limit) = effective.limits.first() {
+        if let Some(limit) = effective.stop(Route::Channel) {
             return Err(limit.describe());
         }
         (settings.channel().cloned()).ok_or_else(|| Limit::NoChannel.describe())
+    }
+
+    /// Whether messages about `repo` go by mail now, or why not. One the owner asks for
+    /// themselves (`by_hand`) also goes while its messages are off.
+    fn mail(&self, repo: &RepoRef, by_hand: bool) -> Result<(), String> {
+        let (settings, effective) = self.of(repo);
+        if !settings.on() && !by_hand {
+            return Err(format!("messages are off for {repo}"));
+        }
+        if !settings.mail() {
+            return Err(format!("mail is off for {repo}"));
+        }
+        effective
+            .stop(Route::Mail)
+            .map_or(Ok(()), |limit| Err(limit.describe()))
     }
 
     /// The channel the owner's own message about `repo` goes to, whether its messages are on or
@@ -576,12 +793,13 @@ impl Setup {
                 why: format!(
                     "{} for {repo}, so nothing can be sent: choose one in its settings of messages \
                      to code owners (or `proofkin repo notify set --repo {repo} --channel \
-                     TEAM/CHANNEL`). Its automatic messages can stay off",
+                     TEAM/CHANNEL`), or turn mail on there (`--mail on`). Its automatic messages \
+                     can stay off",
                     Limit::NoChannel.describe()
                 ),
             }));
         };
-        if let Some(limit) = effective.limits.first() {
+        if let Some(limit) = effective.stop(Route::Channel) {
             bail!("nothing can be sent for {repo} now: {}", limit.describe());
         }
         Ok(channel.clone())
@@ -589,19 +807,22 @@ impl Setup {
 }
 
 fn report_of(
+    profile: &Profile,
     repo: &RepoRef,
     needed: &ApprovalNeeded,
     builds_on: Option<u64>,
-    to: &ChannelRef,
+    to: To,
+    remind: Option<Reminder>,
 ) -> Report {
     Report {
+        remind,
         repo: repo.clone(),
         head: needed.head.clone(),
         pull: PullRequest {
             builds_on,
-            ..needed.message()
+            ..people::message(profile, repo, needed)
         },
-        to: to.clone(),
+        to,
     }
 }
 
@@ -624,6 +845,66 @@ fn asked_by(profile: &Profile) -> Result<String> {
 #[async_trait]
 impl Sender for Desk {
     async fn still(&self, report: &Report) -> Still {
+        self.still_for(report, |_| report.to.clone()).await
+    }
+
+    fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String> {
+        self.drafted(repo, pulls, |setup| {
+            let to = setup.channel(repo)?;
+            Ok((To::Channel(to), super::mentioned(&setup.of(repo).0)))
+        })
+    }
+
+    async fn send(&self, repo: &RepoRef, to: &To, message: &Rendered) -> Answer {
+        match to {
+            To::Channel(to) => self.post(repo, to, message, By::Queue).await,
+            To::Mail(whom) => self.mail(repo, whom, message, None).await,
+        }
+    }
+}
+
+/// The desk as what sends its mails.
+struct Mailer<'a>(&'a Desk);
+
+#[async_trait]
+impl Sender for Mailer<'_> {
+    async fn still(&self, report: &Report) -> Still {
+        let whom = |needed: &ApprovalNeeded| Whom::of(&self.0.profile, &report.repo, needed);
+        (self.0)
+            .still_for(report, |needed| To::Mail(whom(needed)))
+            .await
+    }
+
+    fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String> {
+        self.0.drafted(repo, pulls, |setup| {
+            setup.mail(repo, false)?;
+            Ok((To::Mail(Whom::default()), None))
+        })
+    }
+
+    async fn checked(&self, reports: &mut [Report]) -> Result<(), String> {
+        let whoms = reports
+            .iter_mut()
+            .filter_map(|report| match &mut report.to {
+                To::Mail(whom) => Some(whom),
+                To::Channel(_) => None,
+            });
+        let (desk, whoms) = (self.0, whoms.collect());
+        mail::still_members(&desk.profile, &desk.checked, desk.mails.now_ms(), whoms).await
+    }
+
+    async fn send(&self, repo: &RepoRef, to: &To, message: &Rendered) -> Answer {
+        self.0.send(repo, to, message).await
+    }
+}
+
+impl Desk {
+    /// See [`Sender::still`]: where the message goes is `to` of what the look finds.
+    async fn still_for(
+        &self,
+        report: &Report,
+        to: impl Fn(&ApprovalNeeded) -> To + Send + Sync,
+    ) -> Still {
         let (repo, number) = (&report.repo, report.pull.number);
         let Some(Followed {
             said: Said::Needed {
@@ -645,10 +926,13 @@ impl Sender for Desk {
             head: Some(&needed.head),
             branch: branch.as_deref(),
             pusher: needed.pusher.as_deref(),
+            other_pushers: &needed.other_pushers,
             boss_merges: needed.boss_merges,
         };
         let found = |needed: &ApprovalNeeded| {
-            Still::Needed(Box::new(report_of(repo, needed, builds_on, &report.to)))
+            let remind = report.remind.clone();
+            let found = report_of(&self.profile, repo, needed, builds_on, to(needed), remind);
+            Still::Needed(Box::new(found))
         };
         match approval_read::look(&self.profile, repo, told).await {
             Ok(Seen::Needed(seen)) => found(&seen),
@@ -669,11 +953,17 @@ impl Sender for Desk {
         }
     }
 
-    fn draft(&self, repo: &RepoRef, pulls: &[PullRequest]) -> Result<Draft, String> {
+    /// See [`Sender::draft`]: where the message goes, and the channel it mentions, is what `to`
+    /// says by the settings now.
+    fn drafted(
+        &self,
+        repo: &RepoRef,
+        pulls: &[PullRequest],
+        to: impl Fn(&Setup) -> Result<(To, Option<message::Channel>), String>,
+    ) -> Result<Draft, String> {
         let shown = |error: anyhow::Error| said_of(&error);
         let setup = self.setup().map_err(shown)?;
-        let to = setup.channel(repo)?;
-        let (settings, _) = setup.of(repo);
+        let (to, mention_channel) = to(&setup)?;
         Ok(Draft {
             to,
             message: Message {
@@ -682,19 +972,148 @@ impl Sender for Desk {
                 asked_by: asked_by(&setup.profile).map_err(shown)?,
                 pulls: Vec::new(),
                 holding_up: self.holding_up(repo, pulls),
-                mention_channel: super::mentioned(&settings),
+                mention_channel,
+                reminder: false,
             },
         })
     }
+}
 
-    async fn send(&self, repo: &RepoRef, to: &ChannelRef, message: &Rendered) -> Answer {
-        self.post(repo, to, message, By::Queue).await
+/// The Work IQ account a message goes out as, and the client that sends as it.
+struct Connected {
+    client: Client,
+    holder: Profile,
+    account: WorkIqAccount,
+}
+
+impl Connected {
+    fn of(profile: &Profile) -> Result<Self, Answer> {
+        let connect = || {
+            let profile = profile.reload()?;
+            let (holder, account) = profile.workiq_account()?;
+            anyhow::Ok(Self {
+                client: client_for_profile(&profile)?,
+                holder,
+                account,
+            })
+        };
+        connect().map_err(|error| Answer::NotSent {
+            why: said_of(&error),
+            fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
+        })
+    }
+
+    /// Whether it is still the account used. The client sends as the account it was made for,
+    /// whatever the owner chose since: that must be the account of `setup`, and the one the
+    /// owner was `shown`.
+    fn is_used(&self, setup: &Setup, shown: Option<&Account>) -> Result<bool> {
+        let sends_as = |dir: &Path, other: &WorkIqAccount| {
+            dir == self.holder.dir
+                && (&other.connection, &other.upn, &other.tenant_id)
+                    == (
+                        &self.account.connection,
+                        &self.account.upn,
+                        &self.account.tenant_id,
+                    )
+        };
+        let (holder, now) = setup.profile.workiq_account()?;
+        let as_shown = shown.is_none_or(|(dir, account)| sends_as(dir, account));
+        Ok(as_shown && sends_as(&holder.dir, &now))
     }
 }
 
+/// What the owner does about a message they asked for that what changed since stops.
+const ASK_AGAIN: &str = "ask again, which shows the message as it would be sent then";
+
 impl Desk {
+    /// Whether the reminder `message` of `repo` may still go by `route` and `setup`, just before
+    /// it does: while Work IQ starts, the owner can choose a longer delay, and the working hours
+    /// can end.
+    fn may_remind(
+        &self,
+        setup: &Setup,
+        repo: &RepoRef,
+        message: &Rendered,
+        route: Route,
+    ) -> Result<(), String> {
+        let send = match route {
+            Route::Channel => "post",
+            Route::Mail => "mail",
+        };
+        let reminder = setup.of(repo).0.reminder();
+        let Some(reminder) = reminder.map_err(|error| said_of(&error))? else {
+            return Err(format!("reminders were turned off before the {send}"));
+        };
+        let outbox = self.outbox_of(route);
+        let numbers = message.pulls.iter().map(|pull| pull.number);
+        let over = outbox.delay_is_over(repo, numbers, &reminder);
+        if !over.map_err(|error| said_of(&error))? {
+            return Err(format!(
+                "when to remind was changed to later before the {send}"
+            ));
+        }
+        let now_ms = outbox.now_ms();
+        if reminder.within_ms(now_ms) != Some(now_ms) {
+            return Err(format!("the working hours ended before the {send}"));
+        }
+        Ok(())
+    }
+
+    /// Mails `message`, of `repo`, to `whom`, in one call that is never made again, unless the
+    /// account, the settings or who they are changed since it was made. With `shown`, the
+    /// account the owner was shown, they asked for it themselves.
+    pub(super) async fn mail(
+        &self,
+        repo: &RepoRef,
+        whom: &Whom,
+        message: &Rendered,
+        shown: Option<&Account>,
+    ) -> Answer {
+        let connected = match Connected::of(&self.profile) {
+            Ok(connected) => connected,
+            Err(answer) => return answer,
+        };
+        let changed = || {
+            let setup = self.setup().map_err(|error| said_of(&error))?;
+            setup.mail(repo, shown.is_some())?;
+            if message.reminder {
+                self.may_remind(&setup, repo, message, Route::Mail)?;
+            }
+            let used = connected.is_used(&setup, shown);
+            if !used.map_err(|error| said_of(&error))? {
+                return Err("the Work IQ account was changed before the mail".to_owned());
+            }
+            match whom.still_confirmed(&setup.profile) {
+                Ok(None) => Ok(()),
+                Ok(Some(name)) => Err(format!("who {name} is was changed before the mail")),
+                Err(error) => Err(said_of(&error)),
+            }
+        };
+        let still = || {
+            changed().map_err(|why| Answer::NotSent {
+                why,
+                fix: match shown {
+                    Some(_) => ASK_AGAIN,
+                    None => "check this repository's settings of messages to code owners",
+                }
+                .to_owned(),
+            })
+        };
+        let addresses: Vec<&str> = (whom.people.iter())
+            .map(|person| person.address.as_str())
+            .collect();
+        notice::send_approval_mail(
+            &connected.client,
+            &addresses,
+            &mail::subject(repo, message),
+            &message.mail_html(),
+            still,
+        )
+        .await
+    }
+
     /// Posts `message`, of `repo`, in the channel `to`, in one call that is never made again,
-    /// unless the account or the settings changed since it was made.
+    /// unless the account, the settings or who someone it names is changed since it was made.
     pub(super) async fn post(
         &self,
         repo: &RepoRef,
@@ -702,34 +1121,13 @@ impl Desk {
         message: &Rendered,
         by: By<'_>,
     ) -> Answer {
-        let connect = || {
-            let profile = self.profile.reload()?;
-            let (holder, account) = profile.workiq_account()?;
-            anyhow::Ok((client_for_profile(&profile)?, holder, account))
-        };
-        let (client, holder, account) = match connect() {
+        let connected = match Connected::of(&self.profile) {
             Ok(connected) => connected,
-            Err(error) => {
-                return Answer::NotSent {
-                    why: said_of(&error),
-                    fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
-                };
-            }
+            Err(answer) => return answer,
         };
-        // The client posts as the account it was made for, whatever the owner chose since: that
-        // must be the account used now, and the one the owner was shown.
-        let posts_as = |dir: &Path, other: &WorkIqAccount| {
-            dir == holder.dir
-                && (&other.connection, &other.upn, &other.tenant_id)
-                    == (&account.connection, &account.upn, &account.tenant_id)
-        };
-        let same_account = |setup: &Setup| {
-            let (now_holder, now) = setup.profile.workiq_account()?;
-            let as_shown = match by {
-                By::Queue => true,
-                By::Owner { account: shown, .. } => posts_as(&shown.0, &shown.1),
-            };
-            anyhow::Ok(as_shown && posts_as(&now_holder.dir, &now))
+        let shown = match by {
+            By::Queue => None,
+            By::Owner { account, .. } => Some(account),
         };
         let still = || {
             let now = (self.setup())
@@ -738,6 +1136,9 @@ impl Desk {
                     let (channel, kept) = match by {
                         By::Queue => {
                             let now = setup.channel(repo)?;
+                            if message.reminder {
+                                self.may_remind(&setup, repo, message, Route::Channel)?;
+                            }
                             let ids = (&now.team_id, &now.channel_id);
                             let kept = ids == (&to.team_id, &to.channel_id);
                             (now, kept)
@@ -749,15 +1150,23 @@ impl Desk {
                             (now, kept)
                         }
                     };
-                    let same = same_account(&setup).map_err(|error| said_of(&error))?;
-                    Ok((channel, kept, setup.of(repo).0.mention_channel(), same))
+                    let same = connected.is_used(&setup, shown);
+                    let same = same.map_err(|error| said_of(&error))?;
+                    let other = people::changed_since(&setup.profile, repo, message);
+                    let other = other.map_err(|error| said_of(&error))?;
+                    let mentions = setup.of(repo).0.mention_channel();
+                    Ok((channel, kept, mentions, other, same))
                 });
             let (why, fix) = match now {
                 Ok((.., false)) => (
                     "the Work IQ account was changed before the post".to_owned(),
                     "wait for the next try, which posts with the account used then",
                 ),
-                Ok((_, true, mentions, true)) => {
+                Ok((_, true, _, Some(name), true)) => (
+                    format!("who {name} is was changed before the post"),
+                    "wait for the next try, which names people as they are confirmed then",
+                ),
+                Ok((_, true, mentions, None, true)) => {
                     if mentions == message.mentions_channel() {
                         return Ok(());
                     }
@@ -767,7 +1176,7 @@ impl Desk {
                         "wait for the next try, which goes by the setting then",
                     )
                 }
-                Ok((now, false, _, true)) => (
+                Ok((now, false, .., true)) => (
                     format!(
                         "the channel was changed to {} before the post",
                         now.describe()
@@ -780,9 +1189,7 @@ impl Desk {
                 ),
             };
             let fix = match by {
-                By::Owner { .. } if fix.starts_with("wait for the next try") => {
-                    "ask again, which shows the message as it would be sent then"
-                }
+                By::Owner { .. } if fix.starts_with("wait for the next try") => ASK_AGAIN,
                 _ => fix,
             };
             Err(Answer::NotSent {
@@ -791,39 +1198,72 @@ impl Desk {
             })
         };
         let body = message.teams_body();
-        notice::send_approval(&client, &holder, &account, to, body, still).await
+        let Connected {
+            client,
+            holder,
+            account,
+        } = &connected;
+        notice::send_approval(client, holder, account, to, body, still).await
     }
 }
 
-fn sending() -> Value {
-    json!({ "state": "sending", "text": "The message is being sent." })
+fn sending(by_mail: bool) -> Value {
+    let what = if by_mail { "mail" } else { "message" };
+    json!({ "state": "sending", "text": format!("The {what} is being sent.") })
 }
 
 /// A message as JSON, without its pull requests: how it ended as `state` and in words, with the
-/// `people` it asked, where it went, and when.
+/// `people` it asked or, as its words say then, reminded, where it went, and when.
 fn message_json(asked: &Asked, people: &[String]) -> Value {
     let stop = |why: &str| why.trim_end_matches('.').to_owned();
     let to = &asked.to;
-    let whom = match people {
-        [] => String::new(),
-        people => format!(" {}", listing(people, MAX_PEOPLE)),
+    let whom = match (&asked.mail, people) {
+        (Some(mailed), _) => format!(" {}", listing(&mailed.people, usize::MAX)),
+        (None, []) => String::new(),
+        (None, people) => format!(" {}", listing(people, MAX_PEOPLE)),
+    };
+    // A mail's own words: how it was sent, where to look for it, and who got none.
+    let (by, place, look, unknown, left) = match &asked.mail {
+        Some(mailed) => (
+            " by mail",
+            "by mail".to_owned(),
+            format!("your Sent Items for the {to}"),
+            NO_MAIL_ANSWER,
+            match not_mailed(&mailed.left_out) {
+                left if left.is_empty() => left,
+                left => format!(" {left}"),
+            },
+        ),
+        None => ("", format!("in {to}"), to.clone(), NO_ANSWER, String::new()),
+    };
+    let (sent, cant, may) = match asked.reminder {
+        true => (
+            format!("reminded{whom} of the approval"),
+            format!("Can't send the reminder{by}"),
+            format!("The reminder may have been sent{by}"),
+        ),
+        false => (
+            format!("asked{whom} for approval"),
+            format!("Can't send{by}"),
+            format!("May have been sent{by}"),
+        ),
     };
     let mut shown = match &asked.outcome {
         Outcome::Sent { link } => json!({
             "state": "sent",
-            "text": format!("Sent: asked{whom} for approval in {to}."),
+            "text": format!("Sent: {sent} {place}.{left}"),
             "link": link,
         }),
         Outcome::Refused { why, who, fix, .. } => json!({
             "state": "cant-send",
-            "text": format!("Can't send: {}. Who can change it ({who}): {}.", stop(why), stop(fix)),
+            "text": format!("{cant}: {}. Who can change it ({who}): {}.", stop(why), stop(fix)),
             "why": why,
             "fix": fix,
         }),
         Outcome::NotSent { why, fix } => json!({
             "state": "cant-send",
             "text": format!(
-                "Can't send: {}. To change that: {}. {}",
+                "{cant}: {}. To change that: {}. {}",
                 stop(why),
                 stop(fix),
                 if asked.by_hand {
@@ -838,20 +1278,25 @@ fn message_json(asked: &Asked, people: &[String]) -> Value {
         Outcome::MayHaveBeenSent { why } => json!({
             "state": "may-have-been-sent",
             "text": format!(
-                "May have been sent: {}. Look in {to} before asking again: Proofkin doesn't send \
-                 it again.",
-                stop(why.as_deref().unwrap_or(NO_ANSWER))
+                "{may}: {}. Look in {look} before asking again: Proofkin doesn't send it \
+                 again.{left}",
+                stop(why.as_deref().unwrap_or(unknown))
             ),
             "why": why,
         }),
     };
     shown["at_ms"] = asked.at_ms.into();
     shown["to"] = to.as_str().into();
+    if let Some(mailed) = &asked.mail {
+        shown["left_out"] = json!(mailed.left_out);
+    }
     shown
 }
 
 /// What is known of a message without an outcome.
 const NO_ANSWER: &str = "Teams didn't answer, or Proofkin stopped before it did";
+/// The same of a mail.
+const NO_MAIL_ANSWER: &str = "Work IQ didn't answer, or Proofkin stopped before it did";
 
 /// When a message was sent (Unix milliseconds), as the command line shows it.
 pub(super) fn day_and_time(at_ms: i64) -> String {
@@ -865,8 +1310,8 @@ pub(super) fn day_and_time(at_ms: i64) -> String {
 #[derive(Default)]
 pub struct Last {
     messages: Vec<Asked>,
-    /// The ID of the one this process is sending now.
-    sending: Option<String>,
+    /// The IDs of those this process is sending now.
+    sending: Vec<String>,
 }
 
 impl Last {
@@ -884,12 +1329,18 @@ impl Last {
 
     pub fn load(profile: &Profile) -> Result<Self> {
         let desk = Desk::of(profile);
-        let messages = desk.outbox.messages().map_err(|error| {
+        let posts = desk.outbox.messages();
+        let messages = posts.and_then(|mut messages| {
+            messages.extend(desk.mails.messages()?);
+            messages.sort_by_key(|asked| asked.at_ms);
+            Ok(messages)
+        });
+        let messages = messages.map_err(|error| {
             anyhow!("the messages sent to code owners can't be read: {error:#}")
         })?;
         Ok(Self {
             messages,
-            sending: desk.outbox.sending(),
+            sending: desk.sending(),
         })
     }
 
@@ -901,8 +1352,8 @@ impl Last {
 
     /// `asked` as [`message_json`] says it, with all it asked.
     fn shown(&self, asked: &Asked) -> Value {
-        if self.sending.as_ref() == Some(&asked.id) && asked.outcome == Outcome::default() {
-            let mut shown = sending();
+        if self.sending.contains(&asked.id) && asked.outcome == Outcome::default() {
+            let mut shown = sending(asked.mail.is_some());
             shown["at_ms"] = asked.at_ms.into();
             shown["to"] = asked.to.as_str().into();
             return shown;

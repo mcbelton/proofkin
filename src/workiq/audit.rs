@@ -8,8 +8,9 @@
 //! The log is also where usage comes from: a call counts for the day it was made (the local
 //! date) and for its run. A call over a budget is refused before it is sent. The stand-in's
 //! calls (purpose `stand-in`), and the Inbox's (purpose `inbox`, see [`crate::inbox::sources`]),
-//! count toward the stand-in's own daily budget instead of the profile's, and searches for
-//! people (purpose `people-search`) toward one of their own.
+//! count toward the stand-in's own daily budget instead of the profile's. Searches for people
+//! (purpose `people-search`) and checks of the people a mail goes to (purpose `people-check`)
+//! each count toward one of their own.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
@@ -36,6 +37,7 @@ const STAND_IN: &str = "stand-in";
 const INBOX: &str = "inbox";
 
 const PEOPLE_SEARCH: &str = "people-search";
+const PEOPLE_CHECK: &str = "people-check";
 
 /// Which daily budget counts a call.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,7 @@ enum Daily {
     Profile,
     StandIn,
     People,
+    Checks,
 }
 
 impl Daily {
@@ -51,6 +54,7 @@ impl Daily {
         match purpose {
             STAND_IN | INBOX => Daily::StandIn,
             PEOPLE_SEARCH => Daily::People,
+            PEOPLE_CHECK => Daily::Checks,
             _ => Daily::Profile,
         }
     }
@@ -63,6 +67,10 @@ pub const DEFAULT_STANDIN_CALLS_PER_DAY: u32 = 600;
 /// The most searches for people a day, as the owner types a name in Chat: apart from the
 /// profile's budget, so suggestions can't use up the calls its other work needs.
 const PEOPLE_SEARCHES_PER_DAY: u32 = 100;
+
+/// The most checks a day of the people a mail to code owners goes to: apart from the searches,
+/// so neither can use up the other's.
+const PEOPLE_CHECKS_PER_DAY: u32 = 500;
 
 /// Appends are serialized across clients of the same process.
 static FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -104,6 +112,10 @@ pub enum Purpose {
     /// A search for people in the owner's organization as they type a name in Chat. Its own
     /// daily budget counts it, not the profile's.
     PeopleSearch,
+    /// A check, just before a mail to code owners is sent, that someone it goes to is still a
+    /// member of the organization (see [`crate::approval_messages`]). Its own daily budget
+    /// counts it.
+    PeopleCheck,
     /// A command the owner ran.
     Command,
     /// A notice in Microsoft 365 (docs/work-iq.md, section 7). For a plan's sign-off,
@@ -137,6 +149,7 @@ impl Purpose {
             Purpose::ChatAsk => "chat-ask",
             Purpose::ChatAction => "chat-action",
             Purpose::PeopleSearch => PEOPLE_SEARCH,
+            Purpose::PeopleCheck => PEOPLE_CHECK,
             Purpose::Command => "command",
             Purpose::Notice { .. } => "notice",
             Purpose::ApprovalMessage => "approval-message",
@@ -213,8 +226,8 @@ pub struct Entry {
     pub ts_ms: i64,
     pub tool: String,
     /// `step`, `knowledge-import`, `spec-import`, `gateway`, `doctor`, `chat-ask`,
-    /// `chat-action`, `people-search`, `command`, `notice`, `approval-message`, `stand-in` or
-    /// `inbox`.
+    /// `chat-action`, `people-search`, `people-check`, `command`, `notice`, `approval-message`,
+    /// `stand-in` or `inbox`.
     pub purpose: String,
     /// The run a step (or a plan's sign-off notice) belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +385,7 @@ struct InFlight {
     /// The stand-in's and the Inbox's calls, which the stand-in's own budget counts.
     stand_in: u32,
     people: u32,
+    checks: u32,
 }
 
 impl InFlight {
@@ -380,6 +394,7 @@ impl InFlight {
             Daily::Profile => &mut self.total,
             Daily::StandIn => &mut self.stand_in,
             Daily::People => &mut self.people,
+            Daily::Checks => &mut self.checks,
         }
     }
 }
@@ -437,7 +452,7 @@ impl Audit {
     }
 
     /// The calls made today, and by `run`, on the profile's budget: not the stand-in's, the
-    /// Inbox's or the searches for people.
+    /// Inbox's, the searches for people or the checks of a mail's people.
     pub fn usage(&self, run: Option<&str>) -> Usage {
         self.usage_on(self.clock.now().date_naive(), run, Daily::Profile)
     }
@@ -480,7 +495,8 @@ impl Audit {
     }
 
     /// Today's use against the profile's budgets, for `proofkin workiq usage`: without the
-    /// stand-in's and the Inbox's calls and the searches for people, which other budgets count.
+    /// stand-in's and the Inbox's calls, the searches for people and the checks of a mail's
+    /// people, which other budgets count.
     pub fn report(&self) -> Result<Report> {
         let day = self.clock.now().date_naive();
         let mut report = Report {
@@ -532,6 +548,11 @@ impl Audit {
                 .unwrap_or_else(PoisonError::into_inner);
             let usage = self.usage_on(now.date_naive(), run, daily);
             let run_held = run.map_or(0, |r| held.per_run.get(r).copied().unwrap_or(0));
+            let people = match daily {
+                Daily::People => Some((PEOPLE_SEARCHES_PER_DAY, "searches for people")),
+                Daily::Checks => Some((PEOPLE_CHECKS_PER_DAY, "checks of a mail's people")),
+                Daily::Profile | Daily::StandIn => None,
+            };
             let refusal = if daily == Daily::StandIn {
                 (usage.today + held.stand_in >= self.stand_in_per_day).then(|| {
                     format!(
@@ -540,11 +561,11 @@ impl Audit {
                         self.stand_in_per_day, usage.day
                     )
                 })
-            } else if daily == Daily::People {
-                (usage.today + held.people >= PEOPLE_SEARCHES_PER_DAY).then(|| {
+            } else if let Some((limit, what)) = people {
+                (usage.today + *held.on(daily) >= limit).then(|| {
                     format!(
-                        "the daily budget of {PEOPLE_SEARCHES_PER_DAY} searches for people is used \
-                         up for {}, so the call was not sent",
+                        "the daily budget of {limit} {what} is used up for {}, so the call was \
+                         not sent",
                         usage.day
                     )
                 })
@@ -813,6 +834,35 @@ mod tests {
         assert!(refused.message.contains("searches for people"));
         assert_eq!(audit.usage(None).today, 1);
         assert_eq!(audit.standin_today(), 0);
+    }
+
+    /// #4783: checks of the people a mail goes to and searches for people have a daily budget
+    /// each, so neither uses up the other's, nor the profile's.
+    #[test]
+    fn checks_of_a_mails_people_and_searches_dont_use_up_each_others_budget() {
+        for (one, limit, other) in [
+            (
+                Purpose::PeopleCheck,
+                PEOPLE_CHECKS_PER_DAY,
+                Purpose::PeopleSearch,
+            ),
+            (
+                Purpose::PeopleSearch,
+                PEOPLE_SEARCHES_PER_DAY,
+                Purpose::PeopleCheck,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let audit = Audit::new(root.path().join(FILE), "alice", WorkIqBudget::default());
+            let (used, free) = (CallContext::local(one), CallContext::local(other));
+            let begin = |call| audit.begin(call, "fetch", &json!({})).map_err(Box::new);
+
+            let held: Vec<_> = (0..limit).map(|_| begin(&used).unwrap()).collect();
+            assert_eq!(begin(&used).err().unwrap().class, Class::OverBudget);
+            begin(&free).unwrap().finish_private(true);
+            assert_eq!(audit.report().unwrap().today, 0);
+            drop(held);
+        }
     }
 
     /// The stand-in's calls count toward its own daily budget, not the profile's: over it, a

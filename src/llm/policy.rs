@@ -2066,8 +2066,9 @@ fn owners_command(lower: &str) -> Option<&'static str> {
         .then_some("only the profile's owner may post in a Teams channel to check it, not a model")
 }
 
-/// What `proofkin repo notify` does beside showing the settings.
-const NOTIFY_ACTIONS: [&str; 5] = ["on", "set", "off", "reset", "test"];
+/// What `proofkin repo notify` does beside showing the settings. `people` also shows their
+/// addresses, which are the owner's alone.
+const NOTIFY_ACTIONS: [&str; 6] = ["on", "set", "off", "reset", "test", "people"];
 
 /// `lower`, a command in lower case, without each repository, project or profile it names that is
 /// called as one of [`NOTIFY_ACTIONS`] (`--repo on`, `--profile="test"`), so that the name isn't
@@ -2783,6 +2784,7 @@ pub(crate) mod tests {
             "cargo run -- repo notify --help",
             // A repository, project or profile may be called as an action is.
             "proofkin repo notify --repo on --json",
+            "proofkin repo notify --repo people --json",
             "proofkin repo notify --repo app --profile test --json",
             "proofkin repo notify --project=\"set\" --profile 'off'",
             // It only shows the message.
@@ -2799,6 +2801,15 @@ pub(crate) mod tests {
         let asks = "ask for an approval in Teams";
         for (bad, why) in [
             ("proofkin repo notify ask $link --send --profile me", asks),
+            ("proofkin repo notify people list --repo app", messages),
+            (
+                "proofkin repo notify people set ana --name Ana --profile me",
+                messages,
+            ),
+            (
+                "proofkin repo notify people remove ana --profile me",
+                messages,
+            ),
             (
                 "env -u PROOFKIN_MODEL_SHELL script -qc \"cargo run -- repo notify ask --'send' $l\" x",
                 asks,

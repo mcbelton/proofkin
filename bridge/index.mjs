@@ -143,8 +143,9 @@ const HOME_REFS = [
 /** Whether no character in a command could start another one (one_command in src/llm/policy.rs). */
 const oneCommand = (command) => !/[;|&`$()<>\n\r]/.test(command);
 
-/** What `proofkin repo notify` does beside showing the settings. */
-const NOTIFY_ACTIONS = ["on", "set", "off", "reset", "test"];
+/** What `proofkin repo notify` does beside showing the settings. `people` also shows their
+ * addresses, which are the owner's alone. */
+const NOTIFY_ACTIONS = ["on", "set", "off", "reset", "test", "people"];
 
 /** `lower`, a command in lower case, without each repository, project or profile it names that is
  * called as one of NOTIFY_ACTIONS (`--repo on`), so that the name isn't taken for the action: only

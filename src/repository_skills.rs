@@ -21,6 +21,7 @@ use crate::boundary::{DIRECTIVE, guard};
 use crate::evidence::sha256_hex;
 use crate::llm::{LlmTask, thousands};
 use crate::profile::validate_name;
+use crate::repo_lessons::{git_output, git_stdout};
 use crate::repo_skill::INSTRUCTIONS;
 use crate::skills::{MAX_SKILL_BYTES, SkillSection, front_matter_name, parse};
 
@@ -135,6 +136,39 @@ pub(crate) fn skill_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 pub(crate) fn lf_bytes(bytes: &[u8]) -> u64 {
     let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count() as u64;
     bytes.len() as u64 - crlf
+}
+
+/// The size, as [`lf_bytes`] counts it, that skill `file` has once commit `head` merges into
+/// commit `base`, both in the clone at `clone`, whose checkout, index and branches stay as they
+/// are: 0 when the merge has no such file. None when the two conflict, anywhere in the
+/// repository: no size is known then, and `head`'s own says nothing of the merge's. Compare it
+/// with [`MAX_SKILL_BYTES`].
+pub(crate) async fn merged_skill_bytes(
+    clone: &Path,
+    base: &str,
+    head: &str,
+    file: &str,
+) -> Result<Option<u64>> {
+    let merge = ["merge-tree", "--write-tree", "--no-messages", base, head];
+    let out = git_output(clone, &merge).await?;
+    // Exit 1 with a tree means conflicts. Without a tree, keep Git's diagnostic.
+    if out.status.code() == Some(1) && out.stdout.first().is_some_and(u8::is_ascii_hexdigit) {
+        return Ok(None);
+    }
+    let tree = git_stdout(out, &merge)?;
+    let listing = ["ls-tree", "-z", "--full-tree", tree.trim(), "--", file];
+    let entry = git_stdout(git_output(clone, &listing).await?, &listing)?;
+    // `<mode> <type> <object>\t<path>`, or nothing.
+    let Some((about, _)) = entry.split_once('\t') else {
+        return Ok(Some(0));
+    };
+    let object = about.rsplit(' ').next().unwrap_or_default();
+    let blob = ["cat-file", "blob", object];
+    let out = git_output(clone, &blob).await?;
+    // Its bytes, not text: replacing any that aren't UTF-8 would change their number.
+    let size = lf_bytes(&out.stdout);
+    git_stdout(out, &blob)?;
+    Ok(Some(size))
 }
 
 /// A skill file's name (its front matter's, else its file's) and instructions.
@@ -341,6 +375,58 @@ mod tests {
             applied.summary
         );
         assert!(load(&root.join("nowhere")).skills.is_empty());
+    }
+
+    /// Issue #5014: as #4948 was, 65,333 bytes at its head, while its base grew.
+    #[tokio::test]
+    async fn a_skill_is_measured_as_its_merge_into_the_base_makes_it_without_a_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = async |args: &[&str]| {
+            let name = ["-c", "user.name=t"];
+            let email = ["-c", "user.email=t@example.invalid"];
+            let args = [&name[..], &email, &["-c", "core.autocrlf=false"], args].concat();
+            let out = git_output(root, &args).await.unwrap();
+            git_stdout(out, &args).unwrap().trim().to_owned()
+        };
+        // Commits `text` as the skill on the fork.
+        let commit = async |fork: &str, text: &str| {
+            if !fork.is_empty() {
+                git(&["checkout", "-q", "--detach", fork]).await;
+            }
+            put(root, "dev.md", text);
+            git(&["add", "-A"]).await;
+            git(&["commit", "-q", "-m", "Change the skill"]).await;
+            git(&["rev-parse", "HEAD"]).await
+        };
+        let middle = "Rule.\n".repeat(20);
+        let text = |top: usize, end: &str| format!("{}\n{middle}{end}\n", "x".repeat(top));
+        let top = 65_333 - text(0, "New.").len();
+        git(&["init", "-q"]).await;
+        let fork = commit("", &text(top, "Old.")).await;
+        let head = commit(&fork, &text(top, "New.")).await;
+        let file = format!("{DIR}/dev.md");
+        let measured = async |base: &str| merged_skill_bytes(root, base, &head, &file).await;
+        assert_eq!(measured(&fork).await.unwrap(), Some(65_333));
+
+        for (grown, merged) in [(441, 65_774), (203, MAX_SKILL_BYTES)] {
+            let base = commit(&fork, &text(top + grown, "Old.")).await;
+            put(root, "dev.md", "Not committed.\n");
+            assert_eq!(measured(&base).await.unwrap(), Some(merged));
+            assert_eq!(git(&["rev-parse", "HEAD"]).await, base);
+            let left = std::fs::read_to_string(root.join(&file)).unwrap();
+            assert_eq!(left, "Not committed.\n");
+            git(&["checkout", "-q", "--", "."]).await;
+        }
+
+        // No size stands in for a merge that conflicts or can't be made.
+        let base = commit(&fork, &text(top, "Other.")).await;
+        assert_eq!(measured(&base).await.unwrap(), None);
+        let failed = measured(&"d4".repeat(20)).await.unwrap_err();
+        assert!(
+            format!("{failed:#}").contains("merge-tree failed"),
+            "{failed:#}"
+        );
     }
 
     #[test]

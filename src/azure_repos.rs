@@ -1547,6 +1547,12 @@ impl AzureRepos {
             .filter(|head| full_commit(head))
             .context("Azure DevOps didn't identify the pull request's head")?
             .to_owned();
+        let base = self.live_base(&pr).await;
+        let seen_base = base.as_ref().map(PullBase::clone);
+        seen.open = Some((
+            head.clone(),
+            seen_base.map_err(|error| format!("{error:#}")),
+        ));
         let evaluations = self.evaluations(pull.number).await?;
         let builds = builds_of(&evaluations)?;
         seen.ci = Some(with_builds(status_of(&pr, pull.number), &builds).ci());
@@ -1635,7 +1641,7 @@ impl AzureRepos {
             ));
         }
         self.require_ancestry(signed, &head).await?;
-        let base = self.live_base(&pr).await?;
+        let base = base?;
         Ok(UnattendedPull::Ready {
             id: pull.number.to_string(),
             ready: ReadyPullRequest {
@@ -3582,8 +3588,16 @@ fn approval_need(evaluations: &Value, pr: &Value) -> Option<ApprovalNeed> {
     if need.folders.is_empty() {
         need.people = anyone;
     }
-    need.not
-        .extend(pr["createdBy"]["uniqueName"].as_str().map(str::to_owned));
+    need.author = pr["createdBy"]["uniqueName"].as_str().map(str::to_owned);
+    need.not.extend(need.author.clone());
+    // One who approved an earlier push may have to again: then they are among its people.
+    need.approved_by = (reviewers.iter())
+        .filter(|reviewer| vote(reviewer) >= 5 && !build_service(reviewer))
+        .filter_map(approval_person)
+        .filter(|person| !person.team && !need.people.contains(person))
+        .map(|person| person.name)
+        .filter(|name| need.author.as_ref() != Some(name))
+        .collect();
     Some(need)
 }
 
@@ -4315,6 +4329,7 @@ mod tests {
         assert_eq!(need.approvals, Some(1));
         assert!(need.not_last_pusher && need.folders.is_empty());
         assert_eq!(people(&need), ["quinn@example.com", "[app]\\Web"]);
+        assert_eq!(need.approved_by, ["rae@example.com"]);
 
         // A required reviewers policy names its own, for the files it is about.
         let mut required = policy("Required reviewers", None, true, "running");
@@ -4385,6 +4400,7 @@ mod tests {
                 head: Some(head),
                 branch: Some(branch),
                 pusher: None,
+                other_pushers: &[],
                 boss_merges: true,
             };
             on_azure(&azure, told).await.unwrap()
@@ -4413,6 +4429,7 @@ mod tests {
                 head: None,
                 branch: None,
                 pusher: None,
+                other_pushers: &[],
                 boss_merges: false,
             };
             let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {
@@ -4429,6 +4446,7 @@ mod tests {
             head: None,
             branch: None,
             pusher: None,
+            other_pushers: &[],
             boss_merges: false,
         };
         let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {
