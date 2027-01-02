@@ -679,6 +679,20 @@ both (in `PLAYWRIGHT_BROWSERS_PATH` or Playwright's default folder) and says how
 what is missing. A missing one makes the doctor fail only when one of the profile's folders
 has an `e2e` check.
 
+For a folder whose check is `e2e=node scripts/e2e-changed.mjs`
+([#5195](https://github.com/mcbelton/proofkin/issues/5195)), the same line also gives the exact
+Playwright version that the folder's `e2e/package-lock.json` asks for:
+
+```text
+  OK   e2e (Playwright)       node v22.12.0; browsers: chromium-1140; app: e2e/package-lock.json asks for Playwright 1.58.2
+```
+
+It is `MISS`, with each reason, when the script or the lockfile is missing, when the lockfile
+can't be read or locks no exact `@playwright/test` version, or when the machine lacks the Node.js
+version `e2e/package.json` asks for, npm, Cargo or Chromium. Doctor installs nothing and doesn't
+use the network: it doesn't check that the installed Chromium is the build that version uses, nor
+that a missing package could be downloaded.
+
 ## Performance tests (`perf`)
 
 A `perf` check runs a folder's load tests or benchmarks and judges what they measured

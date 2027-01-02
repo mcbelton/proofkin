@@ -321,6 +321,10 @@ isn't light, still waits for a slot. A run with no measurement of its CPU or mem
 counts as light by cost. Runs that took a slot count too, so a check can qualify by cost
 even if it has always waited behind builds.
 
+A check that runs `e2e-changed.mjs` ([#5195](https://github.com/mcbelton/proofkin/issues/5195))
+is never quick: it passes at once for a change without browser tests, and the next change can
+need a build and browsers.
+
 An overrun still counts: a quick check still running after 60 seconds is recorded as slow
 right away, so its next run takes a slot, and the check stays out of the quick lane until five
 later runs have pushed that one out of its history. Set `PROOFKIN_CHECK_SLOTS_QUICK_SECS` in a

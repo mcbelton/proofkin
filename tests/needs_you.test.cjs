@@ -560,8 +560,9 @@ const sections = {
 
   async paused() {
     const status = $("#needs-you-status");
-    // Tasks' own drawing draws the strip; the rest of it isn't what is tested here.
-    Object.assign(sandbox, { renderTasks: () => run("renderNeedsYou()"), syncAskTurns: () => {} });
+    // Tasks' own drawing draws the strip; the rest of it, and the peers' cards that Resume draws
+    // too, aren't what is tested here.
+    Object.assign(sandbox, { renderTasks: () => run("renderNeedsYou()"), renderPeers: () => {}, syncAskTurns: () => {} });
     sandbox.mdPreview = { attach: (note) => ({ box: note }) };
     run("inboxState").info = { on: true, requests: [] };
     run("inboxState").runsRead = true;
