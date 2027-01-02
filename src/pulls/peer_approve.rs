@@ -230,6 +230,7 @@ pub(crate) mod tests {
             findings: 1,
             unthreaded: Some(0),
             unread: Vec::new(),
+            rated: Vec::new(),
             head: Some("abc123".into()),
             engine: "skill:code-review".into(),
             model: Some("claude-opus-5.5".into()),

@@ -45,7 +45,7 @@ pub(super) enum Reviewed {
     /// Running: the asks for the same review that wait for its answer too.
     Running(Vec<oneshot::Sender<ReviewAnswer>>),
     /// Posted, when, with its answer.
-    Posted(tokio::time::Instant, ReviewAnswer),
+    Posted(tokio::time::Instant, Box<ReviewAnswer>),
 }
 
 /// A review [`Inner::review_for`] runs, until it ends: then the asks that wait for it get its
@@ -75,7 +75,7 @@ impl Running<'_> {
         if posted {
             reviewed.insert(
                 key,
-                Reviewed::Posted(tokio::time::Instant::now(), answer.clone()),
+                Reviewed::Posted(tokio::time::Instant::now(), Box::new(answer.clone())),
             );
         }
     }
@@ -783,7 +783,7 @@ impl Inner {
                 reviewed.remove(&key);
             }
             match reviewed.get_mut(&key) {
-                Some(Reviewed::Posted(_, answer)) => return answer.clone(),
+                Some(Reviewed::Posted(_, answer)) => return (**answer).clone(),
                 Some(Reviewed::Running(waiting)) => {
                     let (reply, answer) = oneshot::channel();
                     waiting.push(reply);
@@ -1571,7 +1571,7 @@ mod tests {
         };
         ada.inner.reviewed.lock().unwrap().insert(
             (boss, "github.com/acme/app".into(), 7, "fed789".into()),
-            Reviewed::Posted(tokio::time::Instant::now(), requested),
+            Reviewed::Posted(tokio::time::Instant::now(), Box::new(requested)),
         );
         reviewer.gate.add_permits(1);
         let own = review(ask("fed789", 0)).await.unwrap();
