@@ -1,0 +1,68 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-POLICY-PRINTED-HANDED-ON-4926",
+      "area": "security",
+      "claim": "Slashes that echo prints count as a path where a POSIX shell's later command may take them: as the last argument ($_), or from the output of the if or the loop that the echo is in, in the Rust check and in the Claude bridge (issue #4926).",
+      "tests": [
+        "lib::llm::policy::patterns::a_quoted_word_is_only_printed_where_no_other_command_takes_it",
+        "lib::llm::policy::shell_writes::text_a_command_may_run_is_not_only_written",
+        "lib::llm::policy::shell_writes::text_a_command_only_puts_in_a_file_or_prints_is_only_written",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-CHANGED-LITERALS-4926",
+      "area": "security",
+      "claim": "A .. after a variable is judged without the plain text that a worker's shell command gives it where a line goes on in the next one, which may hide another assignment, or where a POSIX shell's arithmetic may change it, in the Rust check and in the Claude bridge (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_places::a_variables_text_is_known_only_where_one_assignment_writes_it",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-SETTERS-AND-SWITCHES-4926",
+      "area": "security",
+      "claim": "In a worker's shell command, a variable may have no value where printf -v, mapfile, readarray, Set-Variable, New-Variable or an option such as -OutVariable names it, after a test of more than the variable ([ -n \"$d-\" ]), and where a break or continue leaves PowerShell's switch before it is set, so a path after it that leads outside is refused, in the Rust check and in the Claude bridge (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_places::an_argument_or_the_temp_folder_is_no_empty_value",
+        "lib::llm::policy::shell_places::a_variable_has_a_value_where_every_branch_gives_it_one",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-NESTED-BACKGROUND-4926",
+      "area": "security",
+      "claim": "A command with a group in the background that holds another is judged without an error, and a cd before it in its list isn't followed wrongly, in the Rust check and in the Claude bridge (issue #4926).",
+      "tests": [
+        "lib::llm::policy::patterns::a_command_surely_ran_only_where_its_list_and_shell_say_so",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-HARMLESS-FORMS-4926",
+      "area": "security",
+      "claim": "A worker's shell command runs where PowerShell takes a folder's path with a \\ after it off a text, where its range operator stands between groups with an index, where a search's pattern holds the marks of a merge conflict, and where a quoted .. is a statement whose output nothing takes. A \\ or a .. that a command is given, also by a pipe, a variable or a value in parentheses, is still refused, in the Rust check and in the Claude bridge (issue #4926).",
+      "tests": [
+        "lib::llm::policy::patterns::a_pattern_with_the_marks_of_a_merge_conflict_opens_no_here_document",
+        "lib::llm::policy::patterns::a_quoted_dotdot_is_only_shown_where_nothing_takes_its_statements_output",
+        "lib::llm::policy::shell_places::a_backslash_takes_a_text_apart_only_in_an_expression",
+        "lib::llm::policy::shell_commands_whose_words_lead_nowhere_outside_run",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-TOO-MANY-PLACES-4926",
+      "area": "security",
+      "claim": "A command that names more places than Proofkin looks up is refused for that reason in PowerShell and in a POSIX shell, in the Rust check and in the Claude bridge, not as a path outside the workspace (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_places::a_long_text_in_a_command_has_each_place_looked_up_once",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    }
+  ]
+}

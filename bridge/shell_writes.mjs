@@ -1,7 +1,7 @@
 // The text a shell command only puts in a file or prints, and surely doesn't run: a port of
 // only_written in src/llm/policy/shell_writes.rs (#4822). Change the two together. `ps`: whether the
 // shell is PowerShell. A span is `{ start, end }`, in UTF-16 units.
-import { CURLY_QUOTES } from "./shell_patterns.mjs";
+import { CURLY_QUOTES, LAST } from "./shell_patterns.mjs";
 
 // The commands that print their arguments.
 const PRINTERS = ["echo", "write", "write-output", "write-host"];
@@ -34,7 +34,8 @@ export const CHANGERS = ["cd", "chdir", "pushd", "popd", "push-location", "pop-l
 
 /**
  * Whether the command `name`, in lowercase, with `args` surely leaves every folder that is there where
- * it is and as it is: it only reads, prints, writes a file, makes a folder or goes into one.
+ * it is and as it is: it only reads, prints, writes a file, makes a folder or goes into one. No build does,
+ * cargo's neither: its build scripts, macros and tests run the project's code.
  */
 export function keepsFolders(name, args) {
   // It may make a command's name another's: `Set-Content function:cd ...`.
@@ -77,11 +78,12 @@ const sure = (value) => value ?? unsure();
  * Where the shell command `text` has text that it only puts in a file or prints: what a quoted
  * string, a here-string or a here-document holds. None unless every command in `text` is one known
  * to run nothing, as any other may run what was written, and none where this can't surely read `text`
- * as its shell does.
+ * as its shell does, or where a POSIX shell's next command may take what was printed (`echo 'x'; ls $_`).
  */
 export function onlyWritten(text, ps) {
   try {
-    return new Reader(text, ps).read().flatMap((pipeline) => texts(pipeline, ps));
+    const found = new Reader(text, ps).read().flatMap((pipeline) => texts(pipeline, ps));
+    return !ps && LAST.test(blanked(text, found)) ? [] : found;
   } catch (error) {
     if (error === UNSURE) return [];
     throw error;

@@ -1191,7 +1191,7 @@ fn merge_checked_note(
     results: &mut Vec<CheckResult>,
     left: &mut Vec<String>,
 ) -> String {
-    let unrun = changed_left_to_ci(results, left);
+    let unrun = changed_left_to_ci(results, left).map(|left| left.why);
     let checked: Vec<String> = run
         .iter()
         .filter(|name| unrun.is_none() || *name != crate::spec::CHANGED)
@@ -6438,7 +6438,7 @@ Try again: `proofkin pr retry {} --profile {boss}`",
                     details += &format!(" The {note}.");
                 }
                 // A check changed that left its tests to the pull request's CI ran none: no pass.
-                let unrun = changed_left_to_ci(&mut results, &mut Vec::new());
+                let unrun = changed_left_to_ci(&mut results, &mut Vec::new()).map(|left| left.why);
                 let all_ran = || named_results.iter().chain(&results);
                 let ran_checks: Vec<_> = all_ran().map(|r| r.name.clone()).collect();
                 let passed: Vec<_> = all_ran()

@@ -810,7 +810,13 @@ export async function runClaude(
   // for them alone.
   const readsImages = question_only && images.length > 0 ? ["Read"] : [];
   const guard = async (input) => {
-    const reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only, images, changes);
+    let reason;
+    try {
+      reason = toolRefusal(cwd, access, input.tool_name, input.tool_input, mcp, question_only, images, changes);
+    } catch (error) {
+      // A check that fails says nothing of the call, so the call doesn't run.
+      reason = `Proofkin's check of this call failed: ${error?.message ?? error}`;
+    }
     if (!reason) return {};
     if (refusedWrites && !question_only && CLAUDE_TOOLS[access]?.includes(input.tool_name)
         && ["Edit", "Write", "NotebookEdit"].includes(input.tool_name)) {

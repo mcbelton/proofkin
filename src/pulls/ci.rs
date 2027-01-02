@@ -44,7 +44,7 @@ pub(crate) use evidence::{ClaimsFailure, ClaimsFix};
 pub(crate) use flakes::same_attempts;
 pub(crate) use flakes::{FlakeRerun, FlakeReruns, KnownFlakes, SavedFlakes};
 pub(crate) use review::{CiLimited, ReviewChecks, ReviewCi};
-pub(crate) use unrelated::included_files;
+pub(crate) use unrelated::{Loaded, included_files, test_modules};
 pub(crate) use unrelated_rerun::{Looked, worth_judging};
 pub use waiting::LogWait;
 
