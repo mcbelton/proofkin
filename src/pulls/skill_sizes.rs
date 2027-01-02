@@ -6,10 +6,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use super::PullRequests;
+use super::{PullBase, PullRequests};
 use crate::llm::thousands;
 use crate::profile::Profile;
-use crate::protocol::ReadyPullRequest;
 use crate::repo_lessons::{git, has_commit};
 use crate::repository_skills::{DIR, merged_skill_bytes};
 use crate::skills::MAX_SKILL_BYTES;
@@ -32,8 +31,6 @@ pub(crate) struct SkillSizes {
     pub(crate) note: Option<String>,
     /// The head and base commit `note` is of, once they were measured.
     measured: Option<(String, String)>,
-    /// The skills changed at a head on a base branch: that the base moved doesn't add any.
-    changed: Option<(String, String, Vec<String>)>,
 }
 
 impl SkillSizes {
@@ -52,7 +49,7 @@ impl SkillSizes {
             return;
         }
         self.measured = None;
-        match self.measure(pulls, share, clone, ends).await {
+        match measure(pulls, share, clone, ends).await {
             Ok(note) => {
                 self.note = note.map(|note| crate::redact::redact(&note).0);
                 self.measured = Some(now);
@@ -63,20 +60,22 @@ impl SkillSizes {
         }
     }
 
-    /// [`Self::look`] for `ready`, which the boss watches without its folder's agent: in the
-    /// boss's own clone of repository `slug` on `host`. Without one, it says nothing.
+    /// [`Self::look`] for `branch` at `head` into `base`, which the boss watches without its
+    /// folder's agent: in the boss's own clone of repository `slug` on `host`. Without one, it
+    /// says nothing.
     pub(crate) async fn look_here(
         &mut self,
         profile: &Profile,
         (host, slug): (&str, &str),
         branch: &str,
-        ready: &ReadyPullRequest,
+        head: &str,
+        base: &PullBase,
     ) {
         let ends = Ends {
             branch,
-            head: &ready.head,
-            base: &ready.base,
-            base_commit: &ready.base_commit,
+            head,
+            base: &base.branch,
+            base_commit: &base.commit,
         };
         match crate::repo_settings::linked(profile, host, slug) {
             Ok(None) => *self = Self::default(),
@@ -90,59 +89,48 @@ impl SkillSizes {
             }
         }
     }
+}
 
-    async fn measure(
-        &mut self,
-        pulls: &dyn PullRequests,
-        share: &str,
-        clone: &Path,
-        ends: &Ends<'_>,
-    ) -> Result<Option<String>> {
-        self.changed =
-            (self.changed.take()).filter(|(head, base, _)| head == ends.head && base == ends.base);
-        if let Some((.., skills)) = &self.changed
-            && skills.is_empty()
-        {
-            return Ok(None);
+async fn measure(
+    pulls: &dyn PullRequests,
+    share: &str,
+    clone: &Path,
+    ends: &Ends<'_>,
+) -> Result<Option<String>> {
+    for (branch, commit) in [(ends.branch, ends.head), (ends.base, ends.base_commit)] {
+        if has_commit(clone, commit).await {
+            continue;
         }
-        for (branch, commit) in [(ends.branch, ends.head), (ends.base, ends.base_commit)] {
-            if has_commit(clone, commit).await {
-                continue;
-            }
-            let (repo, creds) = pulls.merge_repository(share).await?;
-            creds.fetch_pr_branch(&repo, branch).await?;
-            ensure!(
-                has_commit(clone, commit).await,
-                "{branch} no longer has the commit its host reported"
-            );
-        }
-        if self.changed.is_none() {
-            let skills = changed_skills(clone, ends).await?;
-            self.changed = Some((ends.head.to_owned(), ends.base.to_owned(), skills));
-        }
-        let skills = self.changed.iter().flat_map(|(.., skills)| skills);
-        let mut notes = Vec::new();
-        for file in skills {
-            let size = merged_skill_bytes(clone, ends.base_commit, ends.head, file)
-                .await
-                .with_context(|| format!("measuring {file}"))?;
-            match size {
-                // The merge conflicts as a whole, so no skill of it can be measured.
-                None => {
-                    return Ok(Some(unmeasured(ends.base, "the two conflict")));
-                }
-                Some(size) if size > MAX_SKILL_BYTES => notes.push(format!(
-                    "repository skill {file} would be {} bytes once merged into {}, over the \
-                     {} byte limit: steps would leave it out",
-                    thousands(size),
-                    ends.base,
-                    thousands(MAX_SKILL_BYTES)
-                )),
-                Some(_) => {}
-            }
-        }
-        Ok((!notes.is_empty()).then(|| notes.join("; ")))
+        let (repo, creds) = pulls.merge_repository(share).await?;
+        creds.fetch_pr_branch(&repo, branch).await?;
+        ensure!(
+            has_commit(clone, commit).await,
+            "{branch} no longer has the commit its host reported"
+        );
     }
+    let mut notes = Vec::new();
+    // Read for each base: once it has a commit of the pull request, the skills that commit
+    // changed are no longer the pull request's change.
+    for file in changed_skills(clone, ends).await? {
+        let size = merged_skill_bytes(clone, ends.base_commit, ends.head, &file)
+            .await
+            .with_context(|| format!("measuring {file}"))?;
+        match size {
+            // The merge conflicts as a whole, so no skill of it can be measured.
+            None => {
+                return Ok(Some(unmeasured(ends.base, "the two conflict")));
+            }
+            Some(size) if size > MAX_SKILL_BYTES => notes.push(format!(
+                "repository skill {file} would be {} bytes once merged into {}, over the {} \
+                 byte limit: steps would leave it out",
+                thousands(size),
+                ends.base,
+                thousands(MAX_SKILL_BYTES)
+            )),
+            Some(_) => {}
+        }
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("; ")))
 }
 
 fn unmeasured(base: &str, why: &str) -> String {
@@ -180,4 +168,59 @@ async fn changed_skills(clone: &Path, ends: &Ends<'_>) -> Result<Vec<String>> {
         .filter(|file| is_skill(file))
         .map(str::to_owned)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pulls::ProfilePulls;
+
+    /// A pull request is warned of a skill its merge makes too large, until its base has its
+    /// commit that changed the skill: what is over the limit then is the base's.
+    #[tokio::test]
+    async fn a_skill_change_its_base_took_in_is_no_longer_the_pull_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("clone");
+        std::fs::create_dir_all(root.join(DIR)).unwrap();
+        let run = async |args: &[&str]| {
+            let who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            let args = [&who[..], &["-c", "core.autocrlf=false"], args].concat();
+            git(&root, &args).await.unwrap().trim().to_owned()
+        };
+        let commit = async |file: &str, text: &str| {
+            std::fs::write(root.join(file), text).unwrap();
+            run(&["add", "-A"]).await;
+            run(&["commit", "-q", "-m", "Change a file"]).await;
+            run(&["rev-parse", "HEAD"]).await
+        };
+        let file = format!("{DIR}/dev.md");
+        let middle = "Rule.\n".repeat(20);
+        let text = |top: usize, end: &str| format!("{}\n{middle}{end}\n", "x".repeat(top));
+        run(&["init", "-q"]).await;
+        let fork = commit(&file, &text(65_000, "Old.")).await;
+        let skill = commit(&file, &text(65_000, "New.")).await;
+        let head = commit("other.txt", "More work.\n").await;
+        run(&["checkout", "-q", "--detach", &fork]).await;
+        let grown = commit(&file, &text(66_000, "Old.")).await;
+        run(&["merge", "-q", "--no-edit", &skill]).await;
+        let took_in = run(&["rev-parse", "HEAD"]).await;
+        let merged = merged_skill_bytes(&root, &took_in, &head, &file).await;
+        assert!(merged.unwrap().unwrap() > MAX_SKILL_BYTES);
+
+        let profile = Profile::open_in(&dir.path().join("profile"), "laptop").unwrap();
+        let pulls = ProfilePulls::new(profile);
+        let mut sizes = SkillSizes::default();
+        for (base_commit, over) in [(&grown, true), (&took_in, false)] {
+            let ends = Ends {
+                branch: "step",
+                head: &head,
+                base: "main",
+                base_commit,
+            };
+            sizes.look(&pulls, "app", &root, &ends).await;
+            let note = sizes.note.as_deref();
+            let said = note.is_some_and(|note| note.contains("steps would leave it out"));
+            assert_eq!((said, note.is_some()), (over, over), "{note:?}");
+        }
+    }
 }

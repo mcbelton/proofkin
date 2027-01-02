@@ -5965,6 +5965,7 @@ pub(super) async fn watch_without_peer(
             queue.leave_github(profile).await
         };
         let mut release = None;
+        head_seen.open = None;
         let checked = async {
             let current = profile.reload()?;
             // On the repository's host, with the account the boss merges with there (#1894).
@@ -6027,13 +6028,18 @@ pub(super) async fn watch_without_peer(
         // issue of a failing main that holds it, or its place in the merge queue. A merge left
         // to its owner (`left`) names the head they may ask the boss to merge (#2623).
         let ci = head_seen.ci;
-        // Whether its merge would make a repository skill too large (#5014), said before the
-        // boss or its owner merges it.
-        let mut sizes = None;
-        if let Ok((_, UnattendedPull::Ready { ready, .. }, ..)) = &checked {
-            Box::pin(skill_sizes.look_here(profile, (host, slug), &git.branch, ready)).await;
-            sizes = skill_sizes.note.clone();
+        // Whether its merge would make a repository skill too large (#5014), said while it is
+        // open, also while its checks run or fail. A look that couldn't read it keeps what the
+        // last one found.
+        if let Some((head, base)) = &head_seen.open {
+            let repo = (host, slug);
+            Box::pin(skill_sizes.look_here(profile, repo, &git.branch, head, base)).await;
         }
+        let no_longer_open = matches!(
+            checked,
+            Ok((_, UnattendedPull::Merged | UnattendedPull::Closed, ..))
+        );
+        let sizes = skill_sizes.note.clone().filter(|_| !no_longer_open);
         let sizes_shown = sizes
             .as_ref()
             .is_none_or(|sizes| last.0.contains(sizes.as_str()));

@@ -221,9 +221,9 @@ of it:
   skill .proofkin/skills/review.md would be 65,774 bytes once merged into main, over the 65,536
   byte limit: steps would leave it out*. It only warns: shorten the skill, or merge it anyway.
   When the size can't be measured, as while the pull request conflicts with its base, the card
-  says so. It doesn't warn when the step's peer is on an older release, or when the boss watches
-  the pull request without its peer and has no linked clone of the repository. For a lessons
-  pull request, see [below](#the-boss-merges-lessons).
+  says so. The boss measures it too when it watches the pull request without its peer, also while
+  its checks run or fail, unless it has no linked clone of the repository. A peer on an older
+  release doesn't warn. For a lessons pull request, see [below](#the-boss-merges-lessons).
 - Beside its skills, a repository can keep its plan conventions in
   `.proofkin/plan-conventions.md`. The plan drafter applies them to the plans it drafts for
   the repository's folders (see [plan-conventions.md](plan-conventions.md)).
@@ -669,10 +669,13 @@ setting, the boss measures the skill as merged into the branch as it is now, eve
 request didn't change and its checks passed. Over 65,536 bytes, it comments with the skill, its
 merged size and the limit, and fails the head's `proofkin` status. Unless merging is `off` or
 you hold it, it then puts the newest lessons back in the queue until the rest fit. When none
-fits, it closes the pull request, rejecting no lesson, and they wait for a
-[compaction](#the-boss-offers-a-compaction-of-the-development-skill). A compaction, or a pull
-request with other changes than its lessons, is left to you. The status passes again once the
-skill fits and the other checks pass.
+fits, as when the branch's skill is over the limit already, it closes the pull request,
+rejecting no lesson, and they wait for a
+[compaction](#the-boss-offers-a-compaction-of-the-development-skill). If GitHub doesn't close
+it, the boss keeps it as its open pull request and tries again at each look. A compaction, a
+pull request with other changes than its lessons, or one for which no compaction can make room,
+as when the branch's skill has no lessons, is left to you. The status passes again once the
+skill fits and the other checks pass, or goes back to the failed or pending one it replaced.
 
 Each repository's merge setting decides who merges it. For a compaction, `auto` works
 like `ask`:

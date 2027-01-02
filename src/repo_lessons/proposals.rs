@@ -1165,7 +1165,15 @@ pub(super) async fn tend_scoped(
             .filter(|open| open.number == pull.number)
             .unwrap_or_else(|| pull.clone());
         super::repair::closed(&pull, workers);
-        said.extend(followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?);
+        let makes_way = (pull.following.oversize.as_ref()).is_some_and(|o| o.closing.is_some());
+        said.extend(if merged.is_none() && makes_way {
+            // The boss closed it, though GitHub's reply was lost.
+            let base = github.fetch(repo).await?;
+            let text = file_at(&repo.path, &base, &pull.file).await?;
+            merge::made_way(profile, repo, by, pull.number, &text, now)?
+        } else {
+            followed(github, profile, repo, by, &pull, merged.as_deref(), now).await?
+        });
     }
     let executor = match scope {
         Tend::Pull(_) | Tend::Named | Tend::Repair(..) => return Ok((said, answer)),
@@ -2903,9 +2911,9 @@ pub(super) mod tests {
             .map(|_| ())
     }
 
-    /// Issue #5014.
-    #[tokio::test]
-    async fn a_lessons_pull_request_whose_lessons_no_longer_fit_makes_way_for_a_compaction() {
+    /// A lessons pull request, #31, whose one lesson no longer fits, as its base grew by `grown`
+    /// bytes from 60,000, and the model that can compact the skill.
+    async fn outgrown(grown: usize) -> (Gathering, FakeGithub, Scripted, Lesson) {
         let mut g = gathering().await;
         let (github, rewrite) = full_skill(&mut g, 60_000, 50_000).await;
         let lesson = waiting(20, LOCK, 0);
@@ -2917,32 +2925,91 @@ pub(super) mod tests {
         .unwrap();
         let model = Scripted::new(&[rewrite]);
         compact(&g, &github, &model).await.unwrap();
-        assert_eq!(
-            super::super::open_pull(&g.profile, &g.repo)
-                .unwrap()
-                .unwrap()
-                .number,
-            31
-        );
+        let open = super::super::open_pull(&g.profile, &g.repo).unwrap();
+        assert_eq!(open.unwrap().number, 31);
 
         let text = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
-        let grown = format!("Use `src/lib.rs`.{}", "x".repeat(5_530));
-        let text = text.replacen("Use `src/lib.rs`.", &grown, 1);
-        assert_eq!(lf_bytes(text.as_bytes()), 65_530);
+        let more = format!("Use `src/lib.rs`.{}", "x".repeat(grown));
+        let text = text.replacen("Use `src/lib.rs`.", &more, 1);
+        assert_eq!(lf_bytes(text.as_bytes()), 60_000 + grown as u64);
         github.moved(&merge_skill(&g, text.strip_suffix('\n').unwrap()).await);
-        compact(&g, &github, &model).await.unwrap();
-        assert!(model.asked().is_empty());
+        (g, github, model, lesson)
+    }
+
+    /// The comments on #31 and its closes.
+    fn closing_calls(github: &FakeGithub) -> (usize, usize) {
         let calls = github.calls();
         let of = |what: &str| calls.iter().filter(|call| call.starts_with(what)).count();
-        assert_eq!((of("commented on #31"), of("closed #31")), (1, 1));
+        (of("commented on #31"), of("closed #31"))
+    }
+
+    /// The lesson of #31, closed, waits while the next look proposes the compaction.
+    async fn made_way_for_a_compaction(
+        g: &Gathering,
+        github: &FakeGithub,
+        model: &Scripted,
+        lesson: &Lesson,
+    ) {
         let store = Store::read(&g.profile.dir, &g.repo).unwrap();
         assert!(store.pull.is_none() && store.rejected.is_empty());
-        assert_eq!(store.lessons, std::slice::from_ref(&lesson));
-
-        compact(&g, &github, &model).await.unwrap();
+        assert_eq!(store.lessons, std::slice::from_ref(lesson));
+        compact(g, github, model).await.unwrap();
         let store = Store::read(&g.profile.dir, &g.repo).unwrap();
         let open = store.pull.unwrap();
         assert!(open.compaction && open.number == 32);
+        assert_eq!(store.lessons, std::slice::from_ref(lesson));
+    }
+
+    /// Issue #5014: also when the base is over the limit without the lessons.
+    #[tokio::test]
+    async fn a_lessons_pull_request_whose_lessons_no_longer_fit_makes_way_for_a_compaction() {
+        for grown in [5_530, 5_600] {
+            let (g, github, model, lesson) = outgrown(grown).await;
+            compact(&g, &github, &model).await.unwrap();
+            assert!(model.asked().is_empty());
+            assert_eq!(closing_calls(&github), (2, 1));
+            made_way_for_a_compaction(&g, &github, &model, &lesson).await;
+        }
+    }
+
+    /// Issue #5014: it stays the boss's open pull request, and nothing else is proposed, until
+    /// GitHub closed it.
+    #[tokio::test]
+    async fn a_lessons_pull_request_the_boss_couldnt_close_is_closed_at_the_next_look() {
+        let (g, github, model, lesson) = outgrown(5_530).await;
+        github.fails_once.lock().unwrap().push("close");
+        compact(&g, &github, &model).await.unwrap();
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let open = store.pull.unwrap();
+        assert_eq!((open.number, open.lessons.len()), (31, 1));
+        let waiting = open.following.waiting.unwrap();
+        assert!(waiting.contains("couldn't close it"), "{waiting}");
+        assert!(store.lessons.is_empty() && store.rejected.is_empty());
+        assert!(model.asked().is_empty() && github.opened().len() == 1);
+        assert_eq!(closing_calls(&github), (2, 0));
+
+        compact(&g, &github, &model).await.unwrap();
+        assert_eq!(closing_calls(&github), (2, 1), "it says why only once");
+        made_way_for_a_compaction(&g, &github, &model, &lesson).await;
+    }
+
+    /// Issue #5014: GitHub closed it though its reply was lost, so the next look finds it closed:
+    /// its lessons aren't rejected, as when its owner closes it.
+    #[tokio::test]
+    async fn a_lessons_pull_request_whose_close_reply_was_lost_keeps_its_lessons_waiting() {
+        let (g, github, model, lesson) = outgrown(5_530).await;
+        *github.lose_close_reply.lock().unwrap() = true;
+        compact(&g, &github, &model).await.unwrap();
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        assert_eq!(store.pull.unwrap().number, 31);
+
+        // The look that finds it closed goes on to propose the compaction.
+        compact(&g, &github, &model).await.unwrap();
+        assert_eq!(closing_calls(&github), (2, 1));
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let open = store.pull.unwrap();
+        assert!(open.compaction && open.number == 32);
+        assert!(store.rejected.is_empty());
         assert_eq!(store.lessons, [lesson]);
     }
 

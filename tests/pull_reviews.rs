@@ -8091,7 +8091,8 @@ fn a_plan_pull_request_that_leaves_a_too_large_skill_alone_has_no_size_warning()
 }
 
 /// Issue #5014: the boss, watching a plan's pull request whose peer is gone, measures the skill
-/// in its own clone, for which it fetches main's new commit.
+/// in its own clone, for which it fetches main's new commit: also while GitHub's checks run or
+/// the pull request conflicts, before it is ready to merge.
 #[test]
 fn a_boss_that_watches_a_plan_pull_request_alone_says_a_skill_its_merge_makes_too_large() {
     with_fake_gh(
@@ -8112,9 +8113,28 @@ fn a_boss_that_watches_a_plan_pull_request_alone_says_a_skill_its_merge_makes_to
             }];
             RepoStore { repos }.save(&profile.repos_path()).unwrap();
             let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            f.state["checkHead"] = json!(f.signed);
+            f.state["ciRollup"] = json!("PENDING");
+            f.save();
             let run = f.unattended_plan_in(&[ship], RunContext::default());
             run.says(SKILL_OVER).await;
-            let said = run.last();
+            let text = run.last().text;
+            assert!(text.contains("checks to finish"), "{text}");
+            let card = async |what: &str| {
+                wait_for(what, || {
+                    run.last().text.contains(what) || run.task.is_finished()
+                })
+                .await;
+                run.last()
+            };
+            f.state["conflict"] = json!({"head": f.signed, "base": base});
+            f.save();
+            let conflicts = card("merge conflicts").await;
+            assert!(conflicts.text.contains(SKILL_OVER), "{}", conflicts.text);
+            f.state["conflict"] = json!(null);
+            f.state["ciRollup"] = json!("SUCCESS");
+            f.save();
+            let said = card("it changes .proofkin/").await;
             assert!(said.warnings.iter().any(|w| w.contains(SKILL_OVER)));
             assert_eq!(git(&clone, &["rev-parse", "origin/main"]), base);
             assert!(f.calls("MergeAttempt").is_empty());

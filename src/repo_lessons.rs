@@ -840,7 +840,8 @@ pub(crate) trait Github: Send + Sync {
     ) -> Result<()>;
     /// Says `comment` on `repo`'s lessons pull request `pull`.
     async fn comment(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
-    /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it.
+    /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it
+    /// first unless it is empty.
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
 }
 
@@ -1122,7 +1123,9 @@ impl Github for Account {
         let id = pr["id"]
             .as_str()
             .context("GitHub didn't identify the pull request")?;
-        self.creds.comment_on_pull_request(id, comment).await?;
+        if !comment.is_empty() {
+            self.creds.comment_on_pull_request(id, comment).await?;
+        }
         self.creds.close_pull_request(id).await
     }
 }
@@ -1395,6 +1398,14 @@ async fn gather(
     let Some(skill) = development_skill(&repo.path, &merged).await? else {
         return Ok(None);
     };
+    let size = lf_bytes(skill.text.as_bytes());
+    if size > MAX_SKILL_BYTES {
+        return Err(anyhow!(
+            "Warning: {} is {size} bytes with LF line endings, over the {MAX_SKILL_BYTES} byte \
+             limit. Merge or drop old lessons before adding more.",
+            skill.file
+        ));
+    }
     let Ok(provider) = crate::plan_draft::provider_for(profile, None) else {
         return Ok(None);
     };
@@ -2073,7 +2084,8 @@ fn development_name(name: &str) -> bool {
 
 /// The repository's development skill at `commit` of its clone at `clone`: of the skills it
 /// keeps in `.proofkin/skills/`, the one named `dev` or ending in `-dev`, else its only one.
-/// None when it keeps none there, or several and none of them so named.
+/// None when it keeps none there, or several and none of them so named. It may be over its size
+/// limit, as a compaction can bring it back under (#5014).
 async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> {
     let folder = format!("{}/", crate::repository_skills::DIR);
     let listing = git(clone, &["ls-tree", "-z", commit, "--", &folder]).await?;
@@ -2090,41 +2102,28 @@ async fn development_skill(clone: &Path, commit: &str) -> Result<Option<Skill>> 
             continue;
         }
         let raw = git(clone, &["show", &format!("{commit}:{file}")]).await?;
-        let size = lf_bytes(raw.as_bytes());
         let text = raw.trim_start_matches('\u{feff}');
         let stem = file.rsplit('/').next().unwrap_or(file);
         let name = crate::skills::front_matter_name(text)
             .unwrap_or_else(|| stem.trim_end_matches(".md").to_owned());
         let development = development_name(&name);
-        let skill = if size > MAX_SKILL_BYTES {
-            Err(anyhow!(
-                "Warning: {file} is {size} bytes with LF line endings, over the {MAX_SKILL_BYTES} \
-                 byte limit. Merge or drop old lessons before adding more."
-            ))
-        } else {
-            let body = crate::skills::parse(text).1.trim();
-            if body.is_empty() {
-                continue;
-            }
-            Ok(Skill {
-                name,
-                file: file.to_owned(),
-                body: body.to_owned(),
-                text: raw,
-            })
+        let body = crate::skills::parse(text).1.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let skill = Skill {
+            name,
+            file: file.to_owned(),
+            body: body.to_owned(),
+            text: raw,
         };
-        // Never fall back to an unrelated skill when the development skill is too large.
         if development {
-            return skill.map(Some);
+            return Ok(Some(skill));
         }
         count += 1;
         only = Some(skill);
     }
-    if count == 1 {
-        only.transpose()
-    } else {
-        Ok(None)
-    }
+    Ok(only.filter(|_| count == 1))
 }
 
 pub(crate) async fn has_commit(clone: &Path, commit: &str) -> bool {
@@ -2568,6 +2567,8 @@ pub(crate) mod tests {
         statuses: Mutex<BTreeMap<String, Vec<Value>>>,
         /// Each pull request's commits, with their parents.
         commits: Mutex<BTreeMap<u64, Vec<Value>>>,
+        /// It fails these writes, `comment` or `close`, once each, before it makes them.
+        pub(super) fails_once: Mutex<Vec<&'static str>>,
         /// It fails a REST read whose endpoint holds this.
         refuses_reads: Mutex<Option<&'static str>>,
         /// How many times it was asked to list compactions, which `calls` leaves out.
@@ -2606,6 +2607,15 @@ pub(crate) mod tests {
                     "state": state, "mergeCommit": commit, "createdAt": "2023-11-14T22:13:20Z"
                 }),
             );
+        }
+
+        fn may_write(&self, what: &str) -> Result<()> {
+            let mut fails = self.fails_once.lock().unwrap();
+            if let Some(at) = fails.iter().position(|write| *write == what) {
+                fails.remove(at);
+                anyhow::bail!("GitHub refused the {what}");
+            }
+            Ok(())
         }
 
         pub(super) fn closed_at(&self, number: u64, at: &str) {
@@ -3008,12 +3018,14 @@ pub(crate) mod tests {
         }
 
         async fn comment(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+            self.may_write("comment")?;
             let said = format!("commented on #{}: {comment}", pull.number);
             self.calls.lock().unwrap().push(said);
             Ok(())
         }
 
         async fn close(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+            self.may_write("close")?;
             self.calls
                 .lock()
                 .unwrap()
