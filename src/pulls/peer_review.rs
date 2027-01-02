@@ -51,6 +51,10 @@ pub const MAX_PEER_REVIEWERS: usize = 3;
 const MAX_FINDINGS: usize = 50;
 const MAX_COMMENT_CHARS: usize = 4000;
 const MAX_BODY_CHARS: usize = 20_000;
+/// The most kept of each sentence that explains a finding's rating.
+const MAX_RATING_CHARS: usize = 1000;
+/// The most of its earlier findings that a reviewer is given again.
+const MAX_EARLIER_CHARS: usize = 24_000;
 /// The most of a review's body that is posted: GitHub takes 65,536 characters.
 const MAX_POSTED_CHARS: usize = 60_000;
 /// Starts the line, hidden on GitHub, that tells one review from any other like it.
@@ -381,6 +385,103 @@ pub struct ReviewAnswer {
     /// The files it didn't read, or not to their end, as the diff was too long (#4770).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<String>,
+    /// Each new finding, also one without a thread, with its rating (#5074). Older agents don't
+    /// say: none of theirs is rated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rated: Vec<RatedFinding>,
+}
+
+/// How bad a finding is, in the reviewer's fixed words (#5074).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Severity {
+    /// Lost work, a security boundary crossed or a wrong merge.
+    #[serde(rename = "serious")]
+    Serious,
+    #[serde(rename = "wrong result")]
+    WrongResult,
+    #[serde(rename = "cosmetic")]
+    Cosmetic,
+}
+
+/// What it takes for a finding to happen, in the reviewer's fixed words (#5074).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Likelihood {
+    #[serde(rename = "normal use")]
+    NormalUse,
+    #[serde(rename = "unusual use")]
+    UnusualUse,
+    #[serde(rename = "only made on purpose")]
+    OnPurpose,
+}
+
+/// How much a finding matters, lowest first: see [`Rating::level`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Low,
+    Medium,
+    High,
+}
+
+/// What a reviewer says of how bad and how likely its finding is (#5074).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rating {
+    pub goes_wrong: String,
+    /// What has to come together for it.
+    pub happens_when: String,
+    pub severity: Severity,
+    pub likelihood: Likelihood,
+    /// Whether it crosses a security boundary.
+    pub security: bool,
+}
+
+impl Rating {
+    /// The rating in `said`, if it is whole and in the fixed words: a finding is never rated by
+    /// a guess.
+    fn of(said: Value) -> Option<Self> {
+        serde_json::from_value(said).ok().filter(|rating: &Self| {
+            !rating.goes_wrong.trim().is_empty() && !rating.happens_when.trim().is_empty()
+        })
+    }
+
+    /// Always high for a security boundary, which is crossed on purpose.
+    pub fn level(&self) -> Level {
+        match (self.severity, self.likelihood) {
+            _ if self.security => Level::High,
+            (Severity::Serious, Likelihood::OnPurpose) => Level::Medium,
+            (Severity::Serious, _) => Level::High,
+            (Severity::WrongResult, Likelihood::NormalUse) => Level::High,
+            (Severity::WrongResult, Likelihood::UnusualUse) => Level::Medium,
+            (Severity::WrongResult, Likelihood::OnPurpose) => Level::Low,
+            (Severity::Cosmetic, _) => Level::Low,
+        }
+    }
+}
+
+/// A finding of a review, as its answer and the records keep it (#5074).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RatedFinding {
+    /// The file it is about, which its comment may not be on (empty: none).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    /// The line it is about (0: none).
+    #[serde(default)]
+    pub line: u64,
+    /// Its comment, for the reviewer's next review. Empty from an agent that doesn't keep it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub said: String,
+    /// None when the reviewer gave none that this release knows: it then counts as every finding
+    /// did before ratings.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_rating"
+    )]
+    pub rating: Option<Rating>,
+}
+
+/// A word of a later release leaves the finding unrated, not the whole answer unread.
+fn known_rating<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Rating>, D::Error> {
+    Ok(Rating::of(Value::deserialize(d)?))
 }
 
 impl ReviewAnswer {
@@ -790,6 +891,22 @@ impl Verdict {
         );
         Ok(verdicts)
     }
+
+    /// Its findings, those that say nothing left out as they are on GitHub, for the answer.
+    fn rated(&self) -> Vec<RatedFinding> {
+        (self.findings.iter())
+            .filter(|f| !f.body.trim().is_empty())
+            .map(|f| RatedFinding {
+                path: Some(&f.path)
+                    .filter(|path| path_ok(path))
+                    .cloned()
+                    .unwrap_or_default(),
+                line: f.line,
+                said: kept(&f.body),
+                rating: f.rating(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -799,16 +916,53 @@ struct Finding {
     line: u64,
     start_line: Option<u64>,
     body: String,
+    /// The rest it says: its rating (#5074), which an answer may lack.
+    #[serde(flatten)]
+    said: serde_json::Map<String, Value>,
+}
+
+/// What is kept of `text`, a model's words about a finding.
+fn kept(text: &str) -> String {
+    clip(&crate::redact::redact(text.trim()).0, MAX_RATING_CHARS)
+}
+
+impl Finding {
+    fn rating(&self) -> Option<Rating> {
+        Rating::of(Value::Object(self.said.clone())).map(|rating| Rating {
+            goes_wrong: kept(&rating.goes_wrong),
+            happens_when: kept(&rating.happens_when),
+            ..rating
+        })
+    }
 }
 
 const ANSWER_FORMAT: &str = "Never approve: this review only comments or requests changes, \
 whatever the instructions above say about approving. Answer with one JSON object and nothing \
 else:\n{\"event\": \"comment\" or \"request_changes\", \"body\": \"the review's summary, in \
 Markdown\", \"findings\": [{\"path\": \"a changed file\", \"line\": its line number in the new \
-version, \"start_line\": the first line, for a range (optional), \"body\": \"the problem and \
-what to do about it\"}]}\nRequest changes only for problems that must be fixed before merging, \
-and give each of them as a finding: only a finding opens a review thread, which the author's \
-agent answers. Each finding is on a line the diff adds or shows.";
+version, \"start_line\": the first line, for a range (optional), \"body\": \"the comment to post: \
+what goes wrong, what has to happen for it, and what to do about it\", \"goes_wrong\": \"what goes \
+wrong, in one sentence\", \"happens_when\": \"what has to come together for it, in one sentence\", \
+\"severity\": \"serious\", \"wrong result\" or \"cosmetic\", \"likelihood\": \"normal use\", \"unusual \
+use\" or \"only made on purpose\", \"security\": true or false}]}\nRequest changes only for problems \
+that must be fixed before merging, and give each of them as a finding: only a finding opens a \
+review thread, which the author's agent answers. Each finding is on a line the diff adds or shows.";
+
+/// What counts as a finding and how it is rated (#5074), after [`ANSWER_FORMAT`].
+const RATING_FORMAT: &str = "Report only what you can show goes wrong: a wrong result, lost work, \
+a way past a security rule, a crash, or a test that proves nothing. Say which input or steps lead \
+to it and what happens then. Don't report what merely could be, a matter of style, a machine set \
+up against itself, or several rare things at once without a credible failure.\nRate each finding \
+in exactly the words above, all five fields:\n\
+- severity: \"serious\" is lost work, a security boundary crossed or a wrong merge; \"wrong result\" \
+is anything else that works wrongly, such as a crash or a test that proves nothing; \"cosmetic\" \
+is a visible flaw that changes no result.\n\
+- likelihood: \"normal use\" is what people do every day; \"unusual use\" is rare, but happens \
+without anyone meaning it; \"only made on purpose\" takes someone who sets it up.\n\
+- security: true when it crosses a security boundary, also when someone has to do it on purpose; \
+its severity is then \"serious\".\n\
+These are the only ratings. Don't label a finding \"blocking\", \"should fix\", \"nit\" or the like, \
+whatever the instructions above say.";
 
 /// What [`ANSWER_FORMAT`] is followed by when the reviewer checks fixes (#4770).
 const FIXES_FORMAT: &str = "Your earlier findings, each a numbered thread below, were answered as \
@@ -816,6 +970,60 @@ fixed. Check each on the current head: read the code, don't take the answer's wo
 the JSON object \"fixes\": [{\"thread\": its number, \"fixed\": true or false, \"missing\": \
 \"what is still missing, when it isn't fixed\"}], with one entry for each thread. Don't repeat \
 those findings in \"findings\".";
+
+/// What a later review is told of its earlier findings (#5074). A merge waits for a problem without
+/// a thread only on the head whose review names it, so it is reported again until it is fixed.
+const EARLIER_FORMAT: &str = "What you found in your earlier reviews of this pull request is listed \
+below, by the head you reviewed. Check on the current head whether each is fixed. Don't report one \
+again in \"findings\" unless a later change brought it back, or it is listed as maybe without a \
+thread and isn't fixed: nothing else keeps that one. Name any other that isn't fixed, and that no \
+numbered thread below is about, in \"body\", and don't request changes for it alone: you reported it \
+already. Say nothing of one when neither the diff nor the files you can read show whether it is \
+fixed.";
+
+/// What a review of the change since the last one reports of the rest (#5074): what
+/// [`Rating::level`] makes high, in the words the reviewer rates with.
+const HIGH_ONLY: &str = "Concentrate on that change, with what it breaks elsewhere, and on whether \
+your earlier findings are fixed. Report a problem you missed before in work that didn't change \
+since only if it is high: \"serious\" in \"normal use\" or \"unusual use\", \"wrong result\" in \
+\"normal use\", or one that crosses a security boundary, which is always high, also when it is \
+\"only made on purpose\". Leave out any other old one.";
+
+/// The findings of `before`, a reviewer's own reviews of a pull request, newest first, each as
+/// its record keeps it. Empty when there are none.
+fn earlier_findings(before: &[ReviewRecord]) -> String {
+    let mut text = String::new();
+    for record in before.iter().rev() {
+        let answer = &record.answer;
+        if answer.findings == 0 && answer.rated.is_empty() && !record.has_unthreaded() {
+            continue;
+        }
+        let head = answer.head.as_deref().unwrap_or("an unknown head");
+        let maybe = if record.has_unthreaded() {
+            " (maybe without a thread)"
+        } else {
+            ""
+        };
+        let mut part = format!("At {head}{maybe}:\n");
+        if answer.rated.is_empty() {
+            part.push_str("What you found wasn't kept: only your review threads say it.\n");
+        }
+        for finding in &answer.rated {
+            part.push_str(&json!(finding).to_string());
+            part.push('\n');
+        }
+        let left = MAX_EARLIER_CHARS.saturating_sub(text.chars().count());
+        if part.chars().count() > left {
+            let fits = part.char_indices().nth(left).map_or(0, |(end, _)| end);
+            let end = part[..fits].rfind('\n').map_or(0, |at| at + 1);
+            text.push_str(&part[..end]);
+            text.push_str("The older ones are left out, as they are too long.\n");
+            break;
+        }
+        text.push_str(&part);
+    }
+    text
+}
 
 fn parse_verdict(output: &str) -> Result<Verdict> {
     let fenced = output
@@ -1051,8 +1259,8 @@ async fn post_review(
         Some(first) if changes && !rest.is_empty() => Some(Finding {
             path: first.path.to_owned(),
             line: first.line,
-            start_line: None,
             body: rest.join("\n\n"),
+            ..Finding::default()
         }),
         _ => {
             // The diff shows no line to open a thread on, the request names no problem at all, or
@@ -1495,6 +1703,7 @@ impl Reviewing<'_> {
             error,
             unthreaded: Some(posted.unthreaded),
             unread: diff.unread,
+            rated: verdict.rated(),
             ..ReviewAnswer::default()
         })
     }
@@ -1559,7 +1768,7 @@ impl Reviewing<'_> {
             Ok(changes) => ReviewDiff {
                 note: format!(
                     "You reviewed it at {since}, and its head is now {head}. The diff is what \
-                     changed in it between the two: review that, not the rest again.\n\n"
+                     changed in it between the two. {HIGH_ONLY}\n\n"
                 ),
                 text: if changes.is_empty() {
                     "Nothing of the pull request changed.".to_owned()
@@ -1647,10 +1856,16 @@ impl Reviewing<'_> {
         } else {
             format!("\n\n{FIXES_FORMAT}")
         };
+        let found = earlier_findings(&self.before);
+        let earlier = if found.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{EARLIER_FORMAT}")
+        };
         let mut prompt = format!(
             "Review a GitHub pull request for a teammate's agent, following these \
-             instructions.\n{}\n\n## Your answer\n{ANSWER_FORMAT}{fixes}\n\n## The pull \
-             request\n{} (#{} of {}, into {}, head {})\n\n{}",
+             instructions.\n{}\n\n## Your answer\n{ANSWER_FORMAT}\n\n{RATING_FORMAT}{earlier}{fixes}\n\n\
+             ## The pull request\n{} (#{} of {}, into {}, head {})\n\n{}",
             instructions.trim(),
             ask.url,
             ask.number,
@@ -1683,6 +1898,9 @@ impl Reviewing<'_> {
         }
         if let Some(checks) = &self.checks {
             add("the folder's checks on the head", checks, MAX_TEXT_CHARS);
+        }
+        if !found.is_empty() {
+            add("your earlier findings", &found, usize::MAX);
         }
         for (at, thread) in threads.iter().enumerate() {
             let source = format!("your review thread {}", at + 1);
@@ -1797,8 +2015,7 @@ impl ProfileReviewer {
         let hub = AccountHub::new(creds.clone());
         let pull = check_pull(&hub, ask).await?;
         let records = ReviewRecords::of(&profile);
-        let mut before = records.of_pull(Side::Given, &ask.url)?;
-        before.retain(|record| Some(record.peer) == offer.requester);
+        let before = records.given_to(offer.requester, &ask.url)?;
         let copilot = offer.offer.engine == ReviewEngine::CopilotReview;
         // Its answer was lost, or the boss restarted: one head gets one review. One that only asked
         // Copilot, before its owner had it review itself, is none.
@@ -2151,7 +2368,11 @@ mod tests {
             model: None,
             approve: BTreeMap::new(),
         };
-        reviewing.review_head(&offer, ask, &pull()).await
+        let pull = PullHead {
+            head: ask.head.clone().unwrap(),
+            ..pull()
+        };
+        reviewing.review_head(&offer, ask, &pull).await
     }
 
     /// The reviewer's record of `answer`.
@@ -2211,6 +2432,295 @@ mod tests {
    {"path": "../etc/passwd", "line": 1, "body": "Not a changed file."},
    {"path": "src/main.rs", "line": 0, "body": "No line."}
  ]}"#;
+
+    const SEVERITIES: [&str; 3] = ["serious", "wrong result", "cosmetic"];
+    const LIKELIHOODS: [&str; 3] = ["normal use", "unusual use", "only made on purpose"];
+
+    /// The fields that rate a finding, as a model writes them.
+    fn rating(severity: &str, likelihood: &str, security: bool) -> Value {
+        json!({
+            "goes_wrong": "The last line is lost.",
+            "happens_when": "The file has no newline at its end.",
+            "severity": severity,
+            "likelihood": likelihood,
+            "security": security,
+        })
+    }
+
+    /// Issue #5074: the level follows from the fixed words alone, and a security boundary crossed
+    /// is high whatever else the reviewer says of it, also when it takes someone on purpose.
+    #[test]
+    fn severity_and_likelihood_give_the_level_and_a_crossed_security_boundary_is_always_high() {
+        use Level::{High, Low, Medium};
+        let levels = [[High, High, Medium], [High, Medium, Low], [Low, Low, Low]];
+        for (severity, levels) in SEVERITIES.iter().zip(levels) {
+            for (likelihood, level) in LIKELIHOODS.iter().zip(levels) {
+                let of = |security| {
+                    let rating = Rating::of(rating(severity, likelihood, security));
+                    rating.unwrap().level()
+                };
+                assert_eq!(of(false), level, "{severity}, {likelihood}");
+                assert_eq!(of(true), High, "{severity}, {likelihood}");
+            }
+        }
+    }
+
+    /// Issue #5074: the prompt the model gets, with the default skill, whose own words for
+    /// severity are others, asks for shown failures only, explained and rated in the fixed words.
+    #[tokio::test]
+    async fn a_reviewers_prompt_asks_for_shown_failures_rated_in_the_fixed_words() {
+        let model = FakeModel::new(r#"{"event": "comment", "body": "Fine."}"#);
+        answer_of(&FakeHub::default(), &model, &ask(), Vec::new()).await;
+        let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
+        let (skill, rest) = prompt.split_once("## Your answer").unwrap();
+        let (asked, _) = rest.split_once("## The pull request").unwrap();
+        assert!(skill.contains("blocking, should fix, nit"), "{skill}");
+        for said in [
+            r#""severity": "serious", "wrong result" or "cosmetic""#,
+            r#""likelihood": "normal use", "unusual use" or "only made on purpose""#,
+            r#""goes_wrong": "what goes wrong"#,
+            r#""happens_when": "what has to come together for it"#,
+            r#""security": true or false"#,
+            "a wrong result, lost work, a way past a security rule, a crash, or a test that proves \
+             nothing",
+            "Don't report what merely could be, a matter of style, a machine set up against \
+             itself, or several rare things at once without a credible failure",
+            r#""serious" is lost work, a security boundary crossed or a wrong merge"#,
+            "also when someone has to do it on purpose",
+            r#"Don't label a finding "blocking", "should fix", "nit""#,
+        ] {
+            assert!(asked.contains(said), "{said}: {asked}");
+        }
+    }
+
+    /// Issue #5074: a finding's rating reaches the boss with what it is about. One that isn't
+    /// whole or in the fixed words is none, and its finding is posted all the same.
+    #[tokio::test]
+    async fn a_finding_is_rated_only_by_a_whole_rating_in_the_fixed_words() {
+        let with = |field: &str, value: Value| {
+            let mut said = rating("serious", "only made on purpose", true);
+            said[field] = value;
+            said
+        };
+        let mut without = with("security", json!(true));
+        without.as_object_mut().unwrap().remove("security");
+        let secret = format!("It prints ghp_{}.", "a1B2".repeat(9));
+        let said = [
+            with("goes_wrong", json!(secret)),
+            with("severity", json!("blocking")),
+            with("severity", json!("Serious")),
+            with("severity", json!(3)),
+            with("likelihood", json!("likely")),
+            with("happens_when", json!(" ")),
+            with("security", json!("yes")),
+            without,
+        ];
+        let mut findings = said.to_vec();
+        for (finding, line) in findings.iter_mut().zip(1..) {
+            finding["path"] = json!("src/lib.rs");
+            finding["line"] = json!(line);
+            finding["body"] = json!("It loses the last line.");
+        }
+        let output = json!({ "event": "comment", "body": "Look.", "findings": findings });
+        let model = FakeModel::new(&output.to_string());
+        let answer = answer_of(&FakeHub::default(), &model, &ask(), Vec::new()).await;
+        assert_eq!(answer.findings, said.len(), "{answer:?}");
+        assert_eq!(answer.rated.len(), said.len());
+        let first = &answer.rated[0];
+        assert_eq!((first.path.as_str(), first.line), ("src/lib.rs", 1));
+        let kept = first.rating.as_ref().unwrap();
+        assert!(kept.security, "{kept:?}");
+        assert_eq!(kept.severity, Severity::Serious);
+        assert_eq!(kept.likelihood, Likelihood::OnPurpose);
+        assert_eq!(kept.happens_when, "The file has no newline at its end.");
+        assert!(kept.goes_wrong.contains("[REDACTED:"), "{kept:?}");
+        for (finding, said) in answer.rated.iter().zip(&said).skip(1) {
+            assert_eq!(finding.rating, None, "{said}");
+        }
+    }
+
+    /// Issue #5074: an answer without ratings, as models gave before, is posted and counted as it
+    /// was, each finding unrated, and so is an older agent's.
+    #[tokio::test]
+    async fn a_review_without_ratings_is_read_as_before() {
+        let hub = FakeHub {
+            diff: Some(ONE_LINE.into()),
+            ..FakeHub::default()
+        };
+        let answer = answer_of(&hub, &FakeModel::new(FINDINGS), &ask(), Vec::new()).await;
+        assert_eq!(answer.outcome, ReviewOutcome::ChangesRequested);
+        assert_eq!((answer.findings, answer.unthreaded), (2, Some(0)));
+        let posts = hub.posts();
+        assert_eq!(posts[0]["event"], "REQUEST_CHANGES");
+        assert_eq!(
+            posts[0]["comments"][0]["body"],
+            "About line 12: Handle the empty case."
+        );
+        let rated: Vec<_> = (answer.rated.iter())
+            .map(|f| (f.path.as_str(), f.line, f.rating.is_some()))
+            .collect();
+        assert_eq!(
+            rated,
+            [
+                ("src/lib.rs", 12, false),
+                ("", 1, false),
+                ("src/main.rs", 0, false)
+            ]
+        );
+        let older = json!({ "outcome": "commented", "findings": 2, "unthreaded": 0 });
+        let older: ReviewAnswer = serde_json::from_value(older).unwrap();
+        assert_eq!((older.findings, older.rated), (2, Vec::new()));
+    }
+
+    /// What `prompt` has from `source`.
+    fn given_in<'a>(prompt: &'a str, source: &str) -> &'a str {
+        let open = format!("<external_content source=\"{source}\">\n");
+        let (_, rest) = (prompt.split_once(&open)).unwrap_or_else(|| panic!("{source}: {prompt}"));
+        rest.split_once("\n</external_content>").unwrap().0
+    }
+
+    /// Issue #5074: two peers reviewed the pull request at heads of their own. The next review of
+    /// each gets only what changed since its own head, with its own findings, not the other's, nor
+    /// again the unchanged files they are about. It is told to report an old miss only when high.
+    #[tokio::test]
+    async fn a_later_review_gets_the_change_since_its_own_last_one_and_its_own_findings() {
+        let file = |name: &str, text: &str| {
+            format!(
+                "diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n{text}\n"
+            )
+        };
+        let whole = ["src/a.rs", "src/b.rs", "src/c.rs"].map(|name| file(name, "+whole();"));
+        let hub = FakeHub {
+            diff: Some(whole.concat()),
+            compared: BTreeMap::from([
+                ("first...third".into(), file("src/c.rs", "+since_first();")),
+                (
+                    "second...third".into(),
+                    file("src/c.rs", "+since_second();"),
+                ),
+            ]),
+            ..FakeHub::default()
+        };
+        let at = |head: &str, since: Option<&str>| ReviewAsk {
+            head: Some(head.into()),
+            since: since.map(str::to_owned),
+            ..ask()
+        };
+        let peers = [
+            ("first", "src/a.rs", "It loses the last line."),
+            ("second", "src/b.rs", "It reads past the end."),
+        ];
+        let mut reviewed = Vec::new();
+        for (head, path, said) in peers {
+            let mut finding = rating("wrong result", "unusual use", false);
+            finding["path"] = json!(path);
+            finding["line"] = json!(1);
+            finding["body"] = json!(said);
+            let output = json!({ "event": "comment", "body": "Look.", "findings": [finding] });
+            let model = FakeModel::new(&output.to_string());
+            let answer = answer_of(&hub, &model, &at(head, None), Vec::new()).await;
+            let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
+            assert_eq!(given_in(&prompt, "diff"), whole.concat().trim_end());
+            assert!(!prompt.contains(HIGH_ONLY) && !prompt.contains(EARLIER_FORMAT));
+            reviewed.push(given(answer));
+        }
+        for (own, other) in [(0, 1), (1, 0)] {
+            let (head, path, said) = peers[own];
+            let model = FakeModel::new(r#"{"event": "comment", "body": "Fine."}"#);
+            let before = vec![reviewed[own].clone()];
+            let answer = answer_of(&hub, &model, &at("third", Some(head)), before).await;
+            assert_eq!(answer.head.as_deref(), Some("third"), "{answer:?}");
+            let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
+            let since = file("src/c.rs", &format!("+since_{head}();"));
+            assert_eq!(given_in(&prompt, "diff"), since.trim_end());
+            let found = given_in(&prompt, "your earlier findings");
+            let (of, finding) = found.split_once('\n').unwrap();
+            assert_eq!(of, format!("At {head}:"));
+            let finding: RatedFinding = serde_json::from_str(finding).unwrap();
+            assert_eq!((finding.path.as_str(), finding.said.as_str()), (path, said));
+            let rating = finding.rating.unwrap();
+            assert_eq!(rating.happens_when, "The file has no newline at its end.");
+            assert!(!prompt.contains("+whole();"), "{prompt}");
+            assert!(!prompt.contains(peers[other].2), "{prompt}");
+            assert!(prompt.contains(EARLIER_FORMAT), "{prompt}");
+            let told = format!("You reviewed it at {head}, and its head is now third.");
+            let (_, told) = prompt.split_once(&told).unwrap();
+            for said in [
+                "work that didn't change since only if it is high: \"serious\" in \"normal use\" or \
+                 \"unusual use\", \"wrong result\" in \"normal use\"",
+                "crosses a security boundary, which is always high, also when it is \"only made on \
+                 purpose\"",
+            ] {
+                assert!(told.contains(said), "{said}: {told}");
+            }
+        }
+    }
+
+    /// Issue #5074: a review by an earlier release kept none of its findings' words: the next one
+    /// is of what changed since, as before, and is told so. One that may have left a requested
+    /// change without a thread is no base for the next, which reviews the whole pull request,
+    /// without the limit to high, and is to report that change again. The oldest findings go
+    /// first when they are too long.
+    #[tokio::test]
+    async fn a_review_after_incomplete_history_reads_what_it_did_before() {
+        let old = |unthreaded: Option<usize>, outcome| {
+            given(ReviewAnswer {
+                outcome,
+                head: Some("first".into()),
+                findings: 2,
+                unthreaded,
+                ..ReviewAnswer::default()
+            })
+        };
+        let asked = ReviewAsk {
+            since: Some("first".into()),
+            ..ask()
+        };
+        let hub = FakeHub::default();
+        for (record, of, since) in [
+            (old(Some(0), ReviewOutcome::Commented), "At first:", true),
+            (old(None, ReviewOutcome::Commented), "At first:", false),
+            (
+                old(Some(1), ReviewOutcome::ChangesRequested),
+                "At first (maybe without a thread):",
+                false,
+            ),
+        ] {
+            let model = FakeModel::new(r#"{"event": "comment", "body": "Fine."}"#);
+            answer_of(&hub, &model, &asked, vec![record]).await;
+            let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
+            let diff = given_in(&prompt, "diff");
+            assert_eq!(diff.contains("+fn since() {}"), since, "{prompt}");
+            assert_eq!(diff.contains("+fn parse() {}"), !since, "{prompt}");
+            assert_eq!(prompt.contains(HIGH_ONLY), since, "{prompt}");
+            let found = given_in(&prompt, "your earlier findings");
+            assert!(found.starts_with(of), "{found}");
+            assert!(found.contains("wasn't kept"), "{found}");
+            assert!(prompt.contains("maybe without a thread and isn't fixed"));
+        }
+
+        let long = |head: &str, count: usize| {
+            let mut record = old(Some(0), ReviewOutcome::Commented);
+            record.answer.head = Some(head.into());
+            record.answer.rated = vec![
+                RatedFinding {
+                    path: "src/lib.rs".into(),
+                    line: 1,
+                    said: head.repeat(150),
+                    rating: None,
+                };
+                count
+            ];
+            record
+        };
+        let text = earlier_findings(&[long("older", 30), long("newer", 5)]);
+        assert!(text.starts_with("At newer:\n"), "{text}");
+        assert!(text.contains("At older:\n") && text.ends_with("too long.\n"));
+        assert!(text.chars().count() < MAX_EARLIER_CHARS + 100);
+        for line in text.lines().filter(|line| line.starts_with('{')) {
+            serde_json::from_str::<RatedFinding>(line).expect("each is whole");
+        }
+    }
 
     #[test]
     fn review_opt_in_is_off_by_default_and_per_requester_and_repository() {
@@ -2407,6 +2917,12 @@ mod tests {
                 error: None,
                 unthreaded: Some(1),
                 unread: vec!["src/big.rs".into()],
+                rated: vec![RatedFinding {
+                    path: "src/lib.rs".into(),
+                    line: 12,
+                    said: "It loses the last line.".into(),
+                    rating: Rating::of(rating("serious", "unusual use", false)),
+                }],
             }),
         };
         let json = serde_json::to_value(&answer).unwrap();

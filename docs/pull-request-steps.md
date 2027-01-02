@@ -584,6 +584,29 @@ ship after ok pr @alice:shop
   that names no line opens one thread with the review's summary. A round answers each thread,
   and the thread holds the merge.
 
+  <a id="how-a-finding-is-rated"></a>**How a finding is rated.** The peer reports only what it can
+  show goes wrong: a wrong result, lost work, a way past a security rule, a crash, or a test that
+  proves nothing. It leaves out what merely could be, style, a machine set up against itself, and
+  several rare things at once without a credible failure. For each new finding it says what goes
+  wrong and what has to happen for it, and rates it in fixed words:
+
+  | How bad | `normal use` | `unusual use` | `only made on purpose` |
+  |---|---|---|---|
+  | `serious`: lost work, a security boundary crossed, a wrong merge | high | high | medium |
+  | `wrong result` | high | medium | low |
+  | `cosmetic` | low | low | low |
+
+  A finding that crosses a security boundary is always high, also when it takes someone on purpose.
+  The ratings go to the boss with the peer's answer, and both keep them in their profile's
+  `peer-reviews.json`. They don't change yet which findings a round answers or what holds the
+  merge, and the card doesn't show them. A finding with no whole rating in these words, or from a
+  peer on an earlier release, is unrated and counts as before.
+
+  The first review of a pull request covers the whole change. A review of a later head checks
+  only what changed since the previous successfully reviewed head, and whether the reviewer's
+  own earlier findings are fixed. It reports an older problem it missed only if that is high.
+  A failed or incomplete review doesn't move that baseline.
+
   A problem has no thread when the diff shows no line to comment on (only deleted, renamed or
   binary files), or when GitHub refuses the comments (422). It is then in the review's text.
   The peer tells the boss how many changes it requested without a thread, and a merge that
@@ -641,7 +664,15 @@ ship after ok pr @alice:shop
   - the check is also its review of that head. It reads what changed in the pull request since
     the head it reviewed last, files renamed or put back as they were included, not all of it
     again, and the request names both heads. If GitHub can't compare the two, or the new head
-    isn't built on the other, as after a force push, it reads the whole diff;
+    isn't built on the other, as after a force push, it reads the whole diff. A review that failed
+    or read only a part of the diff is no such head: the next one starts from the one before it;
+  - it also gets what it found itself in its earlier reviews of the pull request for this boss, to
+    see whether each is fixed, but not again the diff of files that didn't change since. Its
+    profile's `peer-reviews.json` keeps the first 1,000 characters of each finding. Of a review by
+    an earlier release only the threads tell what it found;
+  - a problem it missed before, in work that didn't change since, it is told to report only if it
+    is [high](#how-a-finding-is-rated), as one that crosses a security boundary always is. When it
+    reads the whole diff again, it reports as in a first review;
   - each head is asked about once, also after the boss restarts;
   - meanwhile the thread stays open and the step waits, e.g. `belton-devbox to check the fix on
     1a2b3c4`. If the peer isn't connected, the card says so, and the boss asks it once it is

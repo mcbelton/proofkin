@@ -31428,6 +31428,11 @@ fn a_right_fix_is_checked_once_and_resolved_by_the_reviewer_that_asked_for_it() 
             let prompt = plan.model.prompts.lock().unwrap()[1].clone();
             assert!(prompt.contains("Say what it does."), "{prompt}");
             assert!(prompt.contains("Fixed in `"), "{prompt}");
+            // Issue #5074: with what she found, as her profile kept it, by the head it was on.
+            let found = format!("source=\"your earlier findings\">\nAt {signed}:\n{{");
+            let (_, found) = prompt.split_once(&found).expect("her earlier findings");
+            let (found, _) = found.split_once("</external_content>").unwrap();
+            assert!(found.contains("Say what it does."), "{found}");
             let reviews = plan.f.calls("ReviewerReview");
             let of: Vec<&Value> = reviews.iter().map(|review| &review["commit_id"]).collect();
             assert_eq!(of, [&json!(signed), &json!(fixed)]);
