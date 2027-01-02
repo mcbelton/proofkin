@@ -55,6 +55,9 @@ const MAX_BODY_CHARS: usize = 20_000;
 const MAX_RATING_CHARS: usize = 1000;
 /// The most of its earlier findings that a reviewer is given again.
 const MAX_EARLIER_CHARS: usize = 24_000;
+/// The most of each comment of its newest review that it is given instead, in turn, until all of
+/// them fit.
+const SHORTER_COMMENTS: [usize; 4] = [MAX_RATING_CHARS, 500, 250, 100];
 /// The most of a review's body that is posted: GitHub takes 65,536 characters.
 const MAX_POSTED_CHARS: usize = 60_000;
 /// Starts the line, hidden on GitHub, that tells one review from any other like it.
@@ -892,9 +895,30 @@ impl Verdict {
         Ok(verdicts)
     }
 
-    /// Its findings, those that say nothing left out as they are on GitHub, for the answer.
+    fn requests_changes(&self) -> bool {
+        self.event.trim().eq_ignore_ascii_case("request_changes")
+    }
+
+    /// Whether it requests changes that neither a finding on a line nor a thread it was given
+    /// tells of, so that its summary is posted as a finding.
+    fn is_alone(&self) -> bool {
+        self.requests_changes()
+            && !self.findings.iter().any(Finding::has_line)
+            && self.fixes.iter().all(|fix| fix.fixed)
+    }
+
+    /// Its findings, those that say nothing left out as they are on GitHub, for the answer. The
+    /// summary is one where it is posted as one.
     fn rated(&self) -> Vec<RatedFinding> {
-        (self.findings.iter())
+        let summary = Some(kept(&self.body))
+            .filter(|said| self.is_alone() && !said.is_empty())
+            .map(|said| RatedFinding {
+                path: String::new(),
+                line: 0,
+                said,
+                rating: None,
+            });
+        let findings = (self.findings.iter())
             .filter(|f| !f.body.trim().is_empty())
             .map(|f| RatedFinding {
                 path: Some(&f.path)
@@ -904,8 +928,8 @@ impl Verdict {
                 line: f.line,
                 said: kept(&f.body),
                 rating: f.rating(),
-            })
-            .collect()
+            });
+        summary.into_iter().chain(findings).collect()
     }
 }
 
@@ -927,6 +951,11 @@ fn kept(text: &str) -> String {
 }
 
 impl Finding {
+    /// Whether it says something of a line of a file.
+    fn has_line(&self) -> bool {
+        !self.body.trim().is_empty() && path_ok(&self.path) && self.line > 0
+    }
+
     fn rating(&self) -> Option<Rating> {
         Rating::of(Value::Object(self.said.clone())).map(|rating| Rating {
             goes_wrong: kept(&rating.goes_wrong),
@@ -989,8 +1018,26 @@ since only if it is high: \"serious\" in \"normal use\" or \"unusual use\", \"wr
 \"normal use\", or one that crosses a security boundary, which is always high, also when it is \
 \"only made on purpose\". Leave out any other old one.";
 
-/// The findings of `before`, a reviewer's own reviews of a pull request, newest first, each as
-/// its record keeps it. Empty when there are none.
+/// `finding` as the prompt lists it: as its record keeps it, or, with `most`, without the sentences
+/// that explain its rating and with no more than that of its comment.
+fn earlier_finding(finding: &RatedFinding, most: Option<usize>) -> String {
+    let mut listed = finding.clone();
+    if let Some(most) = most {
+        listed.said = clip(&finding.said, most);
+    }
+    let mut listed = json!(listed);
+    if most.is_some()
+        && let Some(rating) = listed.get_mut("rating").and_then(Value::as_object_mut)
+    {
+        rating.remove("goes_wrong");
+        rating.remove("happens_when");
+    }
+    listed.to_string()
+}
+
+/// The findings of `before`, a reviewer's own reviews of a pull request, newest first. Empty when
+/// there are none. Every finding of the newest review that has any is listed, shortened where they
+/// are too long, as nothing else may tell of one without a thread. Older ones get the room left.
 fn earlier_findings(before: &[ReviewRecord]) -> String {
     let mut text = String::new();
     for record in before.iter().rev() {
@@ -1004,16 +1051,28 @@ fn earlier_findings(before: &[ReviewRecord]) -> String {
         } else {
             ""
         };
-        let mut part = format!("At {head}{maybe}:\n");
-        if answer.rated.is_empty() {
-            part.push_str("What you found wasn't kept: only your review threads say it.\n");
-        }
-        for finding in &answer.rated {
-            part.push_str(&json!(finding).to_string());
-            part.push('\n');
-        }
+        let list = |most: Option<usize>| {
+            let mut part = format!("At {head}{maybe}:\n");
+            if answer.rated.is_empty() {
+                part.push_str("What you found wasn't kept: only your review threads say it.\n");
+            }
+            for finding in &answer.rated {
+                part.push_str(&earlier_finding(finding, most));
+                part.push('\n');
+            }
+            part
+        };
         let left = MAX_EARLIER_CHARS.saturating_sub(text.chars().count());
-        if part.chars().count() > left {
+        let too_long = |part: &str| part.chars().count() > left;
+        let mut part = list(None);
+        if text.is_empty() {
+            for most in SHORTER_COMMENTS {
+                if !too_long(&part) {
+                    break;
+                }
+                part = list(Some(most));
+            }
+        } else if too_long(&part) {
             let fits = part.char_indices().nth(left).map_or(0, |(end, _)| end);
             let end = part[..fits].rfind('\n').map_or(0, |at| at + 1);
             text.push_str(&part[..end]);
@@ -1240,11 +1299,11 @@ async fn post_review(
 ) -> Result<Posted> {
     let (mut findings, mut others): (Vec<&Finding>, Vec<&Finding>) = (verdict.findings.iter())
         .filter(|f| !f.body.trim().is_empty())
-        .partition(|f| path_ok(&f.path) && f.line > 0);
+        .partition(|f| f.has_line());
     others.extend(findings.drain(MAX_FINDINGS.min(findings.len())..));
-    let changes = verdict.event.trim().eq_ignore_ascii_case("request_changes");
+    let changes = verdict.requests_changes();
     // One that finds a fix incomplete says what is missing in that thread.
-    let alone = changes && findings.is_empty() && verdict.fixes.iter().all(|fix| fix.fixed);
+    let alone = verdict.is_alone();
     let summary = verdict.body.trim();
     let mut body = clip(summary, MAX_BODY_CHARS);
     let mut unthreaded = 0;
@@ -2719,6 +2778,98 @@ mod tests {
         assert!(text.chars().count() < MAX_EARLIER_CHARS + 100);
         for line in text.lines().filter(|line| line.starts_with('{')) {
             serde_json::from_str::<RatedFinding>(line).expect("each is whole");
+        }
+    }
+
+    /// Issue #5074: a review that requests changes in its summary alone opens no thread, as the
+    /// diff shows no line or GitHub refuses the comment. The review of the next head is told what
+    /// it asked for.
+    #[tokio::test]
+    async fn a_request_in_the_summary_alone_without_a_thread_is_given_to_the_next_review() {
+        let binary =
+            "diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n";
+        for (diff, refusals) in [
+            (binary, Vec::new()),
+            (
+                ONE_LINE,
+                vec!["Line could not be resolved (HTTP 422)".to_owned()],
+            ),
+        ] {
+            let hub = FakeHub {
+                diff: Some(diff.into()),
+                refusals: Mutex::new(refusals),
+                ..FakeHub::default()
+            };
+            let at = |head: &str, since: Option<&str>| ReviewAsk {
+                head: Some(head.into()),
+                since: since.map(str::to_owned),
+                ..ask()
+            };
+            let model = FakeModel::new(
+                r#"{"event": "request_changes", "body": " The logo is the old one. "}"#,
+            );
+            let first = answer_of(&hub, &model, &at("first", None), Vec::new()).await;
+            assert_eq!(first.unthreaded, Some(1), "{first:?}");
+
+            let model = FakeModel::new(r#"{"event": "comment", "body": "Fine."}"#);
+            let before = vec![given(first)];
+            answer_of(&hub, &model, &at("second", Some("first")), before).await;
+            let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
+            let found = given_in(&prompt, "your earlier findings");
+            let (of, finding) = found.split_once('\n').unwrap();
+            assert_eq!(of, "At first (maybe without a thread):");
+            let finding: RatedFinding = serde_json::from_str(finding).unwrap();
+            let request = RatedFinding {
+                path: String::new(),
+                line: 0,
+                said: "The logo is the old one.".into(),
+                rating: None,
+            };
+            assert_eq!(finding, request);
+        }
+    }
+
+    /// Issue #5074: the newest review's findings are too long for the next prompt. Each is still in
+    /// it, to the last: first without the sentences that explain its rating, then with a shorter
+    /// comment. Only older reviews' are left out.
+    #[test]
+    fn every_finding_of_an_oversized_newest_review_is_given_to_the_next() {
+        let review = |head: &str, count: u64, chars: usize| {
+            let mut explained = rating("serious", "unusual use", false);
+            explained["goes_wrong"] = json!("w".repeat(200));
+            explained["happens_when"] = json!("h".repeat(200));
+            let rated = (1..=count).map(|line| RatedFinding {
+                path: "src/lib.rs".into(),
+                line,
+                said: "s".repeat(chars),
+                rating: Rating::of(explained.clone()),
+            });
+            given(ReviewAnswer {
+                outcome: ReviewOutcome::ChangesRequested,
+                head: Some(head.into()),
+                unthreaded: Some(count as usize),
+                rated: rated.collect(),
+                ..ReviewAnswer::default()
+            })
+        };
+        for (count, chars, whole) in [(24, 600, true), (50, 1000, false)] {
+            let before = [review("older", 30, 600), review("newest", count, chars)];
+            let text = earlier_findings(&before);
+            assert!(text.chars().count() < MAX_EARLIER_CHARS + 100, "{count}");
+            assert!(text.ends_with("too long.\n"), "{text}");
+            let (newest, _) = text.split_once("At older").unwrap_or((&text, ""));
+            let listed: Vec<Value> = (newest.lines())
+                .filter(|line| line.starts_with('{'))
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let lines: Vec<_> = listed.iter().filter_map(|f| f["line"].as_u64()).collect();
+            assert_eq!(lines, (1..=count).collect::<Vec<_>>());
+            let last = listed.last().unwrap();
+            assert_eq!(last["rating"]["severity"], "serious");
+            assert!(last["rating"].get("goes_wrong").is_none(), "{last}");
+            let said = last["said"].as_str().unwrap();
+            assert_eq!(said == "s".repeat(chars), whole, "{said}");
+            assert!(said.starts_with(&"s".repeat(250)), "{said}");
         }
     }
 

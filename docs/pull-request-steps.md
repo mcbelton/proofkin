@@ -668,8 +668,11 @@ ship after ok pr @alice:shop
     or read only a part of the diff is no such head: the next one starts from the one before it;
   - it also gets what it found itself in its earlier reviews of the pull request for this boss, to
     see whether each is fixed, but not again the diff of files that didn't change since. Its
-    profile's `peer-reviews.json` keeps the first 1,000 characters of each finding. Of a review by
-    an earlier release only the threads tell what it found;
+    profile's `peer-reviews.json` keeps the first 1,000 characters of each finding, and of the
+    summary of a review that requests changes without a finding on a line. Of a review by an
+    earlier release only the threads tell what it found. When these are too long together (24,000
+    characters), all findings of the newest review that has any stay, shortened if need be, and the
+    oldest are left out;
   - a problem it missed before, in work that didn't change since, it is told to report only if it
     is [high](#how-a-finding-is-rated), as one that crosses a security boundary always is. When it
     reads the whole diff again, it reports as in a first review;
