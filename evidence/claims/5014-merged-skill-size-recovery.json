@@ -1,0 +1,45 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-MERGED-SIZE-RETRY-5014",
+      "area": "github",
+      "claim": "When the comment that says a lessons pull request's merged skill is too large fails after its head's `proofkin` status was failed, the next look says it, once and without setting the status again, or passes the status again when the same head fits by then (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::a_size_warning_whose_comment_failed_is_said_or_cleared_at_the_next_look"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-CLOSE-5014",
+      "area": "github",
+      "claim": "A lessons pull request none of whose lessons fits stays the boss's open one, with its lessons, until GitHub closed it: a close that fails is tried again at the next look, without a second comment or another pull request meanwhile. Its lessons then wait for a compaction, and none is rejected, also when GitHub closed it but its reply was lost (#5014).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lessons_pull_request_the_boss_couldnt_close_is_closed_at_the_next_look",
+        "lib::repo_lessons::proposals::a_lessons_pull_request_whose_close_reply_was_lost_keeps_its_lessons_waiting"
+      ]
+    },
+    {
+      "id": "PLAN-PULL-SKILL-SIZE-BASE-5014",
+      "area": "github",
+      "claim": "Once the base of a plan's pull request has the commit of it that changed a repository skill, the step's card no longer warns of that skill's merged size, though the pull request stays open at the same head for its other commits (#5014).",
+      "tests": [
+        "lib::pulls::skill_sizes::a_skill_change_its_base_took_in_is_no_longer_the_pull_requests"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-REASSERT-5014",
+      "area": "github",
+      "claim": "When something else passes the `proofkin` status of a head whose merged skill is too large, as a repair round that pushed nothing does, the boss's next look fails it again, without another comment (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::a_status_passed_over_a_size_refusal_is_failed_again_without_another_comment"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-NO-ROOM-5014",
+      "area": "github",
+      "claim": "A lessons pull request none of whose lessons fits stays open, left to its owner, when no compaction can make room in the base's skill, as when it has no lessons (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::a_lessons_pull_request_no_compaction_can_make_room_for_stays_open"
+      ]
+    }
+  ]
+}

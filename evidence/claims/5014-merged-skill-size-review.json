@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "LESSONS-MERGED-SIZE-OWNER-CLOSE-5014",
+      "area": "github",
+      "claim": "When the comment that says why the boss closes a lessons pull request fails, the boss doesn't ask GitHub to close it. If its owner closes it before the next look, its lessons are rejected, as at any other close by its owner, not put back in the queue (#5014).",
+      "tests": [
+        "lib::repo_lessons::proposals::a_lessons_pull_request_its_owner_closes_after_a_failed_explanation_is_rejected"
+      ]
+    },
+    {
+      "id": "PLAN-PULL-SKILL-SIZE-UNREAD-BASE-5014",
+      "area": "github",
+      "claim": "When a pull request on Azure Repos that the boss watches alone moves to a new head while Azure DevOps fails to give its base, its step's card no longer shows the merged skill size of the earlier head, but says that the size isn't known and why (#5014).",
+      "tests": [
+        "azure_repos::on_azure_repos_a_new_head_whose_base_cant_be_read_drops_the_last_heads_skill_size"
+      ]
+    },
+    {
+      "id": "LESSONS-TOO-LARGE-DEV-SKILL-5014",
+      "area": "github",
+      "claim": "A repository's development skill over the size limit never gives way to its other skill: one with a body is found, so that a compaction can shrink it, and one that is only blank is refused with its size (#5014).",
+      "tests": [
+        "lib::repo_lessons::a_too_large_development_skill_never_gives_way_to_an_unrelated_skill"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-RETARGETED-5014",
+      "area": "github",
+      "claim": "A lessons pull request retargeted to another branch isn't measured against the repository's branch: the boss fails no status, says nothing on it and drops none of its lessons until it merges into the repository's branch again (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::a_lessons_pull_request_retargeted_to_another_branch_is_not_measured"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-MEASURED-DROPS-5014",
+      "area": "github",
+      "claim": "The boss drops the newest lessons of a lessons pull request one at a time, measuring the skill as Git merges it without them, until it fits, and keeps each lesson whose line the repository's branch has too (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::lessons_are_dropped_as_the_merge_without_them_measures_and_none_the_base_has"
+      ]
+    },
+    {
+      "id": "LESSONS-MERGED-SIZE-LOST-PUSH-5014",
+      "area": "github",
+      "claim": "When GitHub takes the commit that drops lessons but its reply is lost, the boss's next look puts those lessons back in the queue, also when the pull request merged or closed meanwhile, and rejects none of them. When that commit never reached the pull request, its owner's close rejects them as any other (#5014).",
+      "tests": [
+        "lib::repo_lessons::merge::lessons_dropped_by_a_push_whose_reply_was_lost_go_back_to_the_queue"
+      ]
+    }
+  ]
+}

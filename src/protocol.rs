@@ -2185,6 +2185,11 @@ pub struct Progress {
     /// progress of the step says it again, and the claims of the work it ships wait for CI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_warning: Option<Box<str>>,
+    /// For a pull request step: the repository skills its pull request would make too large to
+    /// use once merged into its base as it is now, or that they couldn't be measured (#5014).
+    /// Older agents don't say. Boxed, as `merge_method`, to keep [`Message`] small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_sizes: Option<Box<str>>,
     /// For a fan-in (`apply=a,b`): how many files the merge of the work it applies left
     /// conflicted for its model as it started, 0 for none (#3830). Older agents don't say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
