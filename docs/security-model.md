@@ -1553,8 +1553,8 @@ path in it, is all a request is refused for, the reason is just ``your session f
 reachable here: keep files in `.proofkin-tmp` `` (issue #5151). The reason for any other place
 stays as it is: another session's folder, the rest of the profile, or a request that names
 such a place too, has a `..` in a text that names the folder, may make another path of it
-(`"$d-2/plan.md"`, `Split-Path $d`), or names the folder through a variable of its environment
-or `~`.
+(`"$d-2/plan.md"`, `Split-Path $d`), may follow a link out of the folder (for a command, any such
+link in the folder counts), or names the folder through a variable of its environment or `~`.
 
 ### Leftover processes after a task
 

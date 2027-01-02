@@ -1266,11 +1266,12 @@ impl WriteRefusal {
     }
 }
 
-/// `asked` with each of its texts as [`shell_places::with_temp_for`] gives it, names of fields
-/// too: the Copilot CLI lists some paths as those. `None` if it gives none for one.
+/// The permission request `asked` with its shell command as [`shell_places::with_temp_for`] gives
+/// it, and each other text as [`shell_places::path_with_temp_for`] does, names of fields too: the
+/// Copilot CLI lists some paths as those. `None` if they give none for one.
 fn with_temp_for(folder: &Path, asked: &Value) -> Option<Value> {
     Some(match asked {
-        Value::String(text) => Value::String(shell_places::with_temp_for(folder, text)?),
+        Value::String(text) => Value::String(shell_places::path_with_temp_for(folder, text)?),
         Value::Array(items) => items
             .iter()
             .map(|item| with_temp_for(folder, item))
@@ -1279,13 +1280,39 @@ fn with_temp_for(folder: &Path, asked: &Value) -> Option<Value> {
             fields
                 .iter()
                 .map(|(name, value)| {
-                    let name = shell_places::with_temp_for(folder, name)?;
-                    Some((name, with_temp_for(folder, value)?))
+                    let value = match value {
+                        Value::String(text) if name == "fullCommandText" => {
+                            Value::String(shell_places::with_temp_for(folder, text)?)
+                        }
+                        other => with_temp_for(folder, other)?,
+                    };
+                    Some((shell_places::path_with_temp_for(folder, name)?, value))
                 })
                 .collect::<Option<_>>()?,
         ),
         other => other.clone(),
     })
+}
+
+/// A patch of the files that `patch` names, with each path in `folder` as
+/// [`shell_places::path_with_temp_for`] gives it. `None` if it gives none for one, or if no path is
+/// in `folder`.
+fn patch_with_temp_for(folder: &Path, patch: &str) -> Option<Value> {
+    let named = patch_paths(patch).ok()?;
+    let named: Vec<&str> = named.iter().map(|path| unquoted_target(path)).collect();
+    let instead = named
+        .iter()
+        .map(|path| shell_places::path_with_temp_for(folder, path))
+        .collect::<Option<Vec<_>>>()?;
+    let headers = instead
+        .iter()
+        .map(|path| format!("*** Update File: {path}\n"));
+    (instead != named).then(|| Value::String(headers.collect()))
+}
+
+/// The path `path` of a patch's header without quotes around it.
+fn unquoted_target(path: &str) -> &str {
+    path.trim_matches(|c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace())
 }
 
 /// A task's workspace, canonicalized once so symlinks and `..` can't escape it.
@@ -1351,7 +1378,8 @@ impl Workspace {
     /// What the model of the Copilot session `id` is told of what it `asked`, which `judge`
     /// refused for `reason`: [`SESSION_REFUSAL`] if that session's own folder is all it is
     /// refused for, so that `judge` would take it with the workspace's temp folder in its place,
-    /// else `reason`. It stays refused either way (#5151).
+    /// else `reason`. It stays refused either way (#5151). `asked` is a permission request, or the
+    /// text of a patch.
     pub(crate) fn refused_in(
         &self,
         id: &str,
@@ -1366,7 +1394,12 @@ impl Workspace {
         if id.is_empty() || !id.chars().all(one_name) {
             return reason;
         }
-        let Some(instead) = with_temp_for(&sessions.join(id), asked) else {
+        let folder = sessions.join(id);
+        let instead = match asked {
+            Value::String(patch) => patch_with_temp_for(&folder, patch),
+            request => with_temp_for(&folder, request),
+        };
+        let Some(instead) = instead else {
             return reason;
         };
         let command = instead["fullCommandText"].as_str();
@@ -1378,7 +1411,10 @@ impl Workspace {
             refusals: None,
             ..self.clone()
         };
-        if instead != *asked && judge(&unrecorded, &instead).is_none() {
+        if instead != *asked
+            && judge(&unrecorded, &instead).is_none()
+            && !(command.is_some() && shell_places::links_out(&folder))
+        {
             SESSION_REFUSAL.to_owned()
         } else {
             reason
@@ -1626,13 +1662,12 @@ impl Workspace {
     /// refused path refuses the whole patch, and so does a patch whose paths can't be read
     /// ([`patch_paths`]). Every path is checked, so that each refused one is recorded.
     pub fn check_patch(&self, patch: &str) -> Option<String> {
-        let quote = |c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace();
         match patch_paths(patch) {
             Ok(paths) => paths
                 .iter()
                 .filter_map(|path| {
                     self.check_write(path)
-                        .or_else(|| self.check_write(path.trim_matches(quote)))
+                        .or_else(|| self.check_write(unquoted_target(path)))
                 })
                 .fold(None, |first, reason| first.or(Some(reason))),
             Err(reason) => Some(reason),
