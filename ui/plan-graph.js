@@ -202,6 +202,7 @@ const planGraph = (() => {
       checks: n.checks ?? [],
       checkResults: n.checkResults ?? [],
       leftToCi: n.leftToCi ?? [],
+      leftToCiWarning: n.leftToCiWarning ?? null,
       notAffected: n.notAffected ?? [],
       checkLive: n.checkLive ?? [],
     }));
@@ -360,6 +361,7 @@ const planGraph = (() => {
         checks: t.shape?.checks ?? [],
         checkResults: card.checks ?? [],
         leftToCi: card.left_to_ci ?? [],
+        leftToCiWarning: card.left_to_ci_warning ?? null,
         notAffected: card.not_affected ?? [],
         checkLive: ["running", "waiting"].includes(t.status) ? progress.activity?.checks ?? [] : [],
         after: t.after ?? [],
@@ -567,10 +569,10 @@ const planGraph = (() => {
   /// ones it asks for.
   function checksWords(n) {
     if (n.checkResults.length || n.leftToCi.length) {
-      const { results, left } = signedCheckResults(n.checkResults, n.leftToCi);
+      const { results, left } = signedCheckResults(n.checkResults, n.leftToCi, n.leftToCiWarning);
       const ran = results.map(({ text, millis, versions }) =>
         `${text}${Number.isFinite(millis) ? ` (${span(millis)})` : ""}${versions}`);
-      return [...ran, ...left.map((name) => `${name} left to CI`)].join(", ");
+      return [...ran, ...left.map(({ text }) => text)].join(", ");
     }
     if (n.notAffected.length) return "";
     if (n.checkLive.length) return n.checkLive.map((c) =>
