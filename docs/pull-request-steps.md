@@ -2360,11 +2360,11 @@ merged (API: `POST /api/runs/<id>/pull-request` with
 ## Asking code owners for approval (#4783)
 
 When a repository's own rules need an approval from someone else, Proofkin can tell the
-people who can give it, in a Teams channel, on top of GitHub's review request
-([#4783](https://github.com/mcbelton/proofkin/issues/4783)). It is off for every repository until
-you turn it on, and with nothing set nothing is sent. It tells people that an approval is
-waiting; it never approves, and it changes nothing on the pull request. It doesn't change who is
-asked to review or approve on GitHub: that goes on as it does without it.
+people who can give it, in a Teams channel and, if you turn that on, by mail, on top of GitHub's
+review request ([#4783](https://github.com/mcbelton/proofkin/issues/4783)). It is off for every
+repository until you turn it on, and with nothing set nothing is sent. It tells people that an
+approval is waiting; it never approves, and it changes nothing on the pull request. It doesn't
+change who is asked to review or approve on GitHub: that goes on as it does without it.
 
 - **What it keeps.** Per repository, in the owner's profile on the boss and keyed by host,
   owner and name (two repositories with the same name on two hosts have separate settings):
@@ -2374,34 +2374,43 @@ asked to review or approve on GitHub: that goes on as it does without it.
   | Ask for approval | on, off | off |
   | Teams channel | one `team/channel`, or its ID | none |
   | Mention the whole channel | on, off | off |
+  | Mail the people who can approve | on, off | off, also when the channel is on |
+  | Reminder | off, or after 1 to 40 working hours (`8h`) | off |
+  | Working hours, for the reminder | days, from and to, time zone (`mon-fri 09:00-17:00 Europe/Berlin`) | Monday to Friday, 9 to 17, in the boss's time zone |
 
-  *On* needs a channel. A repository that only a worker's folder is connected to can be set
+  *On* needs a channel or mail. A repository that only a worker's folder is connected to can be set
   too. One that isn't connected anywhere any more keeps its settings, is listed as such, and
   sends nothing, also when its only worker goes away just before a message goes.
+  The people that mail goes to, and that Teams mentions, are kept once for the profile, not for
+  a repository ([People](#people)).
 - **Where to set it.** `proofkin repo notify on|set|off|reset|test --repo R`
   ([Commands](commands.md#commands)), or in **Settings › Merging**, under **Ask code owners
   for approval** (`#settings/merging/approval-messages`), where each repository has a row
-  with **Edit…** or **Set up…**. They show and change the same values.
+  with **Edit…** or **Set up…**. They show and change the same values. The dialog's **Remind them
+  once** opens the reminder's fields: after how many working hours, the working days, from and to,
+  and the time zone.
 - **Origin, Reset and history.** Each value says where it comes from (*Default: off*, or *Set
   for this repository*), has its own **Reset**, and is kept in the
   [change history](settings.md#the-change-history). An invalid value changes nothing and says why.
-- **Reaching more asks first.** Turning it on, changing the channel while it is on, or
-  mentioning the whole channel, says what it does ("Pull requests in github.com/acme/shop will
-  post in Shop/Reviews as Dana Reyes (dana@contoso.com), without asking you about each"). It
-  comes after a check that the account is signed in to Work IQ, is a member of the channel and
-  may post in it, as far as can be told without posting, and it warns when people outside the
-  organization can read the channel. Turning it off, or no longer mentioning the whole channel,
-  applies at once.
+- **Reaching more asks first.** Turning it on, turning mail on, changing the channel while it is
+  on, or mentioning the whole channel, says what it does ("Pull requests in
+  github.com/acme/shop will post in Shop/Reviews as Dana Reyes (dana@contoso.com), without asking
+  you about each"), and with mail, who gets one. It comes after a check that the account is signed in to Work IQ, is a
+  member of the channel and may post in it, as far as can be told without posting, and it warns
+  when people outside the organization can read the channel. Turning any of them off applies at
+  once. Setting or changing the reminder reaches no one new and applies at once.
 - **The test message.** `proofkin repo notify test --repo R`, or **Send a test to me** in the
-  dialog, sends a sample message to you only, never to the channel, with the values as typed,
-  before they are saved. Prove once that the tenant's Work IQ policy lets a post in the
+  dialog, sends a sample message to you only, never to the channel and never to a code owner, with
+  the values as typed, before they are saved. It says where messages would go, and with mail on, the
+  subject they would have. Prove once that the tenant's Work IQ policy lets a post in the
   channel through with
   `proofkin workiq check-writes --account <you> --channel "<team>/<channel>" --profile P`
-  ([Work IQ](work-iq.md#checking-a-teams-channel)).
+  ([Work IQ](work-iq.md#checking-a-teams-channel)). `--mail` instead checks that a mail goes, to
+  your own mailbox.
 - **What limits it.** The most restrictive wins: the repository's setting, then the tenant's
   Work IQ policy, Work IQ's budgets and `tell=off` on a pull request step
   ([below](#tell-off-and-not-this-one)). The setting says what limits it. A plan can only turn it
-  off: it can't turn it on or name a channel.
+  off: it can't turn it on, turn mail on, or name a channel, a person, an address or text.
 - **Only the owner.** See [Trust](trust.md#asking-code-owners-in-a-teams-channel).
 
 ### When a message is sent
@@ -2452,11 +2461,12 @@ who already approved this head. The last pusher is also the account the step say
 head, as the host doesn't always tell. When no one is left to name, nothing is sent, and the card
 says what to add.
 
-- **People are plain names in this version.** Each is shown by the name `CODEOWNERS` gives (a
-  login, or a team's name) or Azure Repos shows, as text. Nobody is mentioned, and a team isn't
-  expanded into its members. To make Teams notify the channel, turn on **Mention the whole
-  channel** (off by default).
-- A message names at most 5 people for a pull request.
+- **People are mentioned once confirmed.** Each is shown by the name `CODEOWNERS` gives (a
+  login, or a team's name) or Azure Repos shows. Someone you confirmed ([People](#people)) is
+  mentioned in the channel, so that Teams notifies them; anyone else is plain text, without a
+  mention, and a team isn't expanded into its members. To make Teams notify the whole channel
+  too, turn on **Mention the whole channel** (off by default).
+- A message names at most 5 people for a pull request, in the channel and by mail alike.
 - Approving happens on the pull request's host. A reply or a reaction in Teams approves nothing,
   and nothing here changes who may approve.
 
@@ -2468,7 +2478,10 @@ says what to add.
   listed in its order.
 - **A new head** that needs approval again sends one only once its checks pass, and at most every
   4 hours for a pull request.
-- **At most 20 messages a day for a repository**, with those you asked for yourself.
+- **At most 20 messages a day for a repository**, with those you asked for yourself, and apart from
+  them at most 20 mails.
+- **The channel's message and the mail each have their own outcome.** One that fails is tried again
+  alone: the other isn't sent a second time.
 - **An approval, a merge or a close** before the message is sent cancels it. An approval that is
   given and then dismissed or reset is needed anew, at the same head too. One the boss finds at
   an older head doesn't cancel what a newer one needs.
@@ -2482,6 +2495,68 @@ says what to add.
   hour, or once its step reports something else.
 
 The 5 minutes, the 4 hours and the limits are fixed.
+
+### The reminder
+
+With **Remind them once** in the dialog, or `--remind 8h`, one reminder follows a message when its
+pull request still waits only for the approval after 8 working hours. It goes the way the message
+went: in the channel, by mail, or both. It is off until you set it. The step's card says when it is
+due ("Reminds them tomorrow at 09:00, unless the approval comes first."), and then what became of
+it.
+
+- **What counts.** Only the time within the working hours, by the clock of their time zone, also
+  over a weekend and a change of clocks. It goes out only within them: 8 hours after 9:00 on a
+  Friday, with days from 9 to 17, it goes at 9:00 on Monday. The working hours of a day last at
+  least an hour and end on that day. The boss knows a zone by its IANA name.
+- **At most one each time an approval is needed.** A new head that is asked for again can get one
+  of its own, and the 4 hours before that message count from a reminder too. Only a message that
+  surely went out is reminded of. One you sent yourself with [Ask for
+  approval…](#ask-for-approval) is reminded of only while a step follows its pull request and the
+  repository's messages are on.
+- **The same rules as the message.** It looks again just before, groups a repository's pull
+  requests, saves that it is about to send, never sends twice and counts toward the 20 messages a
+  day: once those are used up, it waits for the next day with working hours. One that surely
+  wasn't sent is tried again an hour later, within the working hours.
+- **Only those who got the message.** By mail, it goes only to those the mail went to who can
+  still approve, not to someone you confirmed since.
+- **What cancels it.** An approval, a merge or a close, turning reminders off, choosing another
+  channel, **Not this one**,
+  and **Don't remind** on the step's card, which stops the reminders of one pull request, in the
+  channel and by mail, while messages still ask for its approval, also one that can't be sent now
+  and would be tried again. Don't remind asks first, can't be
+  undone, and only the owner at this machine may do it (API:
+  `POST /api/approval-messages/dont-remind`).
+
+### Mail
+
+The same message can also go by mail to those who can approve, or only by mail. It is off for
+every repository, also while the channel is on: turn on **Mail the people who can approve**, or use
+`proofkin repo notify set --mail on`. It goes at the same times and by the same rules as the
+channel's, as your account, with a subject such as `Approval needed: acme/shop PR 101 (+1)`.
+
+- **Who gets it.** Only those who can approve and [whom you confirmed](#people), at the address you
+  confirmed: at most 5 for a pull request. Never its author, whoever the step or the host says
+  pushed last, a bot, a team's members, or someone who already approved this head. While who pushed
+  last isn't known, no one gets a mail.
+- **Who doesn't is named**, with why, on the step's card. The others still get it, and the channel
+  still names everyone.
+- **Each goes on its own.** The message and the mail each have a log, a limit of 20 a day for the
+  repository, and an outcome. One that fails, or may have been sent, never sends the other again.
+
+[By mail to who can approve](work-iq.md#by-mail-to-who-can-approve) has the rest.
+
+### People
+
+`CODEOWNERS` names logins, not people. You say once for the profile who a login on a host is, with
+**Confirm people…** in a repository's dialog or `proofkin repo notify people set`. Someone with a
+confirmed address is mentioned in the channel and can get mail; with only a name, messages show
+that. Removing a person deletes their address, also from the change history. What is kept, how an
+address is checked and who may do it is in [Who a code owner is](work-iq.md#who-a-code-owner-is).
+
+Whom to ask comes from the base branch's `CODEOWNERS`, or on Azure Repos from its required
+reviewers. `owners.txt` isn't read in this version
+([#4620](https://github.com/mcbelton/proofkin/issues/4620)), so its aliases and a mail domain for
+them aren't offered yet.
 
 ### What the message holds
 
@@ -2501,12 +2576,16 @@ Approval needed: 2 pull requests in acme/shop
    Approve after: PR 101, which it builds on
    ...
 
-Who can approve: ana-silva, ben-okafor, chris-lee
+Who can approve: Ana Silva, Ben Okafor, chris-lee
 After approval: Proofkin merges each of them
 Holding up: 3 more changes
 
 Sent by Proofkin for Dana Reyes. Approve on GitHub: a reply here isn't an approval.
 ```
+
+In the channel, Ana Silva and Ben Okafor are mentioned, as you confirmed them; `chris-lee` isn't,
+and is plain text. By mail the same text goes, with the subject `Approval needed: acme/shop PR 101
+(+1)`, to the confirmed addresses only.
 
 - **Always there, or it isn't sent:** the repository, each pull request's number, title and
   link, what changes, the state of its checks and comments, which approval the policy still needs
@@ -2516,7 +2595,7 @@ Sent by Proofkin for Dana Reyes. Approve on GitHub: a reply here isn't an approv
   requests of its plan wait for it.
 - **What changes** is one to three short points from the pull request's own summary, or its
   title when it has none.
-- It is posted as your account, with headings, bold, lists and links that Teams shows
+- It is posted as your account, with headings, bold, lists and links that Teams and Outlook show
   correctly, readable on a phone and by a screen reader.
 - Pull request text is untrusted: see [Trust](trust.md#asking-code-owners-in-a-teams-channel).
 
@@ -2524,13 +2603,14 @@ Sent by Proofkin for Dana Reyes. Approve on GitHub: a reply here isn't an approv
 
 <a id="tell-off-and-not-this-one"></a>
 
-- **`tell=off`** on a `pr` step stops the message for that pull request only. It is the only
-  value the option takes: a plan can only turn the message off, and the plan check refuses a
-  step that tries to turn it on, or that names a channel, a person or text, because a model
-  drafts plans ([Plans](plans.md#asking-code-owners-for-approval-from-a-pr-step)). It warns when
+- **`tell=off`** on a `pr` step stops the message for that pull request only, in the channel and
+  by mail, and its reminder. It is the only value the option takes: a plan can only turn the
+  message off, and the plan check refuses a step that tries to turn it on, or that names a channel,
+  a person, an address or text, because a model drafts plans ([Plans](plans.md#asking-code-owners-for-approval-from-a-pr-step)). It warns when
   `tell=off` is in the title, where it does nothing. It applies whatever the repository's
   settings say.
-- **Not this one** is on the card while a message waits to be sent. It stops it for that pull
+- **Not this one** is on the card while a message waits to be sent. It stops it, and its
+  reminder, for that pull
   request only, and the other pull requests in the message go as before. Chosen once its message
   is on its way, it can't stop that one: the card says how it ends, and no later message asks. It
   asks first, as it can't be undone, and only the owner at this machine may do it (API:
@@ -2538,16 +2618,20 @@ Sent by Proofkin for Dana Reyes. Approve on GitHub: a reply here isn't an approv
 
 ### The step's card
 
-The `pr` step's card has one line about it:
+The `pr` step's card has one line about it, and a second one for the mail when that says something
+else:
 
 | State | What it says |
 |---|---|
 | Not on | Nothing, but **Ask for approval…** is in the card's menu ([below](#ask-for-approval)) |
 | Waiting to send | "Waiting to send: it asks for approval in Shop/Reviews. It goes out at 10:42 or later.", with **Not this one** |
 | Being sent | "The message is being sent." |
-| Sent | "Sent: asked ana-silva and ben-okafor for approval in Shop/Reviews. (10:42)", with **Open in Teams** |
+| Sent | "Sent: asked Ana Silva and Ben Okafor for approval in Shop/Reviews. (10:42)", with **Open in Teams** |
+| Mailed | "Sent: asked Ana Silva for approval by mail. Not mailed: chris-lee (you haven't confirmed who they are). (10:42)" |
+| Reminder due | "Reminds them tomorrow at 09:00, unless the approval comes first.", with **Don't remind** |
+| Reminded | "Sent: reminded Ana Silva and Ben Okafor of the approval in Shop/Reviews. (10:42)" |
 | Can't send | Why, and what fixes it: for example that the tenant's Work IQ policy doesn't allow it, and who can change that, or that `CODEOWNERS` names no one else who may approve its files |
-| May have been sent | "May have been sent: Teams didn't answer, or Proofkin stopped before it did. Look in Shop/Reviews before asking again: Proofkin doesn't send it again." |
+| May have been sent | "May have been sent: Teams didn't answer, or Proofkin stopped before it did. Look in Shop/Reviews before asking again: Proofkin doesn't send it again." A mail's line says to look in your Sent Items. |
 | Left out | "Left out: no message asks for this approval." |
 
 A worker of an older version, which doesn't report that only an approval is missing, leaves the
@@ -2563,21 +2647,25 @@ last sent, are in its row in Settings; `proofkin repo notify --repo R` lists the
 
 You can also ask for an approval yourself, for up to 10 open pull requests of one repository in one
 message: also for ones Proofkin didn't open, for one that was asked for before, and while the
-repository's messages are off. The repository needs a channel
-([settings](#asking-code-owners-for-approval-4783)).
+repository's messages are off. The repository needs a channel or mail turned on
+([settings](#asking-code-owners-for-approval-4783)). It goes where the repository's settings say:
+to the channel, and by mail to the [confirmed people](#people) when **Mail the people who can
+approve** is on.
 
 - **Where it is.** In the **More…** menu of a `pr` step's card until the step is done, with its
   pull request's link filled in; in **Settings › Merging › Ask code owners for approval**; and as
   `proofkin repo notify ask URL [URL…]`, which sends only with `--send`
   ([Commands](commands.md#commands)).
 - **It shows the message first.** The boss reads each pull request itself, as it does
-  [before a step's message](#when-a-message-is-sent), and shows the exact text, the channel and the
-  people it names. One that isn't ready is left out, and it says why, such as a failed check or an
+  [before a step's message](#when-a-message-is-sent), and shows the exact text, the channel, the
+  people it names and, with mail, each address it would go to and who is left out for want of a
+  confirmed one. One that isn't ready is left out, and it says why, such as a failed check or an
   open comment. What only a step knows isn't looked at: that a fix round runs, or that a peer that
   approves hasn't had its turn.
 - **It sends exactly that, and only once you confirm.** When the message would be another one by
   then, as a pull request has a new commit, it sends nothing and shows it as it is now.
-- **It only asks.** Nothing follows, fixes or merges the pull request, or changes anything on it.
+- **It only asks.** It doesn't follow, fix or merge the pull request, or change anything on it. A
+  [reminder](#the-reminder) comes only from a step that follows it.
 - **Only you, at this machine, can send.** A plan, a model's step, a peer or an MCP tool can't
   ([Trust](trust.md#asking-code-owners-in-a-teams-channel)).
 

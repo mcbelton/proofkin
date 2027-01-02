@@ -389,6 +389,11 @@ pub(super) fn passes(failure: &WorkIqError) -> bool {
     ) || failure.eula_not_accepted()
 }
 
+/// Whether `result` of a `tool` call is such a failure (see [`passes`]).
+pub(super) fn passing(tool: &str, result: &ToolResult) -> bool {
+    failure_in(tool, result).is_some_and(|failure| passes(&failure))
+}
+
 /// What Work IQ answered to one post in a channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
