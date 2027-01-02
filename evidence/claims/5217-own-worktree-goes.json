@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LISTING-OWN-WORKTREE-GOES-5217",
+      "area": "worktree",
+      "claim": "A worktree listing that fails because a file of the metadata of the worktree it runs in went is not run again, even when a cleanup takes that worktree's .git marker while git runs: which worktree it is, is read before the first try. The error is git's own (#5217).",
+      "tests": [
+        "lib::worktree::a_listing_in_a_worktree_that_goes_meanwhile_fails_at_once_with_gits_error"
+      ]
+    }
+  ]
+}

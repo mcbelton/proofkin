@@ -1542,15 +1542,16 @@ impl Inner {
     ) -> (Vec<CheckResult>, Vec<String>) {
         let mut perf = Vec::new();
         self.run_task_checks_with(
-            id, task_id, workspace, checks, attempt, timeout, lock, baseline, &mut perf, None,
+            id, task_id, workspace, checks, attempt, timeout, lock, baseline, &mut perf, None, None,
         )
         .await
     }
 
     /// [`Self::run_task_checks`], with what its `perf` checks measured (see [`crate::perf`])
-    /// in `perf`, replacing what an earlier attempt's measured.
+    /// in `perf`, replacing what an earlier attempt's measured. The output of its commands also
+    /// goes to `live` as it comes: a check that times out keeps none of it.
     #[allow(clippy::too_many_arguments)]
-    async fn run_task_checks_with(
+    pub(super) async fn run_task_checks_with(
         &self,
         id: &EndpointId,
         task_id: u64,
@@ -1562,6 +1563,7 @@ impl Inner {
         mut baseline: Option<CheckBaseline<'_>>,
         perf: &mut Vec<crate::perf::PerfReport>,
         runs: Option<&crate::checks_mcp::TaskRuns>,
+        live: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> (Vec<CheckResult>, Vec<String>) {
         perf.clear();
         let verify = StepChecks {
@@ -1572,6 +1574,7 @@ impl Inner {
                 .as_ref()
                 .and_then(|b| b.start)
                 .map(|(commit, _)| commit),
+            live,
         };
         let (used, attempts) = attempt;
         let mut results = Vec::<CheckResult>::new();
@@ -2992,6 +2995,7 @@ Your task:
                     Some(baseline),
                     &mut perf_reports,
                     task_runs.as_ref(),
+                    None,
                 )
                 .await;
             // Check deps may have updated Cargo.lock after the split: a check that touches it
@@ -3036,6 +3040,7 @@ Your task:
                             Some(baseline),
                             &mut Vec::new(),
                             task_runs.as_ref(),
+                            None,
                         )
                         .await;
                     checked.extend(more);
@@ -4474,6 +4479,7 @@ mod tests {
                 None,
                 &mut Vec::new(),
                 Some(&runs),
+                None,
             )
             .await;
         agent.shutdown().await;
@@ -4506,6 +4512,7 @@ mod tests {
             dir,
             timeout: CHECK_TIMEOUT,
             start: None,
+            live: None,
         };
         for (file, name) in [("tracked", "fmt"), ("new file", "clippy")] {
             let path = dir.join(file);

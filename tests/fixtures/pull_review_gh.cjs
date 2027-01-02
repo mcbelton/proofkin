@@ -836,7 +836,8 @@ if (filesEndpoint) {
   process.exit(0);
 }
 // The failed job's own log, which the step's agent reads while the job's run goes on (#2968):
-// `ownJobLogs` gives each read's answer, a log or null for GitHub's refusal.
+// `ownJobLogs` gives each read's answer, a log or null for GitHub's refusal, and `logsByJob`
+// each job's.
 const ownLogEndpoint = args.find((arg) => /^repos[/]acme[/]app[/]actions[/]jobs[/]\d+[/]logs$/.test(arg));
 if (ownLogEndpoint) {
   assert.ok(!boss, "the step's agent reads its failed job's own log");
@@ -848,11 +849,12 @@ if (ownLogEndpoint) {
   }
   // `failedJobs` lists them when several failed.
   const readable = state.failedJobs ?? [state.failedJob ?? "713"];
-  assert.ok(readable.includes(ownLogEndpoint.split("/").at(-2)), ownLogEndpoint);
+  const own = state.logsByJob?.[ownLogEndpoint.split("/").at(-2)];
+  assert.ok(own || readable.includes(ownLogEndpoint.split("/").at(-2)), ownLogEndpoint);
   assert.equal(args[args.indexOf("--hostname") + 1], "github.com");
   assert.equal(process.env.GH_TOKEN, "fake-token");
   const n = prior.filter((call) => call.op === "OwnJobLog").length;
-  const answer = state.ownJobLogs?.[n] ?? null;
+  const answer = own ?? state.ownJobLogs?.[n] ?? null;
   record({ op: "OwnJobLog", variables: { found: answer !== null } });
   if (answer === null) {
     fs.writeSync(2, "gh: Not Found (HTTP 404)");
@@ -1509,6 +1511,18 @@ switch (op) {
       headRefName: state.branch, isCrossRepository: false,
       commits: { nodes: [{ commit: { oid, statusCheckRollup: { contexts: page(checks) } } }] },
     } } });
+    break;
+  }
+  // The checks of one commit of #7, which a review round reads of the head before its own
+  // (#4940): those `state.commitChecks` gives for it, else the ones GitHub reports for a head.
+  case "CommitChecks": {
+    assert.ok(query.includes("contexts(first: 100, after: $after)"));
+    assert.equal(query.match(/isRequired[(]pullRequestNumber: [$]number[)]/g).length, 2);
+    assert.equal(variables.number, 7);
+    assert.match(variables.oid, /^[0-9a-f]{40}$/);
+    const checks = state.commitChecks?.[variables.oid] ?? checksFor(variables.oid);
+    data({ repository: { object: { oid: variables.oid,
+      statusCheckRollup: checks.length ? { contexts: page(checks) } : null } } });
     break;
   }
   case "CopilotReviews": {

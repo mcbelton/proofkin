@@ -20,6 +20,7 @@ use crate::evidence::{
     run_built_in_reporting, run_check_live, sha256_hex,
 };
 use crate::llm::LlmTask;
+use crate::plan::on_heap;
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::Share;
 use crate::worktree::Worktree;
@@ -37,6 +38,8 @@ pub(super) struct StepChecks<'a> {
     pub(super) timeout: Duration,
     /// The commit the step started from, if known.
     pub(super) start: Option<&'a str>,
+    /// Where a command's output also goes as it comes.
+    pub(super) live: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl StepChecks<'_> {
@@ -56,7 +59,8 @@ impl StepChecks<'_> {
         }
         let options = CheckOptions {
             env: crate::e2e::step_environment(command, self.start),
-            ..Default::default()
+            live: self.live.clone(),
+            ..CheckOptions::default()
         };
         run_check_live(name, command, self.dir, self.timeout, &options, report).await
     }
@@ -73,7 +77,7 @@ impl StepChecks<'_> {
         {
             return result;
         }
-        crate::changed_tests::run(self.dir, start, ci, self.timeout, &[], report).await
+        on_heap(|| crate::changed_tests::run(self.dir, start, ci, self.timeout, &[], report)).await
     }
 }
 
