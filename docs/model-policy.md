@@ -146,6 +146,16 @@ a long-context tier for that model, as a step without a large context does; a ta
 no window would run on the largest its peer allows. A merge's conflict resolution, and the fix
 after it when the merge breaks a check, run on the peer's own defaults.
 
+## The shell a Copilot model runs commands in
+
+Whatever model a step picks, on Windows its Copilot shell is PowerShell 7 with Node.js and Python
+beside it ([#4895](https://github.com/mcbelton/proofkin/issues/4895),
+[#4894](https://github.com/mcbelton/proofkin/issues/4894)). Both `python` and `python3` work in
+it, with the standard library only ([which Python that is, how it is checked and its
+license](install.md#python)). When no Python can run, the model is told once, at the start:
+*Python can't run in your shell here; use Node.js*. What the sandbox may read and run of these
+tools is in the [security model](security-model.md#the-shell-sandbox-full).
+
 ## What the plan check holds
 
 - **A model or effort no member offers is refused.** The check refuses a model step whose

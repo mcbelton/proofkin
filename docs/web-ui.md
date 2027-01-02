@@ -1658,7 +1658,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   A peer that doesn't share its machine's readings lists PowerShell 7 alone, and one that sends no
   report, such as one on an older release, shows no list. **Settings › This agent › Tools for
   models' shell** (`bring_tools`, on by default) lets
-  Proofkin download its own copy of PowerShell 7 or Node.js on Windows when the machine lacks
+  Proofkin download its own copy of PowerShell 7, Node.js or Python on Windows when the machine lacks
   one ([the setting](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)).
 - **Settings**: the gear in the header (or the address `#settings`) opens the Settings page,
   which holds all of the agent's configuration. The main page keeps the peers, the feed, the
@@ -1666,7 +1666,7 @@ is stopped. It says how many sign-ins it forgot. Removing the profile's
   you follow a link straight to one. They stay on the page for later visits.
   Its sections are **This agent** (name and identity, your name,
   the ticket, pause, keep awake, limits, upgrades, **CI's Rust toolchain**, **Tools for models'
-  shell** ([PowerShell 7 and Node.js on Windows](install.md#the-tools-a-models-shell-needs-on-windows)),
+  shell** ([PowerShell 7, Node.js and Python on Windows](install.md#the-tools-a-models-shell-needs-on-windows)),
   automatic resume and delegation), **Peers
   and allowlist**
   (with squads), **Shared folders and checks** (each folder's task limit and pull requests,

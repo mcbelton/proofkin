@@ -3177,3 +3177,53 @@ async fn deleted_conversations_leave_the_disk_and_the_retention_runs_with_no_pag
     assert_eq!(purged, BTreeSet::from([soon, ended]), "{audited:?}");
     page.agent.shutdown().await;
 }
+
+/// #1401: every message box a model answers takes images with its message. Attach image, a
+/// paste and a drop each add a thumbnail, Remove takes it out, and a file the agent would refuse
+/// (not a PNG, JPEG, GIF or WebP image by its content, over 5 MB, or a sixth) is refused before
+/// sending, saying why and the limits. Run task and Develop send the images with the message in
+/// the requests the Rust tests of turns send (POST /api/tasks and POST
+/// /api/develop/sessions/{id}/messages with images as {name, data}), and Plan with each step a
+/// model runs. When the chosen model can't take images the box says so before sending, in the
+/// agent's words, and Send without images sends the message alone, as it does after the agent
+/// refuses them. A sent image shows as a thumbnail named by it in the task's or step's card and
+/// the conversation, which opens it full size; Escape and Close go back to it
+/// (tests/message_images.test.cjs, run in node).
+#[test]
+fn message_boxes_attach_images_and_show_the_images_sent_full_size() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/message_images.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the message image tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}
+
+/// #1840: the message boxes that take images (Chat's Ask an agent, Run task, Plan's draft,
+/// Develop, From an idea) have a + button beside their text box, named and reached by keyboard,
+/// whose menu (arrow keys move, Enter picks, Escape closes it back on the button) attaches an
+/// image, a document (also by drop and paste, and from Microsoft 365 when Work IQ is signed in;
+/// a Proofkin plan's .plan file as text, #2332),
+/// a knowledge topic or a link. Each shows by name with Remove; a file of another kind, over
+/// 10 MB or a sixth document is refused before anything is sent, naming it; the agent's refusal
+/// of a link shows in its words. Run task and Develop send them as `attachments`, Run plan takes
+/// images only, a sent message shows them by name, and a plan draft shows the drafter's offers
+/// to save one as a knowledge topic, saved or declined (tests/message_attachments.test.cjs, run
+/// in node).
+#[test]
+fn message_boxes_attach_documents_topics_and_links_from_a_keyboard_menu() {
+    let cases =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/message_attachments.test.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to run the message attachment tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}

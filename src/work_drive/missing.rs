@@ -259,7 +259,7 @@ pub(crate) mod tests {
         assert_eq!((cargo_only.letter, cargo_only.profile.as_str()), ('W', "p"));
         for (missing, node) in [(cargo_only, false), (with_node, true)] {
             let explained = crate::llm::policy::tools::TOOLS.map(|t| missing.explains(t.name));
-            assert_eq!(explained, [false, node, false, true, false, false]);
+            assert_eq!(explained, [false, node, false, false, true, false, false]);
         }
         let home = tempfile::tempdir().unwrap();
         let profile = profile_in(home.path(), "p", None);
