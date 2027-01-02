@@ -1377,10 +1377,14 @@ fn with_temp_for(folder: &Path, asked: &Value) -> Option<Value> {
 /// in `folder`.
 fn patch_with_temp_for(folder: &Path, patch: &str) -> Option<Value> {
     let named = patch_paths(patch).ok()?;
-    let named: Vec<&str> = named.iter().map(|path| unquoted_target(path)).collect();
+    let named: Vec<&str> = named.iter().map(|path| unwrapped_target(path)).collect();
     let instead = named
         .iter()
-        .map(|path| shell_places::path_with_temp_for(folder, path))
+        .map(|path| {
+            // [`Workspace::check_patch`] also reads it without any quote at its ends.
+            shell_places::path_with_temp_for(folder, unquoted_target(path))?;
+            shell_places::path_with_temp_for(folder, path)
+        })
         .collect::<Option<Vec<_>>>()?;
     let headers = instead
         .iter()
@@ -1391,6 +1395,19 @@ fn patch_with_temp_for(folder: &Path, patch: &str) -> Option<Value> {
 /// The path `path` of a patch's header without quotes around it.
 fn unquoted_target(path: &str) -> &str {
     path.trim_matches(|c: char| matches!(c, '"' | '\'' | '`') || c.is_whitespace())
+}
+
+/// The path `path` of a patch's header without the pairs of quotes around it: a quote at one end
+/// only is part of the file's name.
+fn unwrapped_target(mut path: &str) -> &str {
+    let inner = |path| {
+        let mut quotes = ['"', '\'', '`'].into_iter();
+        quotes.find_map(|quote| str::strip_suffix(str::strip_prefix(path, quote)?, quote))
+    };
+    while let Some(text) = inner(path) {
+        path = text;
+    }
+    path
 }
 
 /// A task's workspace, canonicalized once so symlinks and `..` can't escape it.
@@ -1935,7 +1952,7 @@ impl Workspace {
             let names = |word: &str| self.is_program(word) || self.in_outputs(word);
             let is_path = match (plain && !doubled, literal) {
                 (true, _) => names(word),
-                (false, true) => unquoted(word).is_some_and(|word| self.is_program(&word)),
+                (false, true) => unquoted(word).is_some_and(|word| names(&word)),
                 (false, false) => false,
             };
             if alone && is_path {
@@ -4322,6 +4339,21 @@ pub(crate) mod tests {
         assert_eq!(command(&own), None);
         let why = command(&other).unwrap_or_default();
         assert!(why.contains("may contain credentials"), "{why}");
+        // Also where PowerShell reads two apostrophes in single quotes as the one in the path.
+        if cfg!(windows) {
+            let home = machine.path().join("Zoe O'Brien");
+            let all = home.join(PRIVATE_OUTPUTS).join("desk");
+            let (own, other) = (all.join("outputs-1"), all.join("outputs-2"));
+            write_files(&own, &["saved.txt"]);
+            write_files(&other, &["saved.txt"]);
+            let session = ws(review.path()).with_outputs(&own);
+            let refused = |folder: &Path| {
+                let saved = folder.join("saved.txt").display().to_string();
+                session.check_command(&format!("Get-Content '{}'", saved.replace('\'', "''")))
+            };
+            assert_eq!(refused(&own), None);
+            assert!(refused(&other).is_some());
+        }
         // The other files of a workspace that holds them stay its own.
         std::fs::write(home.join("notes.txt"), "its own").unwrap();
         assert_eq!(read(&ws(&home), &home.join("notes.txt")), None);

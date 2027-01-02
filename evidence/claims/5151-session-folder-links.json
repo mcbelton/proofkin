@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "SESSION-FOLDER-LINKS-5151",
+      "area": "security",
+      "claim": "A Copilot session's folder that is itself a link counts as another folder, also where that folder isn't there or its name differs only by case, and so does what a link to nothing in the folder names: a command, a read and a write of it stay refused with the reason they had, not with the one for the session's own folder (issue #5151).",
+      "tests": [
+        "lib::llm::copilot::permissions::a_session_folder_that_is_a_link_is_another_folder"
+      ]
+    }
+  ]
+}

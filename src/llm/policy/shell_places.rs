@@ -151,13 +151,28 @@ fn path_of(folder: &Path) -> Option<String> {
     Some(format!("{case}{root}{}", names.join(between)))
 }
 
-/// The real path of `folder`, a session's own, unless it is a link to another folder.
+/// The real path of `folder`, a session's own, unless it is a link, also one that leads nowhere.
 fn unlinked(folder: &Path) -> Option<PathBuf> {
-    let above = folder.parent()?;
-    let real = resolve(above, folder)?;
-    let same = real.parent() == resolve(above, above).as_deref()
-        && real.file_name()?.eq_ignore_ascii_case(folder.file_name()?);
-    same.then_some(real)
+    if folder.is_symlink() {
+        return None;
+    }
+    resolve(folder.parent()?, folder)
+}
+
+/// Whether `path`, names from the folder `from`, leads to a place in `own`, a real folder, or to
+/// one that isn't there yet. [`step`] follows its links, so that none contacts another machine. One
+/// that leads nowhere doesn't stay: what it names may be made later.
+fn stays_in(own: &Path, from: &Path, path: &str) -> bool {
+    let (mut at, mut links) = (plain(from), 0);
+    for name in path.split(slash).filter(|name| !["", "."].contains(name)) {
+        match step(&at, name, &mut links) {
+            Ok(Some(next)) => at = next,
+            Ok(None) if at.join(name).is_symlink() => return false,
+            Ok(None) => break,
+            Err(_) => return false,
+        }
+    }
+    resolve(own, &at).is_some_and(|real| real.starts_with(own))
 }
 
 /// Whether a command that names `folder`, a session's own, may get out of it by a link: if it is
@@ -177,17 +192,18 @@ pub(super) fn links_out(folder: &Path) -> bool {
         };
         for entry in entries {
             seen += 1;
-            let Ok((path, kind)) = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)))
+            let Ok((name, kind)) =
+                entry.and_then(|entry| Ok((entry.file_name(), entry.file_type()?)))
             else {
                 return true;
             };
-            let out = kind.is_symlink()
-                && !std::fs::canonicalize(&path).is_ok_and(|real| real.starts_with(&own));
+            let stays = |name: &str| stays_in(&own, &folder, name);
+            let out = kind.is_symlink() && !name.to_str().is_some_and(stays);
             if out || seen > MOST_NAMES {
                 return true;
             }
             if kind.is_dir() {
-                folders.push(path);
+                folders.push(folder.join(name));
             }
         }
     }
@@ -211,9 +227,8 @@ pub(super) fn path_with_temp_for(folder: &Path, path: &str) -> Option<String> {
     if rest.split(slash).any(|name| name.trim() == "..") {
         return None;
     }
-    let real = resolve(folder, &folder.join(rest.trim_start_matches(slash)))?;
-    real.starts_with(unlinked(folder)?)
-        .then(|| format!("{given}{TEMP_DIR}{rest}"))
+    let own = unlinked(folder)?;
+    stays_in(&own, &own, rest).then(|| format!("{given}{TEMP_DIR}{rest}"))
 }
 
 /// The shell command `text` with [`TEMP_DIR`] in place of each path of `folder`, an absolute one,
@@ -263,7 +278,8 @@ static ANY_VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
 /// reads any variable as one that may hold the folder. Like that, only for what a refusal says.
 pub(super) fn may_leave_temp(text: &str) -> bool {
     let named = named_folders(text);
-    COMPUTES.is_match(&without_names(text, &named))
+    substitutes(text)
+        || COMPUTES.is_match(&without_names(text, &named))
         || named.iter().any(|folder| {
             let joined = folder.variable
                 && folder
@@ -275,35 +291,46 @@ pub(super) fn may_leave_temp(text: &str) -> bool {
         })
 }
 
+/// Whether the command `text` may change a variable's value as it reads it, as a POSIX shell does:
+/// `${d/own/other}`, `${d%/*}`, `${!d}`.
+fn substitutes(text: &str) -> bool {
+    text.split("${").skip(1).any(|rest| {
+        let name = rest.split('}').next().unwrap_or_default();
+        let name = name.strip_prefix("env:").unwrap_or(name);
+        !name.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 /// Reads a command on to each of its words in turn, for the quotes around them.
 struct Quotes<'a> {
     text: &'a str,
     at: usize,
-    /// The quotes and parentheses still open, the innermost last: `"$(` runs a command in a text.
-    open: Vec<char>,
+    /// The quotes and parentheses still open, each with where it is, the innermost last: `"$(` runs
+    /// a command in a text.
+    open: Vec<(char, usize)>,
 }
 
 impl Quotes<'_> {
     /// What is open at `to`, which is no earlier than the last one.
-    fn open_at(&mut self, to: usize) -> Vec<char> {
+    fn open_at(&mut self, to: usize) -> Vec<(char, usize)> {
         let escape = if cfg!(windows) { '`' } else { '\\' };
         while self.at < to {
             let rest = &self.text[self.at..];
             let mut chars = rest.chars();
             let Some(c) = chars.next() else { break };
             let mut read = c.len_utf8();
-            match (self.open.last(), c) {
+            match (self.open.last().map(|open| open.0), c) {
                 (Some('\''), '\'') | (Some('"'), '"') => {
                     self.open.pop();
                 }
                 (Some('\''), _) => {}
                 _ if c == escape => read += chars.next().map_or(0, char::len_utf8),
                 (Some('"'), '$') if rest.starts_with("$(") => {
-                    self.open.push('(');
+                    self.open.push(('(', self.at + 1));
                     read += 1;
                 }
                 (Some('"'), _) => {}
-                (_, '\'' | '"' | '(') => self.open.push(c),
+                (_, '\'' | '"' | '(') => self.open.push((c, self.at)),
                 (_, ')') => {
                     self.open.pop();
                 }
@@ -325,16 +352,22 @@ struct Named<'a> {
     rest: &'a str,
     variable: bool,
     /// What [`Quotes`] has open there.
-    open: Vec<char>,
+    open: Vec<(char, usize)>,
 }
 
 fn is_quote(c: char) -> bool {
     matches!(c, '\'' | '"')
 }
 
+/// What ends a word that has no quotes. A comma does in PowerShell only, which makes a list of it:
+/// in a POSIX shell it is part of the name.
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || ";|&<>".contains(c) || (cfg!(windows) && c == ',')
+}
+
 /// What ends a name that has no quotes.
 fn delimits(c: char) -> bool {
-    c.is_whitespace() || "'\"`;,|&<>(){}".contains(c)
+    ends_word(c) || "'\"`(){}".contains(c)
 }
 
 /// Each folder that the command `text` may name, in turn.
@@ -374,13 +407,18 @@ fn without_names(text: &str, named: &[Named<'_>]) -> String {
         let at = text.len() - folder.rest.len();
         let before = folder.before.trim_end_matches(is_quote);
         let before = before.trim_end_matches([' ', '\t']);
-        let runs =
-            before.is_empty() || before.ends_with([';', '|', '&', '(', '{', '\r', '\n', '`']);
+        // PowerShell runs what is in quotes only after a `&`: else it is a text, as in `('x')`.
+        let runs = if cfg!(windows) && folder.before.ends_with(is_quote) {
+            before.ends_with('&')
+        } else {
+            before.is_empty() || before.ends_with([';', '|', '&', '(', '{', '\r', '\n', '`'])
+        };
         if at < from || runs || !folder.rest.starts_with(slash) {
             continue;
         }
         // A quote that opens right before the folder holds one path, blanks and all.
-        let quote = folder.open.last().copied().filter(|&c| is_quote(c));
+        let quote = folder.open.last().map(|open| open.0);
+        let quote = quote.filter(|&c| is_quote(c));
         let whole = quote.filter(|&c| folder.before.ends_with(c));
         let ends = |c: char| matches!(c, '$' | '`') || whole.map_or(delimits(c), |it| it == c);
         kept += &text[from..at];
@@ -393,7 +431,7 @@ impl Named<'_> {
     /// Whether what follows the folder is only names in it up to the end of the word: no variable,
     /// no text put after it, in quotes or not, and no name that may be `.` or `..`.
     fn ends_plainly(&self) -> bool {
-        let quoted = |open: &[char]| open.last().is_some_and(|&c| is_quote(c));
+        let quoted = |open: &[(char, usize)]| open.last().is_some_and(|open| is_quote(open.0));
         let (names, after) = self
             .rest
             .split_at(self.rest.find(delimits).unwrap_or(self.rest.len()));
@@ -409,9 +447,7 @@ impl Named<'_> {
                     .strip_prefix('.')
                     .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
         };
-        let ends = |text: &str| {
-            text.is_empty() || text.starts_with(|c: char| c.is_whitespace() || ";,|&<>".contains(c))
-        };
+        let ends = |text: &str| text.is_empty() || text.starts_with(ends_word);
         if names.contains(['$', '%']) || names.split(slash).any(steps) {
             return false;
         }
@@ -420,37 +456,47 @@ impl Named<'_> {
             return ends(after) || property(after);
         }
         // In quotes, or after other text in its word (`--in=$d.bak`), a `.` is more of the name.
-        let word = self.before.rsplit(delimits).next().unwrap_or_default();
-        let starts = word.is_empty() || word.starts_with(['$', '[', '!']);
-        if !(names.is_empty() || (property(names) && starts && !quoted(&self.open))) {
+        let starts = |before: &str| {
+            let word = before.rsplit(delimits).next().unwrap_or_default();
+            (word.is_empty() || word.starts_with(['$', '[', '!']))
+                && !before.ends_with(|c: char| c.is_alphanumeric() || "_-.)}'\"".contains(c))
+        };
+        if !(names.is_empty() || (property(names) && starts(self.before) && !quoted(&self.open))) {
             return false;
         }
-        let mut open = self.open.clone();
+        let (mut open, mut closed) = (self.open.clone(), None);
         // A word with quotes of its own in a command that is in quotes: `bash -c "ls '$d'"`.
         let own = self.before.chars().next_back().filter(|&c| is_quote(c));
         let inner = own
-            .filter(|c| quoted(&open) && open.last() != Some(c))
+            .filter(|&c| quoted(&open) && open.last().is_some_and(|open| open.0 != c))
             .and_then(|c| after.strip_prefix(c));
         let mut after = inner.unwrap_or(after);
         while let Some(c) = after.chars().next() {
             match open.last() {
-                Some(&quote) if is_quote(quote) => {
+                Some(&(quote, _)) if is_quote(quote) => {
                     if c != quote {
                         break;
                     }
-                    open.pop();
+                    closed = open.pop();
                 }
-                _ if c == ')' => {
-                    open.pop();
-                }
-                _ if c == '}' => {}
+                _ if c == ')' => closed = open.pop(),
+                // In a POSIX shell, one right after a name is part of it.
+                _ if c == '}' && cfg!(windows) => {}
                 _ => break,
             }
             after = &after[1..];
         }
         // A blank or a `;` in quotes is part of the name: `"$d notes.txt"`.
         let free = !quoted(&open);
-        after.is_empty() || (ends(after) && (free || inner.is_some())) || (property(after) && free)
+        // `--in=$($d).bak` and `--in="$d".bak` go on with the word; `($d)` starts one of its own.
+        let value = closed.is_none_or(|(c, at)| {
+            let before = &self.before[..at];
+            let text = before.strip_suffix('$');
+            (c == '(' && text.is_none()) || starts(text.unwrap_or(before))
+        });
+        after.is_empty()
+            || (ends(after) && (free || inner.is_some()))
+            || (property(after) && free && value)
     }
 }
 

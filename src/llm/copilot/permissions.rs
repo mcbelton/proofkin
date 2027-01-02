@@ -1191,6 +1191,10 @@ mod tests {
                 commands.push(format!(
                     "if (Test-Path '{own}') {{ ls \"{own}{slash}files\" }}"
                 ));
+                commands.push(format!(
+                    "Get-Content ('{own}{slash}files{slash}dirname.txt')"
+                ));
+                commands.push(format!("$d='{own}'; $n=$($d).Length; ls $d"));
             }
             for command in commands {
                 let named = [own.as_str()];
@@ -1226,6 +1230,13 @@ mod tests {
                 format!("$d='{own}'; Get-Content \"$d.bak{slash}plan.md\""),
                 format!("$d='{own}'; Get-Content \"$($d).bak{slash}plan.md\""),
                 format!("$d='{own}'; tool --in=$d.bak{slash}plan.md"),
+                format!("$d='{own}'; tool --in=$($d).bak{slash}plan.md"),
+                format!("$d='{own}'; tool --in=$(($d)).bak{slash}plan.md"),
+                format!("$d='{own}'; tool --in=\"$d\".bak{slash}plan.md"),
+                format!("$d='{own}'; $x=''; tool $x$($d).bak{slash}plan.md"),
+                format!("d='{own}'; ls \"${{d/own/other}}\""),
+                format!("ls ({own}{slash}dirname '{own}')"),
+                format!("ls (& '{own}{slash}dirname' '{own}')"),
                 format!("d='{own}'; cat \"$d.Name{slash}plan.md\""),
                 format!("$d='{own}'; Get-Content \"$d notes.txt\""),
                 format!("$d='{own}'; Get-Content \"$($d) notes.txt\""),
@@ -1244,6 +1255,10 @@ mod tests {
             if !cfg!(windows) {
                 commands.push(format!("cat {own}\\ notes.txt"));
                 commands.push(format!("cat {own}\\plan.md"));
+                commands.push(format!("cat {own},notes.txt"));
+                commands.push(format!("cat '{own}',notes.txt"));
+                commands.push(format!("d='{own}'; cat $d,notes.txt"));
+                commands.push(format!("cat {own}}}"));
             }
             for rel in [
                 "copilot/session-state/other/plan.md",
@@ -1312,6 +1327,50 @@ mod tests {
         }
     }
 
+    /// #5151: a session's folder that is a link is another folder, also where that one isn't there
+    /// or has its name but for the case, and so is what a link to nothing in the folder names: a
+    /// command and the file tools keep the reason they had.
+    #[tokio::test]
+    async fn a_session_folder_that_is_a_link_is_another_folder() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = Machine::new();
+        let slash = std::path::MAIN_SEPARATOR_STR;
+        let path = |rel: &str| machine.path(&format!("copilot/session-state/{rel}"), slash);
+        let link = |target: &str, at: &str| {
+            link_dir(Path::new(&path(target)), Path::new(&path(at)));
+        };
+        std::fs::create_dir(path("gone")).unwrap();
+        link("other", "linked");
+        link("gone", "dangling");
+        link("gone", "own-2/out");
+        std::fs::remove_dir(path("gone")).unwrap();
+        let mut named = vec![
+            ("linked", "linked/plan.md"),
+            ("dangling", "dangling/plan.md"),
+            ("own-2", "own-2/out"),
+            ("own-2", "own-2/out/plan.md"),
+        ];
+        // Names that differ by case alone are two there, and `link_dir` links to a file too.
+        if cfg!(target_os = "linux") {
+            std::fs::create_dir(path("CASE")).unwrap();
+            link("CASE", "case");
+            link("other/new.txt", "own/new.txt");
+            named.extend([("case", "case/plan.md"), ("own", "own/new.txt")]);
+        }
+        for (id, rel) in named {
+            let path = path(rel);
+            for (kind, req) in [
+                (Read, json!({ "kind": "read", "path": path })),
+                (Write, json!({ "kind": "write", "fileName": path })),
+                (Shell, machine.shell(&format!("cat '{path}'"), &[])),
+            ] {
+                let told = machine.told(id, &req).await;
+                assert_eq!(told, machine.said_before(kind, &req), "{req}");
+                assert_ne!(told, OWN_SESSION, "{req}");
+            }
+        }
+    }
+
     /// #5151: the file tools reach no more than before: the session's own folder is refused with
     /// its reason, and everything else of the profile with the reason it had, also where a link
     /// in the session's folder leads there.
@@ -1347,6 +1406,7 @@ mod tests {
             ("copilot/session-state/other/plan.md", false),
             ("copilot/session-state/own-2/plan.md", false),
             ("copilot/session-state/own notes.txt", false),
+            ("copilot/session-state/own'", false),
             ("copilot/session-state/own, notes/plan.md", false),
             ("token.json", false),
         ]
@@ -1370,6 +1430,8 @@ mod tests {
             let expected = if own { OWN_SESSION } else { &before };
             assert_eq!(patched(&path).await, expected, "{path}");
         }
+        let quoted = format!("'{}'", own.join("plan.md").display());
+        assert_eq!(patched(&quoted).await, OWN_SESSION);
     }
 
     /// #4360: a frozen session whose run was dropped may wake up while the next attempt works

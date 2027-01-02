@@ -335,7 +335,7 @@ is used only if it is the same program, not a link to one in another folder.
   in a user's folders shows as `MISS`, or as replaced by Proofkin's copy, never as OK.
 - **When there is none** (no download yet, or it failed), or the chosen one hangs, doesn't start or
   is gone, the model is told once, at the start:
-  *Python can't run in your shell here; use Node.js*.
+  *Python can't run in your shell here; use PowerShell 7*.
 
 **Licenses.** CPython is under the [Python Software Foundation License Version
 2](https://docs.python.org/3/license.html#psf-license). The standalone distribution bundles other

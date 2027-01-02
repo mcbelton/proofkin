@@ -153,7 +153,7 @@ beside it ([#4895](https://github.com/mcbelton/proofkin/issues/4895),
 [#4894](https://github.com/mcbelton/proofkin/issues/4894)). Both `python` and `python3` work in
 it, with the standard library only ([which Python that is, how it is checked and its
 license](install.md#python)). When no Python can run, the model is told once, at the start:
-*Python can't run in your shell here; use Node.js*. What the sandbox may read and run of these
+*Python can't run in your shell here; use PowerShell 7*. What the sandbox may read and run of these
 tools is in the [security model](security-model.md#the-shell-sandbox-full).
 
 ## What the plan check holds

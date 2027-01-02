@@ -174,8 +174,8 @@ const POWERSHELL_NOTE: &str = "Your shell is PowerShell 7 (`pwsh`), not Windows 
 `&&` and `||` work.";
 
 /// What it is told too where no Python starts in its shell (#4894), once: it would look for one
-/// that does, command after command.
-const NO_PYTHON_NOTE: &str = "Python can't run in your shell here; use Node.js";
+/// that does, command after command. It names no Node.js, which may be missing too.
+const NO_PYTHON_NOTE: &str = "Python can't run in your shell here; use PowerShell 7";
 
 /// The instructions a task's model gets: its prompt, with [`TEMP_FOLDER_NOTE`] first when its
 /// shell commands get the temp folder (`shell_gets_temp`), [`POWERSHELL_NOTE`] on `windows`, with
@@ -2500,9 +2500,10 @@ mod tests {
     /// Issue #4894.
     #[test]
     fn a_task_whose_windows_shell_has_no_python_is_told_so_once_and_no_other_is() {
-        let says = "Python can't run in your shell here; use Node.js";
+        let says = "Python can't run in your shell here; use PowerShell 7";
         let told = |shell, windows, python| {
             let told = task_instructions("Fix the build.", shell, windows, python, true);
+            assert!(!told.contains("Node.js"), "it may be missing too: {told}");
             told.matches(says).count()
         };
         assert_eq!(told(true, true, false), 1);
