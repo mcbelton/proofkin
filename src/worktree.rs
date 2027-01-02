@@ -378,9 +378,10 @@ fn another_worktree_went(
     // Other lines, such as warnings, may come before the error. Its path may have newlines, which
     // git prints as they are, and on Unix backslashes, which don't separate folders there.
     let said = format!("\n{}", String::from_utf8_lossy(&out.stderr));
-    let Some((file, _)) = said
+    let Some(file) = said
+        .trim_end()
         .split_once("\nfatal: failed to read '")
-        .and_then(|(_, rest)| rest.split_once("': No such file or directory"))
+        .and_then(|(_, rest)| rest.strip_suffix("': No such file or directory"))
     else {
         return false;
     };
@@ -392,9 +393,13 @@ fn another_worktree_went(
 /// The name of the folder under the repository's `worktrees` with the metadata of the worktree
 /// `dir` is in: None in the repository's main one.
 fn own_metadata(dir: &Path) -> Option<String> {
+    // The ancestors of a relative path, such as `.`, stop at the current folder.
+    let dir = dir.canonicalize().ok()?;
     let mut markers = dir.ancestors().map(|dir| dir.join(".git"));
     let gitfile = fs::read_to_string(markers.find(|marker| marker.exists())?).ok()?;
-    let git_dir = Path::new(gitfile.trim_end().strip_prefix("gitdir: ")?);
+    // As git does, only the line's end is left out: on Unix the name may end with a space.
+    let line = gitfile.trim_end_matches(['\r', '\n']);
+    let git_dir = Path::new(line.strip_prefix("gitdir: ")?);
     if git_dir.parent()?.file_name()? != "worktrees" {
         return None;
     }
@@ -4347,7 +4352,9 @@ pub(crate) mod tests {
         let denied = went.replace("No such file or directory", "Permission denied");
         // A backslash separates folders only on Windows; elsewhere it may be in a name.
         let (separates, in_name) = if cfg!(windows) { (2, 1) } else { (1, 2) };
+        let in_path = "/tmp/app': No such file or directory/.git/worktrees/2/locked";
         let mut cases = vec![
+            (list, cant_read(in_path), 2),
             (list, went.clone(), 2),
             (list, format!("warning: other\n{went}"), 2),
             (list, went.replace('/', "\\"), separates),
@@ -4423,6 +4430,67 @@ pub(crate) mod tests {
             assert_eq!(ran.get(), 1, "blocking: {blocking}");
             let expected = format!("git worktree failed: {}", said.trim());
             assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    /// The test runs itself again in the worktree's subfolder, as the current folder is the
+    /// whole process's.
+    #[tokio::test]
+    async fn a_listing_in_the_current_folder_knows_the_worktree_around_it() {
+        const INSIDE: &str = "PROOFKIN_TEST_LISTING_INSIDE";
+        const NAME: &str =
+            "worktree::tests::a_listing_in_the_current_folder_knows_the_worktree_around_it";
+        if std::env::var_os(INSIDE).is_some() {
+            let here = Path::new(".");
+            let args = ["worktree", "list", "--porcelain"];
+            let said = cant_read("C:/app/.git/worktrees/7/locked");
+            for blocking in [false, true] {
+                let own = said.clone();
+                let ran = stand_in_for_worktree(move |_| Some(own.clone()));
+                let error = match blocking {
+                    true => git_blocking(here, here, &args),
+                    false => git(here, here, &args).await,
+                }
+                .unwrap_err();
+                assert_eq!(ran.get(), 1, "blocking: {blocking}");
+                let expected = format!("git worktree failed: {}", said.trim());
+                assert_eq!(error.to_string(), expected);
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let own = "gitdir: C:/app/.git/worktrees/7\n";
+        fs::write(dir.path().join(".git"), own).unwrap();
+        let inside = dir.path().join("crate");
+        fs::create_dir(&inside).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(INSIDE, "1")
+            .current_dir(&inside)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{}{stdout}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_tells_a_worktree_whose_name_ends_with_a_space_from_one_without() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = ["worktree", "list", "--porcelain"];
+        for end in ["\n", "\r\n", ""] {
+            let own = format!("gitdir: C:/app/.git/worktrees/worker {end}");
+            fs::write(dir.path().join(".git"), own).unwrap();
+            for (gone, runs) in [("worker", 2), ("worker ", 1)] {
+                let said = cant_read(&format!("C:/app/.git/worktrees/{gone}/locked"));
+                let mut answers = vec!["fatal: other".to_owned(), said];
+                let ran = stand_in_for_worktree(move |_| answers.pop());
+                git(dir.path(), dir.path(), &args).await.unwrap_err();
+                assert_eq!(ran.get(), runs, "{gone:?} {end:?}");
+            }
         }
     }
 
