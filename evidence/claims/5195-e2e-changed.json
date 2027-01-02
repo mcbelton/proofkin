@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "E2E-CHANGED-RUNNER",
+      "area": "checks",
+      "claim": "scripts/e2e-changed.mjs, run in Git worktrees with stand-ins for npm, Cargo and Playwright, runs the browser specs a change adds or edits since it left origin/main, and at most six more that its table names for changed ui/ files, each once and never a deleted one; E2E_ONLY runs exactly the spec it names and is refused when it names none. With no spec it passes without installing or building. It installs the packages when the lockfile changed or the last install didn't finish, and Chromium only when it doesn't start, and builds the test agent in the worktree's own target folder. A network, proxy or tool that fails ends it with status 75 as the machine's failure, without a proxy's password in that message; an agent that doesn't compile ends it with Cargo's status, and specs that fail with Playwright's. The JSON report goes where the worker asks. Playwright gets one browser worker for each four processors and what setup but the build leaves of ten minutes, and what hangs is stopped. The committed lockfile names e2e/package.json's dependencies with a version and checksum each, and ux.yml's three installs are npm ci --ignore-scripts; that npm's registry serves those checksums isn't claimed.",
+      "tests": [
+        "ui::the_e2e_check_runs_a_changes_browser_specs_and_sets_up_only_what_is_missing"
+      ]
+    },
+    {
+      "id": "E2E-CHANGED-SLOT",
+      "area": "checks",
+      "claim": "A check that runs e2e-changed.mjs waits for a check slot even when its last five runs were quick, as runs with no browser spec are (#5195).",
+      "tests": [
+        "lib::check_slots::the_check_of_a_changes_browser_tests_takes_a_slot_however_quick_its_last_runs"
+      ]
+    }
+  ]
+}

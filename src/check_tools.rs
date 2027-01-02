@@ -1165,7 +1165,7 @@ pub(crate) fn told(check: ToolCheck) -> ShareTool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Writes a fake program in `dir` for each of `tools` that says its text whatever it is
@@ -1193,7 +1193,7 @@ mod tests {
     }
 
     /// A folder to use as PATH, with fake `tools`.
-    fn fake_path(tools: &[(&str, &str)]) -> tempfile::TempDir {
+    pub(crate) fn fake_path(tools: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         write_fakes(dir.path(), tools);
         dir

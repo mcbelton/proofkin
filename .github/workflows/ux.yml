@@ -135,7 +135,7 @@ jobs:
       - name: Install Playwright and Chromium
         working-directory: e2e
         run: |
-          npm install --no-audit --no-fund
+          npm ci --ignore-scripts
           npx playwright install --with-deps chromium
       # This shard's share of the tests, as a blob report (blob-report/) with their screenshots
       # and traces: the ux job merges the shards' into the config's reports.
@@ -240,7 +240,7 @@ jobs:
       # Playwright alone, to merge the reports: no browser and no test agent.
       - name: Install Playwright
         working-directory: e2e
-        run: npm install --no-audit --no-fund
+        run: npm ci --ignore-scripts
       - name: Download the shards' blob reports
         uses: actions/download-artifact@v8
         with:
@@ -494,7 +494,7 @@ jobs:
       - name: Install Playwright and Chromium
         working-directory: e2e
         run: |
-          npm install --no-audit --no-fund
+          npm ci --ignore-scripts
           npx playwright install --with-deps chromium
       # The check alone (its project perf, not the check's own tests): writes
       # e2e/perf-report/results.json and summary.md, and adds summary.md's tables to the job's
