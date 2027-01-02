@@ -470,6 +470,7 @@ function reviewThreads(slug, number) {
           nodes: [
             {
               databaseId: comment.id, body: comment.body, author: { login: "octo" },
+              diffHunk: `@@ -0,0 +1,${comment.line} @@\n+line ${comment.line} of ${comment.path}`,
               pullRequestReview: { databaseId: Number(id) },
             },
             ...replies.map((reply) => ({

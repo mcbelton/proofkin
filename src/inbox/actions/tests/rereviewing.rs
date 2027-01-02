@@ -224,8 +224,11 @@ async fn a_new_heads_review_resolves_the_threads_it_fixed_and_answers_those_that
     assert_eq!(plans.len(), 2);
     for part in [
         format!("at its head {}", &moved(12)[..12]),
-        "E1, on src/cache.rs line 2: cache() keeps every entry: cap it at 100.".to_owned(),
-        "ben replied: Capped it at 100.".to_owned(),
+        // What it said, then the reply, then the code (#5216).
+        "  E1, on src/cache.rs line 2: cache() keeps every entry: cap it at 100.\n\n  \
+         ben replied: Capped it at 100.\n\n  On this code, which ends at the commented line:\n  \
+         @@ -0,0 +1,2 @@\n  +line 2 of src/cache.rs\n"
+            .to_owned(),
         "E2, on src/cache.rs line 3: hit() never expires an entry: give it a time to live."
             .to_owned(),
     ] {

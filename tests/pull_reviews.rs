@@ -458,7 +458,7 @@ impl Executor for Reviewer {
                 assert_eq!(thread["path"], "README.md");
             }
             assert_eq!(thread["line"], 1);
-            assert_eq!(thread["comments"][0]["diffHunk"], "@@ -1 +1 @@");
+            assert_eq!(thread["code"], "@@ -1 +1 @@");
             let decision = match id {
                 "policy" => {
                     fs::write(ctx.workspace.join(POLICY_FILE), "not allowed\n")?;
@@ -31468,6 +31468,51 @@ fn an_incomplete_fix_gets_a_reply_that_the_next_round_answers() {
             assert_eq!(asked[1].0.as_ref(), Some(&asked[0].1));
             assert_eq!(asked[2], (Some(asked[1].1.clone()), plan.f.head()));
             plan.ada_resolved_it("writer");
+            plan.end().await;
+        },
+    );
+}
+
+/// Issue #5216: when ada can't tell whether the fix is right, nothing happens in her thread: it
+/// stays open as the round answered it, no round follows, she isn't asked about that head again,
+/// and the card says that the fix wasn't checked, and why.
+#[test]
+fn a_fix_the_reviewer_couldnt_check_stays_open_and_the_card_says_so() {
+    with_fake_gh(
+        "a_fix_the_reviewer_couldnt_check_stays_open_and_the_card_says_so",
+        async |gh| {
+            let unsure = json!({"event": "comment", "body": "Looked at the fix.", "findings": [],
+                "fixes": [{"thread": 1, "fixed": null, "missing": "The code isn't shown."}]});
+            let mut plan = FixPlan::start(gh, "writer", vec![asks_for_changes(), unsure]).await;
+            plan.reviewed(0).await;
+            plan.show_findings();
+            let checked = || {
+                plan.line()
+                    .filter(|line| line.round == 1 && line.error.is_some())
+            };
+            wait_for("the card to say how ada's check ended", || {
+                checked().is_some() || plan.run.task.is_finished()
+            })
+            .await;
+            let line = checked().expect("the step ended without ada's check");
+            assert_eq!(line.state, PeerReviewState::Commented);
+            assert!(line.url.is_some(), "{line:?}");
+            assert_eq!(
+                line.error.as_deref(),
+                Some("the fix at README.md:1 wasn't checked: The code isn't shown.")
+            );
+
+            plan.f.wait_polls(3).await;
+            let fixes = plan.replies("ReplyToReviewThread");
+            assert_eq!(fixes.len(), 1, "no new round: {fixes:?}");
+            for op in [
+                "ReviewerReplyToReviewThread",
+                "ReviewerResolveReviewThread",
+                "ResolveReviewThread",
+            ] {
+                assert_eq!(plan.f.calls(op), Vec::<Value>::new(), "{op}");
+            }
+            assert_eq!(plan.asked_heads().len(), 2);
             plan.end().await;
         },
     );

@@ -23,7 +23,9 @@ use crate::models::{EFFORTS, fit_effort};
 use crate::plan::{Plan, Step, StepState, cut_text};
 use crate::profile::Profile;
 use crate::protocol::DeclinedReview;
-use crate::pulls::reviews::{DeclineAnswer, NoAnswers, ReviewThread, decline_answers};
+use crate::pulls::reviews::{
+    DeclineAnswer, NoAnswers, PromptThread, ReviewThread, decline_answers,
+};
 use crate::signoff_changes::signed_patch;
 use crate::worktree::MAX_PATCH_BYTES;
 
@@ -459,12 +461,18 @@ pub(crate) fn policy_wait(refusal: &WriteRefusal, address: bool, can_grant: bool
     crate::redact::redact(&note).0
 }
 
-#[derive(serde::Serialize)]
 pub(crate) struct Decline<'a> {
-    #[serde(flatten)]
     pub(crate) thread: &'a ReviewThread,
-    #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<String>,
+}
+
+/// A [`Decline`] as the boss's model reads it.
+#[derive(serde::Serialize)]
+struct PromptDecline<'a> {
+    #[serde(flatten)]
+    thread: PromptThread<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<&'a str>,
 }
 
 impl<'a> Decline<'a> {
@@ -643,7 +651,13 @@ fn decline_prompt(
         1_000,
         1,
     );
-    let comments = crate::redact::redact(&serde_json::to_string_pretty(threads)?).0;
+    let threads: Vec<_> = (threads.iter())
+        .map(|decline| PromptDecline {
+            thread: decline.thread.for_prompt(),
+            policy: decline.policy.as_deref(),
+        })
+        .collect();
+    let comments = crate::redact::redact(&serde_json::to_string_pretty(&threads)?).0;
     prompt.push_str("\n\n");
     prompt.push_str(&wrap(&format!("{host} declined review threads"), &comments));
     ensure!(
@@ -1404,6 +1418,40 @@ mod tests {
         );
         let task = "<external_content source=\"plan task\">";
         assert!(at < asked.find(task).unwrap(), "{asked}");
+    }
+
+    /// Issue #5216: the boss's model judges a decline from the concern, then the worker's reply,
+    /// then the end of the code, all inside the envelope, with the policy's refusal if any.
+    #[test]
+    fn a_declined_threads_prompt_has_the_reply_then_the_end_of_the_code() {
+        use crate::pulls::reviews::sample;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kb = crate::knowledge::KnowledgeBase::new(dir.path());
+        let said = [("ada", "It panics."), ("worker", "Declined: it can't.")];
+        let thread = sample::thread(&said, &sample::long_hunk());
+        let declines = [Decline {
+            thread: &thread,
+            policy: Some("a protected file".into()),
+        }];
+        let asked = decline_prompt(&kb, "GitHub", "Fix it", "", "Fix it", &declines).unwrap();
+        let (_, listed) = asked
+            .split_once("<external_content source=\"GitHub declined review threads\">")
+            .unwrap();
+        let (listed, _) = listed.split_once("</external_content>").unwrap();
+        let at = |text: &str| {
+            listed
+                .find(text)
+                .unwrap_or_else(|| panic!("{text}: {listed}"))
+        };
+        assert!(at("It panics.") < at("Declined: it can't."));
+        assert!(at("Declined: it can't.") < at("let value_638 ="));
+        assert!(!listed.contains("let value_637 ="), "{listed}");
+        let listed: serde_json::Value = serde_json::from_str(listed.trim()).unwrap();
+        assert_eq!(listed[0]["id"], "T1");
+        assert_eq!(listed[0]["policy"], "a protected file");
+        let code = listed[0]["code"].as_str().unwrap();
+        assert!(code.ends_with("let value_667 = compute_it(667);"), "{code}");
     }
 
     fn signoff_plan() -> Plan {

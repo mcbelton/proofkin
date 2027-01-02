@@ -110,7 +110,7 @@ pub mod read;
 pub mod task;
 pub mod threads;
 
-use task::{Earlier, Place, Review, Reviewed, Reviewing, Stand, short};
+use task::{Earlier, Place, Review, Reviewed, Reviewing, Stand, StillOpen, short};
 use threads::{Own, Posted};
 
 /// The built-in's name, as a handler made from it names it.
@@ -633,14 +633,18 @@ impl PrReview {
                     "Proofkin couldn't read its threads on {pull}: {why}"
                 ))
             })?;
-        let earlier: Vec<(Earlier, Vec<(String, String)>)> = own
+        let earlier: Vec<StillOpen> = own
             .into_iter()
             .filter(|own| own.open)
             .enumerate()
             .map(|(n, own)| {
                 let id = format!("E{}", n + 1);
                 let thread = own.thread;
-                (Earlier { id, thread }, own.replies)
+                StillOpen {
+                    earlier: Earlier { id, thread },
+                    replies: own.replies,
+                    hunk: own.hunk,
+                }
             })
             .collect();
         let owner = crate::standin::owner_name(about.profile);
@@ -678,7 +682,7 @@ impl PrReview {
             run: started.run,
             key,
             changed: read.changed,
-            earlier: earlier.into_iter().map(|(earlier, _)| earlier).collect(),
+            earlier: earlier.into_iter().map(|open| open.earlier).collect(),
             state: task::State::Running,
             checks_next: None,
         };
