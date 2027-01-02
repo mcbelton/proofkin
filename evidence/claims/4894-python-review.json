@@ -1,0 +1,52 @@
+{
+  "claims": [
+    {
+      "id": "PYTHON-CHECK-EXACT-4894",
+      "area": "sandbox",
+      "claim": "A check of the tools judges the very Python that its shell's sandbox was granted, by its full path, not one found beside it: an install that ends while the shell starts is neither credited nor rejected for another. It is OK only when `python` and `python3` both run that one. One that hangs in two checks in a row while other tools answer comes after the others for an hour, and isn't rejected; where no tool answers, no Python is blamed (issue #4894).",
+      "tests": [
+        "lib::tool_check::a_check_judges_the_very_python_its_shell_was_granted_not_the_one_found_since",
+        "lib::llm::copilot::step_shell::a_shell_names_the_python_its_sandbox_was_granted_and_none_it_wasnt",
+        "lib::tool_check::python_is_ok_only_when_python3_runs_it_too",
+        "lib::tool_check::a_python_that_hangs_twice_gives_way_for_a_while_but_not_to_nothing",
+        "lib::tool_check::a_python_isnt_blamed_when_no_tool_in_its_shell_answers",
+        {"test": "lib::tool_check::the_shell_check_lets_the_very_python_say_its_version_whatever_its_folder_is_named", "os": "windows"}
+      ]
+    },
+    {
+      "id": "PYTHON-NEW-4894",
+      "area": "sandbox",
+      "claim": "A Python installed, or put in another's place, while an agent runs is checked in the sandbox without a restart, and takes the place of one that started there only once it did too. One that fails again after its file changed is news again, so Proofkin brings its copy, and the tools are looked at once for it, not twice, also while the worker waits to remove an older copy. One that gave a check no answer is checked again later. A Copilot CLI that started without a `python3` is replaced once there is one (issue #4894).",
+      "tests": [
+        "lib::agent::tool_reports::another_python_is_checked_in_the_sandbox_without_a_restart",
+        "lib::llm::policy::tools::a_new_python_takes_the_place_of_one_that_started_only_once_it_did_too",
+        "lib::llm::policy::tools::a_python_that_fails_again_after_its_file_changed_is_news_again",
+        "lib::llm::copilot::renewal::a_run_after_the_python3_of_the_same_python_came_gets_another_cli_once",
+        "lib::agent::tool_reports::a_python_that_gave_a_check_no_answer_is_checked_again_later",
+        "lib::workers::tools::a_rejection_during_the_wait_for_an_older_copy_has_the_tools_looked_at_only_once"
+      ]
+    },
+    {
+      "id": "PYTHON3-4894",
+      "area": "sandbox",
+      "claim": "The `python3` of a model's shell runs the chosen Python, whatever its folder is named, with every argument as it is: it is the launcher of that Python's own venv module, or scripts where it has none. A python3.exe beside Python counts only if it is the same program. Where Proofkin's own folder can't be written to, or has a link there, the `python3` is made in the user's folder, and never where a link leads (issue #4894).",
+      "tests": [
+        "lib::llm::policy::tools::python3_is_the_launcher_that_the_pythons_own_venv_module_has",
+        "lib::llm::policy::tools::a_python3_beside_python_counts_only_if_it_is_the_same_program",
+        "lib::llm::policy::tools::python3_is_made_in_the_users_folder_where_it_cant_be_beside_the_program",
+        {"test": "lib::llm::policy::tools::python3_passes_every_argument_on_as_it_is_to_the_real_python", "os": "windows"}
+      ]
+    },
+    {
+      "id": "PYTHON-FILES-4894",
+      "area": "security",
+      "claim": "A python.exe in Program Files that links to another program doesn't count, as the one in the folder it leads to may be another Python, nor does one whose folder has a home folder's credential store at its top. What a brought tool's zip has outside the tool's folder isn't unpacked and counts for no limit on that, but an unsafe name there is refused all the same. A folder in a tar.gz that has content of its own is refused, as that would count for no limit (issue #4894).",
+      "tests": [
+        "lib::llm::policy::tools::a_python_exe_that_links_to_another_program_isnt_the_one_that_said_its_version",
+        "lib::llm::policy::tools::a_python_whose_folder_has_a_credential_store_gives_way_to_the_next",
+        "lib::brought_tools::a_tar_gz_over_a_limit_is_refused",
+        "lib::brought_tools::what_a_zip_has_outside_the_tools_folder_is_skipped_once_its_name_is_checked"
+      ]
+    }
+  ]
+}
