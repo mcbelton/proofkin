@@ -2187,6 +2187,7 @@ pub(crate) async fn run_plan_reporting(
                         review,
                         handing_over.map(|stop| (step.pr.then_some(&ctx.pauses), stop)),
                         &clock,
+                        (!step.pr).then_some(&ctx.pauses),
                     );
                     if let Some(task_id) = rejoined {
                         line.sent(&step.id, task_id, Rank::default());
@@ -3879,7 +3880,11 @@ pub(crate) async fn run_plan_reporting(
                     clock = StepClock::at_member(step.timeout);
                     let progress = clock.clone().reporting(progress);
                     let progress = ctx.retries.clone().hearing(step.id.clone(), progress);
-                    let delegation = delegation.keeping_logs().timing_out(clock.ran_out());
+                    let mut delegation = delegation.keeping_logs().timing_out(clock.ran_out());
+                    // Held before it started there, its peer gives it back (#5226).
+                    if !step.pr {
+                        delegation = delegation.withdrawn_while_held(&ctx.pauses);
+                    }
                     // Moved, a pull request step's peer hands on a round in progress (#1600).
                     let (hand_over, handing_over) = hand_over_channel(step);
                     // Started again there, another step's peer stops it first (#4360).

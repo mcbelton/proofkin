@@ -2999,3 +2999,76 @@ async fn no_peers_request_sets_own_or_a_squad_on_the_running_boss() {
     assert!(said.contains("there is no squad #crew"), "{said}");
     boss.stop().await;
 }
+
+async fn wait_for_chat_listing(events: &mut Lines<BufReader<TcpStream>>, id: &str, offered: bool) {
+    tokio::time::timeout(wait(), async {
+        loop {
+            let line = events.next_line().await.unwrap().expect("stream closed");
+            if let Some(data) = line.strip_prefix("data: ") {
+                let update: Value = serde_json::from_str(data).unwrap();
+                if update["type"] == "peers"
+                    && update["peers"][0]["id"] == id
+                    && update["peers"][0]["private_chat"] == offered
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("an open page learns whether Alice is an eligible recipient");
+}
+
+#[tokio::test]
+async fn cli_peer_removal_updates_private_recipients_and_survives_a_web_allowlist_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let [boss, alice] = chat_pages(home.path(), ["boss", "alice"], None).await;
+    let mut live = boss.events("/api/events").await;
+    connect_chat(&boss, &alice).await;
+    wait_for_chat_listing(&mut live, &alice.id(), true).await;
+
+    let profile = Profile::open_in(home.path(), "boss").unwrap();
+    profile
+        .update_trust(|trust| {
+            assert!(trust.remove("alice"));
+            Ok(())
+        })
+        .unwrap();
+    let state = fresh_state(boss.port, &boss.token, "/api/state").await;
+    assert_eq!(state["peers"][0]["id"], alice.id());
+    assert_eq!(state["peers"][0]["private_chat"], false);
+    wait_for_chat_listing(&mut live, &alice.id(), false).await;
+
+    let new_peer = SecretKey::generate().public();
+    let body = serde_json::json!({"ticket": new_peer.to_string(), "name": "another"});
+    let added = boss.call("POST", "/api/trust", Some(body)).await;
+    assert_eq!(added.status, 200, "{}", added.body);
+    let saved = profile.trust().unwrap();
+    assert!(saved.get(&new_peer).is_some());
+    assert!(
+        saved.get(&alice.agent.id()).is_none(),
+        "do not restore the removed peer"
+    );
+    assert!(
+        boss.agent.trusted().get(&alice.agent.id()).is_some(),
+        "do not reload the live list"
+    );
+    boss.agent.shutdown().await;
+    alice.agent.shutdown().await;
+}
+
+/// Runs one part of the capacity limits' cases (tests/capacity-limits.test.cjs) in node.
+fn capacity_cases(part: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(root.join("tests").join("capacity-limits.test.cjs"))
+        .arg(part)
+        .output()
+        .expect("node must be installed to run the capacity limits tests");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.starts_with("ok: "), "{stdout}");
+}

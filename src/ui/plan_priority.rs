@@ -10,7 +10,7 @@
 //! step waits for room before it moves up one priority. Nothing here stops a step that runs.
 
 use super::*;
-use crate::plan::{Move, Place, Priority, RunOrder};
+use crate::plan::{Move, Place, PlanAction, Priority, RunOrder};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,9 +65,13 @@ pub(super) async fn change_priority_route(
 
 /// Sets plan `plan`'s priority to `to` for `by` (#1839), said in the feed and kept in the audit
 /// log: what to tell its owner, or a 404 for a plan that isn't running here and a 409 for one
-/// whose priority it already is. Its steps that wait for room take their places in line at it;
-/// none that runs stops.
+/// whose priority it already is or that has no step left to wait for room (#5226). Its steps
+/// that wait for room take their places in line at it; none that runs stops.
 fn change_priority(shared: &Shared, plan: u64, to: Priority, by: &str) -> Result<String, ApiError> {
+    let control = plan_control(shared, plan)?;
+    if control.order.priority() != to {
+        plan_controls::allows(shared, plan, &control, PlanAction::Priority)?;
+    }
     let (was, record) = set_priority(shared, plan, to, by)?;
     shared.system("info", record.describe());
     Ok(format!(
@@ -352,7 +356,7 @@ fn show_places(shared: &Shared) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::task;
     use super::*;
     use crate::agent::AgentConfig;
@@ -360,7 +364,7 @@ mod tests {
     use crate::plan::{Order, Plan, RunMoves, RunPauses, Wait};
 
     /// The boss's web UI, its profile in `root`.
-    async fn boss(root: &std::path::Path) -> (Agent, UiServer) {
+    pub(in crate::ui) async fn boss(root: &std::path::Path) -> (Agent, UiServer) {
         let profile = Profile::open_in(root, "boss").unwrap();
         let mut config = AgentConfig::new("boss", profile.identity().unwrap());
         config.network = Network::Local;
@@ -385,7 +389,12 @@ mod tests {
 
     /// Plan `id`, written as `text` and started at `started_ms` (Unix milliseconds), waits here
     /// to start, its steps tasks numbered from `id * 10`: its pauses, its order and the plan.
-    fn plan_here(s: &Shared, id: u64, text: &str, started_ms: u64) -> (RunPauses, RunOrder, Plan) {
+    pub(in crate::ui) fn plan_here(
+        s: &Shared,
+        id: u64,
+        text: &str,
+        started_ms: u64,
+    ) -> (RunPauses, RunOrder, Plan) {
         let plan = Plan::parse(text).unwrap();
         let pauses = RunPauses::new(Default::default());
         let order = RunOrder::new(Some(id), plan.priority(), started_ms, Order::default());
@@ -423,7 +432,7 @@ mod tests {
     }
 
     /// Waits until `done` holds, or fails the test after half a minute.
-    async fn until(what: &str, done: impl Fn() -> bool) {
+    pub(in crate::ui) async fn until(what: &str, done: impl Fn() -> bool) {
         for _ in 0..600 {
             if done() {
                 return;

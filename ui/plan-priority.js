@@ -193,9 +193,13 @@ async function setPlanPriority(planId, value, { said = null } = {}) {
   } finally {
     planPriorityRequests.delete(planId);
     renderTasks();
-    // Back on its Priority, drawn again, unless the focus went elsewhere meanwhile.
-    const active = document.activeElement;
-    if (!said && (focusLost() || !active.isConnected)) document.getElementById(`plan-priority-${planId}`)?.focus();
+    // Back on its Priority, drawn again, or, that gone meanwhile, on its card's heading (#5226),
+    // unless the focus went elsewhere.
+    const menu = document.getElementById(`plan-priority-${planId}`);
+    if (!said && focusGone()) {
+      if (menu) menu.focus();
+      else focusPlanTitle(planId);
+    }
   }
 }
 

@@ -40,6 +40,7 @@ module.exports = function reviewNeeds(test, expect) {
       window.applyEvent({ type: "task", task: {
         id: 397602, plan: 397601, step: "edit", started_ms: 2, target: "builder-one:app",
         status: "waiting", provider: "copilot", title: "Update lib.rs", paused: { waits: [wait] },
+        plan_run: { actions: ["start_without_waiting", "not_overlap"] },
       } });
     }, { task, stuck, check, cause });
     await draw(false);

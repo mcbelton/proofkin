@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "INBOX-PR-REVIEW-THREAD-PAGES-5216",
+      "area": "inbox",
+      "claim": "The pr-review handler reads every page of the comments in its own GitHub review threads before it says which replies wait for an answer: the owner's answer past the first pages settles the replies before it, and only those after it reach the model (issue #5216).",
+      "tests": [
+        "lib::inbox::actions::rereviewing::an_owners_answer_past_the_first_pages_of_a_thread_settles_the_replies_before_it"
+      ]
+    }
+  ]
+}

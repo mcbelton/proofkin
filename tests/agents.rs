@@ -21871,6 +21871,91 @@ async fn a_leads_model_writes_the_team_plan_of_each_team_step_and_its_owner_appr
     );
 }
 
+/// Issue #5226: a plan held while its team step's lead has no slot for its model to write the
+/// team plan in takes the step back. The lead's model writes no plan once a slot is free, until
+/// the plan goes on.
+#[tokio::test]
+async fn a_held_plan_takes_back_a_team_step_before_its_lead_writes_the_team_plan() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = Profile::open_in(home.path(), "lead").unwrap();
+    let app = tempfile::tempdir().unwrap();
+    std::fs::write(app.path().join("notes.txt"), "the member builds it").unwrap();
+    let code = tempfile::tempdir().unwrap();
+    std::fs::write(code.path().join("ok.txt"), "ok").unwrap();
+    let mut boss = Node::new("boss");
+    let mut lead = Node::new("lead").serving(vec![Provider::Copilot]);
+    let mut member = Node::new("member").serving(vec![Provider::Copilot]);
+    lead.team = Some(Arc::new(proofkin::team::TeamRunner::new(profile)));
+    lead.shares.add("app", app.path(), Access::Full).unwrap();
+    lead.shares.set_team_model("app", false).unwrap();
+    lead.trusts(&boss, Some(100));
+    boss.trusts(&lead, Some(100));
+    lead.grant("boss", Access::WorkspaceWrite, &["data", "app"]);
+    let checks = parse_checks(&[format!("ok={}", exists_check("ok.txt"))]).unwrap();
+    (member.shares)
+        .add_with("code", code.path(), Access::Full, checks, false)
+        .unwrap();
+    mutual(&mut lead, &mut member);
+    member.grant("lead", Access::Full, &["data", "code"]);
+    // The lead runs its model's plan on its owner's own peer without asking.
+    let entry = lead.trust.peers.iter_mut().find(|p| p.name == "member");
+    entry.unwrap().own = true;
+    let (member, _me) = member.start().await;
+    let (lead, _le) = lead.start().await;
+    let (boss, _be) = boss.start().await;
+    lead.connect(member.addr()).await.unwrap();
+    boss.connect(lead.addr()).await.unwrap();
+    wait_for_peers(&lead, 2).await;
+    wait_for_peers(&boss, 1).await;
+    wait_until(|| boss.peers()[0].shares.iter().any(|s| s.team)).await;
+    let hang = || LlmTask::new(Provider::Copilot, "hang");
+    let busy: Vec<_> = (0..2)
+        .map(|_| boss.send_task(lead.id(), hang(), None).unwrap())
+        .collect();
+    wait_until(|| boss.peers()[0].load.is_some_and(|l| l.running == 2)).await;
+
+    let pauses = proofkin::plan::RunPauses::new(Default::default());
+    let ctx = RunContext {
+        pauses: pauses.clone(),
+        ..RunContext::default()
+    };
+    let plan = Plan::parse("build team @lead:app make the thing").unwrap();
+    let (back, drafting) = (AtomicBool::new(false), AtomicBool::new(false));
+    let squads = SquadStore::default();
+    let run = run_plan_with(&boss, &squads, &plan, &ctx, |_, state| match state {
+        StepState::Running {
+            progress: Some(said),
+            ..
+        } => {
+            if said.phase == Phase::Queued && !back.load(Ordering::SeqCst) {
+                pauses.pause_plan("you");
+            }
+            drafting.fetch_or(said.drafting, Ordering::SeqCst);
+        }
+        StepState::Waiting => back.store(pauses.plan_paused(), Ordering::SeqCst),
+        _ => {}
+    });
+    let hold = async {
+        wait_until(|| back.load(Ordering::SeqCst)).await;
+        drop(busy);
+        wait_until(|| boss.peers()[0].load.is_some_and(|l| l.running == 0)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!drafting.load(Ordering::SeqCst), "nothing of it ran");
+        assert!(pauses.resume_plan());
+    };
+    let ended = timeout(wait(), async { tokio::join!(run, hold) }).await;
+    let (states, ()) = ended.unwrap_or_else(|_| {
+        let asks = lead.approvals().len();
+        panic!("taken back: {back:?}, drafting: {drafting:?}, asks of the lead's owner: {asks}")
+    });
+    assert!(
+        matches!(&states["build"], StepState::Done { .. }),
+        "{:?}",
+        states["build"]
+    );
+    assert!(drafting.load(Ordering::SeqCst));
+}
+
 /// A lead whose folder leaves team plans to its model without asking still asks its owner
 /// before it runs one on another person's peer (#1213): here the member, which the lead's
 /// allowlist gives a GitHub account other than the owner's. Rejected, the step fails

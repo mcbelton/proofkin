@@ -2557,3 +2557,15 @@ async fn a_stopped_run_offers_resume_on_its_card_and_evidence_run_through_a_dial
     }
     agent.shutdown().await;
 }
+
+async fn auto_resume_plan(page: &ChatPage, text: &str) {
+    let text = format!("retro: off\n{text}");
+    let answer = page
+        .call("POST", "/api/plans", Some(json!({ "text": text })))
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+}
+
+async fn saved_resume_run(page: &ChatPage, count: usize) -> Vec<Value> {
+    runs_listed(page.port, &page.token, count).await
+}
