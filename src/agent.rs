@@ -1389,6 +1389,9 @@ struct PullAsks {
     /// Its pull request's head as of its last poll: each progress it reports says so, for the
     /// boss that relays its events (#2803).
     head: Mutex<Option<Box<str>>>,
+    /// The repository skills its pull request would make too large once merged, as of its last
+    /// poll: each progress it reports says so (#5014).
+    skill_sizes: Mutex<Option<Box<str>>>,
     /// The rustc release its CI last reported, in a CI fix or on a head with none left: each
     /// progress it reports says so, for the boss's CI history (#3935).
     ci_rustc: Mutex<Option<Box<str>>>,

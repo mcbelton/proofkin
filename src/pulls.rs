@@ -57,6 +57,7 @@ mod review_lines;
 pub(crate) mod review_records;
 pub(crate) mod reviews;
 pub(crate) mod round_model;
+pub(crate) mod skill_sizes;
 pub use ci::{CiLog, FailedCheck, LogWait};
 pub use copilot::CopilotReview;
 pub use reviews::ReviewThreads;

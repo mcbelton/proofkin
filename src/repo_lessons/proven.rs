@@ -282,7 +282,7 @@ fn first_status(states: Vec<(Option<u64>, Attempt)>) -> Verdict {
 /// Every row of the list GitHub gives at `path`, which ends in `?` or `&`: its answer's `key`,
 /// or the answer itself. An answer without the list, or with fewer rows than it says there are,
 /// is an error, never an empty list.
-async fn rows(github: &dyn Github, path: &str, key: Option<&str>) -> Result<Vec<Value>> {
+pub(super) async fn rows(github: &dyn Github, path: &str, key: Option<&str>) -> Result<Vec<Value>> {
     let mut all = Vec::new();
     for page in 1..=MAX_PAGES {
         let endpoint = format!("{path}per_page={PER_PAGE}&page={page}");
