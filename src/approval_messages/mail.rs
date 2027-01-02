@@ -30,6 +30,7 @@ const MAX_SLUG_CHARS: usize = 120;
 const AUTHOR: &str = "opened the pull request";
 const PUSHER: &str = "pushed to it last";
 const UNKNOWN: &str = "you haven't confirmed who they are";
+const NOT_ASKED: &str = "the mail it reminds of didn't go to them";
 /// Why no one gets a mail whose pull request's last pusher the host doesn't name.
 const NO_PUSHER: &str = "who pushed to it last isn't known, so it may be them";
 
@@ -59,6 +60,8 @@ pub struct Whom {
     /// The directory entries of its pull request's author and last pusher, whatever login each
     /// is confirmed by.
     never: Vec<String>,
+    /// For a reminder, the directory entries of those the mail it reminds of went to.
+    asked: Option<Vec<String>>,
 }
 
 impl Whom {
@@ -91,6 +94,7 @@ impl Whom {
             .filter_map(|(who, why)| Some((who.as_deref()?, *why)))
             .collect();
         // Its host and its step can each name another last pusher: neither gets a mail.
+        own.extend((needed.other_pushers.iter()).map(|who| (who.as_str(), PUSHER)));
         own.extend(needed.own.iter().map(|who| (who.name.as_str(), PUSHER)));
         let entry = |login: &str| known.find(&repo.host, login)?.user_id.clone();
         let mut whom = Self {
@@ -133,11 +137,34 @@ impl Whom {
         }
     }
 
+    /// The directory entries of those it goes to.
+    pub(super) fn ids(&self) -> Vec<String> {
+        let ids = self.people.iter().map(|person| person.user_id.clone());
+        ids.collect()
+    }
+
+    /// Makes it a reminder's, of a mail that went to the directory entries `asked`: only they
+    /// get it, as far as they still can approve.
+    pub(super) fn remind_only(&mut self, asked: Vec<String>) {
+        let people = std::mem::take(&mut self.people).into_iter();
+        let (stay, new): (Vec<_>, Vec<_>) =
+            people.partition(|person| asked.contains(&person.user_id));
+        self.people = stay;
+        for person in new {
+            self.leave(person.name, NOT_ASKED);
+        }
+        self.asked = Some(asked);
+    }
+
     /// Whether all of `others` can get one mail with this one's: no one gets one that also asks
-    /// for a pull request of their own.
+    /// for a pull request of their own, or reminds of one they weren't asked for.
     fn goes_with(&self, others: &[&Self]) -> bool {
         let clash = |one: &Self, other: &Self| {
-            (one.people.iter()).any(|person| other.never.contains(&person.user_id))
+            one.people.iter().any(|person| {
+                let asked = other.asked.as_ref();
+                other.never.contains(&person.user_id)
+                    || asked.is_some_and(|asked| !asked.contains(&person.user_id))
+            })
         };
         !others
             .iter()
@@ -336,6 +363,7 @@ mod tests {
 
     use super::super::message::{render, sample};
     use super::*;
+    use crate::pulls::approval_need::{ApprovalFacts, ApprovalNeed};
 
     fn repo() -> RepoRef {
         RepoRef {
@@ -505,6 +533,42 @@ mod tests {
         );
         assert!(unknown.people.is_empty());
         assert_eq!(left(&unknown), [("alice's name", NO_PUSHER)]);
+    }
+
+    /// #4783: the host names one last pusher and the step another, whom no owners file names but
+    /// by another login of theirs: that one gets no mail either, also once the boss looks again
+    /// with what the step reported.
+    #[test]
+    fn a_last_pusher_no_owners_file_names_gets_no_mail_by_another_login() {
+        let known = people(&[
+            known("alice", "ana", "tenant"),
+            known("alias", "ben", "tenant"),
+            known("worker", "ben", "tenant"),
+        ]);
+        let need = ApprovalNeed {
+            approvals: Some(1),
+            people: vec![asked("alias"), asked("alice")],
+            pusher: Some("committer".into()),
+            ..ApprovalNeed::default()
+        };
+        let by_step = ApprovalNeeded {
+            pusher: Some("worker".into()),
+            ..ApprovalNeeded::default()
+        };
+        let first = need.needed(&ApprovalFacts::default(), by_step);
+        let again = ApprovalNeeded {
+            pusher: first.pusher.clone(),
+            other_pushers: first.other_pushers.clone(),
+            ..ApprovalNeeded::default()
+        };
+        let again = need.needed(&ApprovalFacts::default(), again);
+        for needed in [first, again] {
+            assert_eq!(needed.pusher.as_deref(), Some("committer"));
+            assert_eq!(needed.other_pushers, ["worker"]);
+            let whom = among(&known, &needed);
+            assert_eq!(whom.names(), ["alice's name"]);
+            assert_eq!(left(&whom), [("alias's name", PUSHER)]);
+        }
     }
 
     /// #4783: Azure Repos names people by the address they sign in with. Someone left out is

@@ -1687,7 +1687,8 @@ proofkin repo notify ask https://github.com/acme/shop/pull/7 --send --profile me
   requests is ready, when the message wasn't sent or may not have been, and when the command is
   refused.
 - **Who may.** `--send` needs a terminal and is refused in a model's step, its checks included,
-  and for a digital worker. A model's step may only show the message.
+  and for a digital worker. A model's step may only show the message, and sees whom a mail names
+  but no address, in the text and in `--json`: the addresses are yours alone to see.
 
 The dialog and the command use the API. `POST /api/approval-messages/ask` takes
 `{"links": [...]}`, the addresses of the pull requests. The boss reads each one as it does before

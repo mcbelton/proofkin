@@ -1094,8 +1094,10 @@ nothing: approving happens on the pull request's host, and nothing here changes 
   `people list` is refused in a model's step.
 - **The reminder adds at most one message** to the same people and places, only while the
   approval is still missing (the boss reads the pull request again first), within the same 20 a
-  day. An approval, a merge or a close, `tell=off`, *Not this one*, *Don't remind* and turning
-  the messages, mail or the reminder off cancel it. It is saved before it is sent and never sent
+  day. A mail's reminder goes only to those its mail went to, not to someone confirmed since. An
+  approval, a merge or a close, `tell=off`, *Not this one*, *Don't remind*, changing the channel
+  and turning the messages, mail or the reminder off cancel it. The working hours are checked
+  again just before it goes. It is saved before it is sent and never sent
   twice, as a message is. A message the owner asked for by a link is reminded of only while a step
   follows its pull request and the repository's messages are on.
 - **Only `CODEOWNERS` is read** for whom to ask in this version; `owners.txt`
@@ -1126,7 +1128,7 @@ nothing: approving happens on the pull request's host, and nothing here changes 
   off stops a message that is still on its way.
   A new head sends a new message only once its checks pass, and at most every 4 hours for a pull
   request. A message that fails never fails or delays the step.
-- **What is kept of each message.** The pull requests, the people it named, without an address, the time and the outcome, not the message's text, for the channel's message, the mail and the reminder each: in `approval-messages-sent.jsonl` in the owner's profile on the boss (owner-only), from which nothing is removed, as from the audit log. Mails have a log of their own there, `approval-mails-sent.jsonl`, with who was left out and why, and no address. So each has its own outcome, and one that fails never sends the other again. The Work IQ audit
+- **What is kept of each message.** The pull requests, the people it named, without an address, the time and the outcome, not the message's text, for the channel's message, the mail and the reminder each: in `approval-messages-sent.jsonl` in the owner's profile on the boss (owner-only), from which nothing is removed, as from the audit log. Mails have a log of their own there, `approval-mails-sent.jsonl`, with the directory ID of each person mailed, by which the reminder finds them again, who was left out and why, and no address. So each has its own outcome, and one that fails never sends the other again. The Work IQ audit
   line of the call keeps only the SHA-256 and length of the query, as for any Work IQ call, with
   the purpose `approval-message`.
 - **Asking for a pull request by its link** is for the owner at this machine too, in the web UI or
@@ -1134,11 +1136,13 @@ nothing: approving happens on the pull request's host, and nothing here changes 
   ([Ask for approval](work-iq.md#ask-for-approval-of-any-open-pull-request)), also for one that
   Proofkin didn't open and while the repository's messages are off. The boss shows the exact
   message, its channel, the people it names and, with mail on, the confirmed addresses it would go
-  to, and sends it only once the owner confirms that
+  to (to the owner alone), and sends it only once the owner confirms that
   one: when anything in it would be different by then, it posts nothing and shows it anew.
   `--send` asks for that in a terminal, and is refused as `on` is for a model's step, a check, a
   hook, an MCP server and a digital worker, under the same limits as the guards above. Without
-  `--send` it only shows the message, which a model's step may do too. A link counts only as the
+  `--send` it only shows the message, which a model's step may do too, without any address: the
+  preview leaves them out, also in `--json`, for a model's step and a digital worker, and only the
+  owner sees them. A link counts only as the
   `https` page of a pull request, and where its repository has neither a channel nor mail
   on, nothing is read. A message shown is kept in memory only, for an hour, and sent at most once. Everything above holds
   for it, *never twice* and the daily limit included, but it isn't tried again by itself. The

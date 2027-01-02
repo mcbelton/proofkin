@@ -619,6 +619,7 @@ impl Desk {
             head: None,
             branch: followed.as_ref().and_then(|known| known.branch.as_deref()),
             pusher: needed.and_then(|needed| needed.pusher.as_deref()),
+            other_pushers: needed.map_or(&[], |needed| &needed.other_pushers),
             boss_merges: needed.is_some_and(|needed| needed.boss_merges),
         };
         let found = |seen: &ApprovalNeeded| {
@@ -916,6 +917,7 @@ impl Desk {
             head: Some(&needed.head),
             branch: branch.as_deref(),
             pusher: needed.pusher.as_deref(),
+            other_pushers: &needed.other_pushers,
             boss_merges: needed.boss_merges,
         };
         let found = |needed: &ApprovalNeeded| {
@@ -1015,6 +1017,20 @@ impl Connected {
 const ASK_AGAIN: &str = "ask again, which shows the message as it would be sent then";
 
 impl Desk {
+    /// Whether a reminder of `repo` may still go by `setup`, just before the `send`: reaching
+    /// Work IQ can take it past the end of the working hours.
+    fn may_remind(&self, setup: &Setup, repo: &RepoRef, send: &str) -> Result<(), String> {
+        let reminder = setup.of(repo).0.reminder();
+        let Some(reminder) = reminder.map_err(|error| said_of(&error))? else {
+            return Err(format!("reminders were turned off before the {send}"));
+        };
+        let now_ms = self.outbox.now_ms();
+        if reminder.within_ms(now_ms) != Some(now_ms) {
+            return Err(format!("the working hours ended before the {send}"));
+        }
+        Ok(())
+    }
+
     /// Mails `message`, of `repo`, to `whom`, in one call that is never made again, unless the
     /// account, the settings or who they are changed since it was made. With `shown`, the
     /// account the owner was shown, they asked for it themselves.
@@ -1032,8 +1048,8 @@ impl Desk {
         let changed = || {
             let setup = self.setup().map_err(|error| said_of(&error))?;
             setup.mail(repo, shown.is_some())?;
-            if message.reminder && setup.of(repo).0.remind() == Remind::Off {
-                return Err("reminders were turned off before the mail".to_owned());
+            if message.reminder {
+                self.may_remind(&setup, repo, "mail")?;
             }
             let used = connected.is_used(&setup, shown);
             if !used.map_err(|error| said_of(&error))? {
@@ -1092,8 +1108,8 @@ impl Desk {
                     let (channel, kept) = match by {
                         By::Queue => {
                             let now = setup.channel(repo)?;
-                            if message.reminder && setup.of(repo).0.remind() == Remind::Off {
-                                return Err("reminders were turned off before the post".to_owned());
+                            if message.reminder {
+                                self.may_remind(&setup, repo, "post")?;
                             }
                             let ids = (&now.team_id, &now.channel_id);
                             let kept = ids == (&to.team_id, &to.channel_id);

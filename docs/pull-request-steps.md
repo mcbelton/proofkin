@@ -2483,7 +2483,10 @@ it.
   requests, saves that it is about to send, never sends twice and counts toward the 20 messages a
   day: once those are used up, it waits for the next day with working hours. One that surely
   wasn't sent is tried again an hour later, within the working hours.
-- **What cancels it.** An approval, a merge or a close, turning reminders off, **Not this one**,
+- **Only those who got the message.** By mail, it goes only to those the mail went to who can
+  still approve, not to someone you confirmed since.
+- **What cancels it.** An approval, a merge or a close, turning reminders off, choosing another
+  channel, **Not this one**,
   and **Don't remind** on the step's card, which stops the reminders of one pull request, in the
   channel and by mail, while messages still ask for its approval. Don't remind asks first, can't be
   undone, and only the owner at this machine may do it (API:

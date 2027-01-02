@@ -290,6 +290,51 @@ async fn a_reminder_goes_the_ways_its_message_went_and_dont_remind_stops_both() 
     both(2, "off").await;
 }
 
+/// #4783: Work IQ that starts just before the working hours end, and answers after them, sends no
+/// reminder then, in the channel or by mail: it goes when the next ones begin.
+#[tokio::test]
+async fn a_reminder_whose_working_hours_end_while_work_iq_starts_goes_the_next_day() {
+    let at = |day: u32, hour: u32| {
+        let at = Local.with_ymd_and_hms(2026, 6, day, hour, 0, 0).unwrap();
+        at.timestamp_millis()
+    };
+    let by_mail = json!({ "mail": true, "channel": null, "remind": "1h" });
+    // A mail starts Work IQ twice: first to look its people up, then to send it.
+    for (settings, hangs) in [
+        (json!({ "remind": "1h" }), "hang-start"),
+        (by_mail, "hang-start-after-users"),
+    ] {
+        let boss = Boss::on(&settings);
+        boss.knows(&[ana("alice")]);
+        let mut news = ApprovalNews::default();
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        boss.shows(1, "waiting").await;
+        boss.wait(5);
+        let waits = |at_ms: i64| {
+            move |card: &Value| {
+                let reminder = &card["reminder"];
+                reminder["state"] == "waiting" && reminder["at_ms"] == at_ms
+            }
+        };
+        boss.card_with(1, "reminded at 10", waits(at(10, 10))).await;
+        boss.mark(hangs);
+        // 16:59.
+        boss.wait(534);
+        let sending = |card: &Value| card["reminder"]["state"] == "sending";
+        boss.card_with(1, "being reminded", sending).await;
+        boss.wait(2);
+        boss.unmark("hang-start");
+        boss.card_with(1, "reminded the next day", waits(at(11, 9)))
+            .await;
+        assert_eq!(boss.posts().len(), 1, "{settings}: {:?}", boss.posts());
+
+        boss.wait(16 * 60);
+        let sent = |card: &Value| card["reminder"]["state"] == "sent";
+        boss.card_with(1, "reminded", sent).await;
+        assert_eq!(boss.posts().len(), 2, "{settings}");
+    }
+}
+
 /// #4783: Ask for approval shows the mail, with each name and address, its subject and who gets
 /// none, and sends nothing by that. Confirming posts the message and mails it, once each. Where
 /// only the mail failed, asking again shows and sends the mail alone.

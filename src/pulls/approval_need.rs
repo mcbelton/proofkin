@@ -79,6 +79,10 @@ pub struct ApprovalNeeded {
     /// GitHub links the commit's e-mail to no account. It only leaves someone out of `people`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pusher: Option<String>,
+    /// Who else is said to have pushed it, where its host and its step name others. Also someone
+    /// no owners file names, as another login of theirs may be in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_pushers: Vec<String>,
     /// Who opened it, when known: their approval never counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
@@ -215,6 +219,9 @@ impl ApprovalNeeded {
             description: said(&self.description, MAX_DESCRIPTION_CHARS),
             folders: folders.map(name).collect(),
             pusher: self.pusher.map(name),
+            other_pushers: (self.other_pushers.into_iter().take(MAX_LISTED))
+                .map(name)
+                .collect(),
             author: self.author.map(name),
             people: people(self.people),
             own: people(self.own),
@@ -320,7 +327,10 @@ impl ApprovalNeed {
             &self.people
         };
         let counts = |person: &&ApprovalPerson| {
-            let out = (self.not.iter()).chain(&facts.pusher).chain(&about.pusher);
+            let out = (self.not.iter())
+                .chain(&facts.pusher)
+                .chain(&about.pusher)
+                .chain(&about.other_pushers);
             !person.bot()
                 && !out
                     .into_iter()
@@ -337,12 +347,19 @@ impl ApprovalNeed {
             people
         };
         let people = once(&mut named.iter().filter(counts));
-        let pushers = [&self.pusher, &facts.pusher, &about.pusher];
+        let mut pushers: Vec<String> = Vec::new();
+        let named_pushers = [&self.pusher, &facts.pusher, &about.pusher];
+        for name in (named_pushers.into_iter().flatten()).chain(&about.other_pushers) {
+            if !pushers.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                pushers.push(name.clone());
+            }
+        }
         let own = |person: &&ApprovalPerson| {
-            let mut whose = pushers.into_iter().chain([&self.author]).flatten();
+            let mut whose = pushers.iter().chain(&self.author);
             !person.bot() && whose.any(|name| name.eq_ignore_ascii_case(&person.name))
         };
         let own = once(&mut named.iter().filter(own));
+        let mut pushers = pushers.into_iter();
         let title = facts.title.as_ref().unwrap_or(&about.title).clone();
         let fixes = if facts.fixes.is_empty() {
             &about.fixes
@@ -354,10 +371,8 @@ impl ApprovalNeed {
             approvals: self.approvals,
             folders: self.folders.clone(),
             not_last_pusher: self.not_last_pusher,
-            pusher: (self.pusher.as_ref())
-                .or(facts.pusher.as_ref())
-                .or(about.pusher.as_ref())
-                .cloned(),
+            pusher: pushers.next(),
+            other_pushers: pushers.collect(),
             author: self.author.clone(),
             people,
             own,
@@ -1011,6 +1026,7 @@ mod tests {
             description: long.clone(),
             folders: vec![long.clone(); 60],
             pusher: Some(long.clone()),
+            other_pushers: vec![long.clone(); 60],
             people: vec![person; 60],
             fixes: vec![issue; 60],
             size: Some(ChangeSize {
@@ -1025,13 +1041,19 @@ mod tests {
         let chars = |text: &str| text.chars().count();
         assert_eq!(chars(&kept.title), MAX_TITLE_CHARS);
         assert_eq!(chars(&kept.description), MAX_DESCRIPTION_CHARS);
-        let listed = [kept.folders.len(), kept.people.len(), kept.fixes.len()];
-        assert_eq!(listed, [MAX_LISTED; 3]);
+        let listed = [
+            kept.folders.len(),
+            kept.people.len(),
+            kept.fixes.len(),
+            kept.other_pushers.len(),
+        ];
+        assert_eq!(listed, [MAX_LISTED; 4]);
         let size = kept.size.unwrap();
         let person = &kept.people[0];
         for name in [
             &kept.folders[0],
             kept.pusher.as_ref().unwrap(),
+            &kept.other_pushers[0],
             &person.name,
             person.shown.as_ref().unwrap(),
             kept.fixes[0].repository.as_ref().unwrap(),

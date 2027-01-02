@@ -368,15 +368,18 @@ pub(super) async fn run_notify(mut args: NotifyArgs) -> Result<()> {
     Ok(())
 }
 
-/// `proofkin repo notify ask`: only `--send` is the owner's alone, as the rest sends nothing.
+/// `proofkin repo notify ask`: only `--send` is the owner's alone, as the rest sends nothing. Anyone
+/// else sees the message and whom a mail names, not their addresses.
 async fn run_ask(args: AskArgs) -> Result<()> {
     let profile = Profile::open(&args.profile.name)?;
+    let owner = only_the_owner(&profile);
+    let hide_addresses = owner.is_err();
     if args.send {
-        only_the_owner(&profile)?;
+        owner?;
         at_a_terminal(CANT_SEND)?;
     }
     let mut agree = |shown: &str| ask(&format!("{shown}\nSend exactly this?"), CANT_SEND);
-    let said = command::run(&profile, &args.links, args.send, &mut agree).await?;
+    let said = command::run(&profile, &args.links, args.send, hide_addresses, &mut agree).await?;
     let text = match args.json {
         true => serde_json::to_string_pretty(&said.json)?,
         false => said.text,

@@ -31,6 +31,8 @@ pub(crate) struct Told<'a> {
     /// Who pushed the head by its step's report, which knows it also when GitHub links the
     /// commit's e-mail to no account. A worker's word: it only leaves that person out.
     pub pusher: Option<&'a str>,
+    /// Who else its step's report says may have pushed it, taken the same way.
+    pub other_pushers: &'a [String],
     /// Whether the boss merges it, as the boss's owner set.
     pub boss_merges: bool,
 }
@@ -175,6 +177,7 @@ fn about(told: &Told, head: &str, now: &Status, checks_required: bool) -> Approv
         head: head.to_owned(),
         description: described.unwrap_or_default(),
         pusher: told.pusher.map(str::to_owned),
+        other_pushers: told.other_pushers.to_vec(),
         boss_merges: told.boss_merges,
         checks_required,
         ..ApprovalNeeded::default()

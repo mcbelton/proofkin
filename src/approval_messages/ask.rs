@@ -101,6 +101,8 @@ pub struct MailPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailedTo {
     pub name: String,
+    /// Empty, and then not serialized, in a preview shown to one who may not see addresses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub address: String,
 }
 

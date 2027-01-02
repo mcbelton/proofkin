@@ -59,7 +59,8 @@ Modes:
                 <state dir>/throttle exists, as Microsoft Graph refuses too many requests (429),
                 and while <state dir>/no-answer exists, the CLI exits once it recorded one. While
                 <state dir>/hang exists, it records a channel's message and doesn't answer; while
-                <state dir>/hang-start exists, it starts but doesn't answer `initialize`
+                <state dir>/hang-start exists, it starts but doesn't answer `initialize`. The next
+                answer of /users renames <state dir>/hang-start-after-users to hang-start
   owner-sticky  like owner, but the owner has their own status message ("In a workshop")
                 and Microsoft Graph refuses (403) deleting a mail or a Teams message
   teams         offers only `fetch`, answering the owner's teams (/me/joinedTeams: Payments
@@ -457,6 +458,9 @@ def owner_fetch(state, path):
     if route == "/users":
         from urllib.parse import unquote
 
+        later = os.path.join(STATE_DIR, "hang-start-after-users")
+        if os.path.exists(later):
+            os.replace(later, os.path.join(STATE_DIR, "hang-start"))
         asked = unquote(path.split("$filter=", 1)[1]).lower()
         return entity(200, {"value": [one for one in DIRECTORY if "'%s'" % one["mail"] in asked]})
     if route in OWNER_PAGES:

@@ -4385,6 +4385,7 @@ mod tests {
                 head: Some(head),
                 branch: Some(branch),
                 pusher: None,
+                other_pushers: &[],
                 boss_merges: true,
             };
             on_azure(&azure, told).await.unwrap()
@@ -4413,6 +4414,7 @@ mod tests {
                 head: None,
                 branch: None,
                 pusher: None,
+                other_pushers: &[],
                 boss_merges: false,
             };
             let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {
@@ -4429,6 +4431,7 @@ mod tests {
             head: None,
             branch: None,
             pusher: None,
+            other_pushers: &[],
             boss_merges: false,
         };
         let Seen::Needed(named) = on_azure(&azure, told).await.unwrap() else {
