@@ -128,6 +128,8 @@ test.describe("in the middle of Tasks", () => {
   });
 
   test("an event of each collection and a state read leave the place as it was", async ({ page, agent }) => {
+    // Seven updates on a page of 60 plans, each waited for at most 15 s (drawn).
+    test.setTimeout(240000);
     const boss = await openPlans(page, agent);
     const was = await readInTheMiddle(page);
     for (const collection of ["state", "inbox", "feed", "standin-log", "standin-queue", "standin-digest"]) {

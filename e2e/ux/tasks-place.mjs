@@ -128,17 +128,31 @@ export async function sendAndRead(page, boss, msg) {
 }
 
 /** Once the page has nothing left to read or draw after `what`. Fails when that takes over 15 s,
- * with what is left: the reads of the load under way, the panes due and whether a frame is asked for. */
+ * with what is left: the reads of the load under way, the panes due and whether a frame is asked for;
+ * `rendered` is whether two frames came after that. The page looks itself, at each frame: the trace
+ * keeps a snapshot of all 60 plans for each call from here, and calls in a row held back the very
+ * frames a draw waits for, while the agent's own events asked for more. */
 export async function drawn(page, what = "a state notice") {
-  const timeout = 15000;
-  await expect.poll(() => page.evaluate(() => ({
-    load: currentLoad() && [...currentLoad().reads.keys()], due: [...redraws().due], frame: Boolean(redraws().frame),
-  })), { message: `the page has nothing left to read or draw after ${what}`, timeout, intervals: [50] })
-    .toEqual({ load: null, due: [], frame: false });
-  await page.evaluate(([after, ms]) => new Promise((resolve, reject) => {
-    setTimeout(() => reject(new Error(`no frame in ${ms} ms after ${after}`)), ms);
-    requestAnimationFrame(() => requestAnimationFrame(resolve));
-  }), [what, timeout]);
+  const left = await page.evaluate((ms) => new Promise((resolve) => {
+    const look = () => ({
+      load: currentLoad() && [...currentLoad().reads.keys()], due: [...redraws().due], frame: Boolean(redraws().frame),
+    });
+    const late = setTimeout(() => resolve({ ...look(), rendered: false }), ms);
+    const check = () => {
+      const now = look();
+      if (now.load || now.due.length || now.frame) {
+        requestAnimationFrame(check);
+        return;
+      }
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        clearTimeout(late);
+        resolve({ ...now, rendered: true });
+      }));
+    };
+    check();
+  }), 15000);
+  expect(left, `the page has nothing left to read or draw after ${what}`)
+    .toEqual({ load: null, due: [], frame: false, rendered: true });
 }
 
 /** `now` is where `was` was: the same card at the same height, the same focus, selection, open
