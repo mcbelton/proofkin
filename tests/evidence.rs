@@ -1839,3 +1839,21 @@ fn the_repositorys_claims_each_have_an_id_of_their_own() {
         .unwrap();
     assert!(out.status.success(), "{}", stdout(&out));
 }
+
+/// tests/ui.rs stays split by area (#4944): tests/ui_size.test.cjs fails when it, or a file under
+/// tests/ui/, grows over its limit. It runs here so that the list of the UI tests stays as it was.
+#[test]
+fn the_ui_tests_stay_split_by_area_with_every_file_under_its_line_limit() {
+    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ui_size.test.cjs");
+    let out = Command::new("node")
+        .arg(&cases)
+        .output()
+        .expect("node must be installed to check the size of the UI tests' files");
+    let said = stdout(&out);
+    assert!(
+        out.status.success(),
+        "{said}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(said.starts_with("tests/ui.rs: "), "{said}");
+}
