@@ -134,7 +134,7 @@ function liveRelease(part = null) {
   if (!held.length) return;
   live().held = live().held.filter((op) => part && op.part !== part);
   for (const op of held) {
-    if (op.feed) Object.assign(state, { feed: op.feed, feedNext: op.feedNext ?? null });
+    if (op.feed) takeFeed(op.feed, op.feedNext ?? null);
     else if (op.item && !state.ignored.includes(op.item.peer)) state.feed.push(op.item);
     else if (op.tasks) state.tasks = op.tasks;
     else if (op.task) {
@@ -262,8 +262,36 @@ function stateNotice(msg) {
   rereadState.named = Array.isArray(msg.parts) && rereadState.named !== false;
 }
 
-/** State `s` compared with what the page has: the `parts` that differ, its `tasks` with those
- * that say the same as the same objects, and the `ids` of the tasks that came, changed or went. */
+/** The feed once the agent's newest page of it, `items`, is in; `head` is the cursor to those
+ * before them, null when that page is the whole feed. Answers the `feed`, the cursor to what is
+ * before it (`next`), and the `count` of its items that are new, changed or gone. With news it is
+ * that page. Else the page keeps what it has, the earlier items it read and its own cursor too,
+ * but for what the agent dropped: an item from that page's first on that isn't in it, any not in
+ * the whole feed, and the refusals of the peers `ignored`, however early. */
+function feedNews(items, head, ignored = state.ignored) {
+  const fresh = liveChanges(state.feed, items, false);
+  if (fresh) return { feed: items, next: head, count: fresh };
+  const had = state.feed ?? [];
+  const first = items?.[0]?.id;
+  const ids = new Set((items ?? []).map((item) => item.id));
+  const from = head === null ? 0 : had.findIndex((item) => item.id === first);
+  const feed = had.filter((item, i) => (i < from || ids.has(item.id)) && !ignored?.includes(item.peer));
+  const earlier = head !== null && feed[0]?.id !== first;
+  return { feed, next: earlier ? state.feedNext ?? null : head, count: had.length - feed.length };
+}
+
+/** Takes the feed's newest page as the state has it (feedNews; the `first` as it is): whether
+ * what the feed shows changed. */
+function takeFeed(items, head, first = false) {
+  const { feed, next, count } = first ? { feed: items, next: head, count: 1 } : feedNews(items, head);
+  if (!count && next === (state.feedNext ?? null)) return false;
+  Object.assign(state, { feed, feedNext: next });
+  return true;
+}
+
+/** State `s` compared with what the page has, but for the feed (takeFeed): the `parts` that
+ * differ, its `tasks` with those that say the same as the same objects, and the `ids` of the
+ * tasks that came, changed or went. */
 function stateChanges(s) {
   const fields = {
     me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads, ignored: s.ignored, projects: s.projects ?? [],
@@ -272,7 +300,6 @@ function stateChanges(s) {
     runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [], savedRuns: s.saved_runs ?? [],
   };
   const parts = new Set(Object.keys(fields).filter((part) => JSON.stringify(fields[part]) !== JSON.stringify(state[part])));
-  if (liveChanges(state.feed, s.feed, false)) parts.add("feed");
   const was = new Map((state.tasks ?? []).map((t) => [t.id, t]));
   const ids = [];
   const tasks = (s.tasks ?? []).map((t) => {
@@ -343,19 +370,20 @@ async function loadState({ named = false } = {}) {
     const counts = JSON.stringify(state.inboxCounts);
     const runLists = changed("runLinks", "autoResumes", "runSuperseded", "savedRuns");
     const peersChanged = changed("peers", "trusted", "squads", "ignored", "projects", "peerNames", "builtinChecks");
+    const feedHead = s.feed_page?.next ?? null;
     if (paused) {
       const waits = (part) => live().held.some((h) => h.part === part);
-      const feed = liveChanges(state.feed, s.feed, false);
-      if (feed || waits("feed")) liveHold({ part: "feed", snapshot: true, feed: s.feed, feedNext: s.feed_page?.next ?? null, count: feed });
+      const { next, count } = feedNews(s.feed, feedHead, s.ignored);
+      if (count || waits("feed") || next !== (state.feedNext ?? null)) {
+        liveHold({ part: "feed", snapshot: true, feed: s.feed, feedNext: feedHead, count });
+      }
       const tasks = liveChanges(state.tasks, s.tasks);
       if (tasks || waits("tasks")) liveHold({ part: "tasks", snapshot: true, tasks: s.tasks, count: tasks });
     }
     Object.assign(state, {
       me: s.me, peers: s.peers, trusted: s.trusted, squads: s.squads,
       ...(paused ? {} : {
-        // The same news: the page keeps its own, with the earlier items it read.
-        ...(changed("feed") ? { feed: s.feed, feedNext: s.feed_page?.next ?? null } : {}), tasks: merged,
-        runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
+        tasks: merged, runLinks: s.run_links ?? [], autoResumes: s.auto_resumes ?? [], runSuperseded: s.run_superseded ?? [],
         savedRuns: s.saved_runs ?? [],
       }),
       ignored: s.ignored, projects: s.projects ?? [], peerNames: s.peer_names ?? {},
@@ -371,6 +399,7 @@ async function loadState({ named = false } = {}) {
         inbox_error: s.counts?.inbox_error,
       },
     });
+    const feedChanged = !paused && takeFeed(s.feed, feedHead, first);
     live().delayed = !!delayedRefresh;
     setLiveLost(false);
     // The lost stream's pill says so until this draws it again.
@@ -395,7 +424,7 @@ async function loadState({ named = false } = {}) {
     if (!first && changed("me") && !peersChanged) renderTaskOptions();
     if (changed("me", "peers", "trusted", "squads") && typeof startRender === "function") startRender();
     if (!paused) {
-      if (changed("feed", "trusted", "ignored", "peerNames")) renderFeed();
+      if (feedChanged || changed("trusted", "ignored", "peerNames")) renderFeed();
       // What any card may say changed, or only some tasks did.
       if (runLists) requestRedraw("tasks");
       else if (ids.length) requestRedraw("tasks", { rows: true, ids });

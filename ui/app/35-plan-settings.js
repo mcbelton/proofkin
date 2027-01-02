@@ -247,6 +247,13 @@ async function changeMergeQueueSetting() {
 // who held them and since when, null when they aren't, undefined while it loads.
 let savingMergeFreeze = false;
 
+/** The reads of it begun, and the newest whose answer, or a save's after it, the page shows: an
+ * older read that answers later is dropped. One a save overtook (`saved`) may also tell of a
+ * change made after that save: unless a newer read is under way, it is read again. */
+function mergeFreezeReads() {
+  return mergeFreezeReads.state ??= { begun: 0, shown: 0, saved: 0 };
+}
+
 /** How many of your plans' pull requests are ready to merge and wait, as /api/state says. */
 function mergeReadyCount() {
   return (state.tasks ?? []).filter((t) => t.pull_request && t.plan && !t.for_peer && !t.finished_ms
@@ -265,18 +272,26 @@ function renderMergeFreezeSetting() {
 }
 
 async function loadMergeFreezeSetting() {
-  const shown = JSON.stringify(state.mergeFreeze ?? null);
+  const reads = mergeFreezeReads();
+  const read = ++reads.begun;
+  let changed = false;
   try {
     const { freeze } = await api("/api/plans/merge-freeze");
-    if (!savingMergeFreeze) state.mergeFreeze = freeze ?? null;
+    if (read < reads.shown) return reads.saved === reads.begun ? loadMergeFreezeSetting() : undefined;
+    if (!savingMergeFreeze) {
+      reads.shown = read;
+      changed = JSON.stringify(state.mergeFreeze ?? null) !== JSON.stringify(freeze ?? null);
+      state.mergeFreeze = freeze ?? null;
+    }
     settingReadMessage("#plan-merge-freeze-error", "");
   } catch (err) {
+    if (read < reads.shown) return;
     settingReadMessage("#plan-merge-freeze-error", err.message);
   }
   whenSettingsReady(renderMergeFreezeSetting);
   // The pull request steps' cards say every merge is held, and only they are drawn again once
   // that changed (#5173); paused, Tasks draws on Resume.
-  if (JSON.stringify(state.mergeFreeze ?? null) === shown) return;
+  if (!changed) return;
   if (!state.tasks.some((t) => t.pull_request && t.plan && !t.for_peer && !t.finished_ms)) return;
   if (typeof liveHold !== "function" || !liveHold({ part: "tasks", count: 0 })) renderTasks({ rows: true });
 }
@@ -304,6 +319,8 @@ async function changeMergeFreezeSetting() {
     const { freeze } = await api("/api/plans/merge-freeze", {
       method: "PUT", body: JSON.stringify({ frozen, from: "web_ui" }),
     });
+    const reads = mergeFreezeReads();
+    reads.shown = reads.saved = ++reads.begun;
     state.mergeFreeze = freeze ?? null;
   } catch (err) {
     $("#plan-merge-freeze-error").textContent = err.message;

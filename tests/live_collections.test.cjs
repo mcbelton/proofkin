@@ -186,6 +186,49 @@ async function stateCases() {
   check(await event(["run_links"], {}), [], "a notice of a part that says the same draws");
   check(await event(["peers"], { peer_names: { w1: "Ann" } }),
     [...peersDraw, "renderFeed", "tasks whole"].sort(), "a peer renamed draws");
+  // The feed's cursor alone: none earlier any more, then again. What the page read earlier stays.
+  const item = (id, more = {}) => ({ id, text: `Item ${id}`, ...more });
+  const page = (next, items, own = {}) => event(["feed", "feed_page"], { feed: items, feed_page: { next }, ...own });
+  const has = (feedNext, items) => Object.assign(sandbox.state, { feed: items, feedNext });
+  const feed = () => [ids(sandbox.state.feed), sandbox.state.feedNext];
+  check(await page(null, [item(4), item(5)]), ["renderFeed"], "new items draw");
+  check(await page("c4", [item(4), item(5)]), ["renderFeed"], "a cursor to earlier items draws");
+  check(feed(), [[4, 5], "c4"], "and the feed has it");
+  check(await page(null, [item(4), item(5)]), ["renderFeed"], "a cursor that went draws");
+  check(feed(), [[4, 5], null], "and the feed has none");
+  check(await page("c4", [item(4), item(5)]), ["renderFeed"], "a cursor that is back draws");
+  check(feed(), [[4, 5], "c4"], "and the feed has it again");
+  has("c3", [item(3), item(4), item(5)]);
+  check(await page("c4b", [item(4), item(5)]), [], "the newest page's cursor moving on, with more than it read, draws");
+  check(feed(), [[3, 4, 5], "c3"], "and the page keeps the earlier item and its own cursor");
+  check(await page(null, [item(3), item(4), item(5)]), ["renderFeed"], "with earlier items read, a cursor that went draws");
+  check(feed(), [[3, 4, 5], null], "and the earlier item the agent still has stays");
+  check(await page("c4", [item(4), item(5)]), [], "with the whole feed read, a cursor that is back draws");
+  check(feed(), [[3, 4, 5], null], "and nothing is before what the page has");
+  // Items the agent dropped go, and those before its newest page stay.
+  const refused = item(2, { peer: "p9" });
+  has("c1", [item(1), refused, item(3), item(4), item(5), item(6)]);
+  check(await page("c3", [item(3), item(5), item(6)]), ["renderFeed"], "an item gone from the newest page draws");
+  check(feed(), [[1, 2, 3, 5, 6], "c1"], "and only it goes");
+  await page("c3", [item(3), item(5), item(6)], { ignored: ["p9"] });
+  check(feed(), [[1, 3, 5, 6], "c1"], "a refusal of a peer now ignored goes from the earlier items");
+  check(await page(null, [item(3), item(5)], { ignored: [] }).then((d) => d.includes("renderFeed")), true, "items gone from the whole feed draw");
+  check(feed(), [[3, 5], null], "and all that it hasn't go");
+  // Paused, a deletion and the cursor wait for Resume, the deletion counted.
+  sandbox.live().paused = true;
+  check(await page("c5", [item(5)]), [], "paused, a cursor that is back, with the whole feed read, draws");
+  check(sandbox.liveWaiting("feed"), 0, "and there is nothing to wait for");
+  check(await page(null, [item(5)]), [], "paused, an item gone draws");
+  check([feed(), sandbox.liveWaiting("feed")], [[[3, 5], null], 1], "and it waits");
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  check([drawn, feed()], [["renderFeed"], [[5], null]], "on Resume it draws, and the item goes");
+  sandbox.live().paused = true;
+  check(await page("c5", [item(5)]), [], "paused, a cursor draws");
+  check(feed(), [[5], null], "and it waits");
+  sandbox.live().paused = false;
+  sandbox.liveRelease();
+  check([drawn, feed()], [["renderFeed"], [[5], "c5"]], "on Resume the feed has it");
   // Two notices at once, each with its own part: one draw of the tasks that changed, the latest of both.
   drawn.length = 0;
   Object.assign(states.own, { releases: [{ folder: "web" }] });

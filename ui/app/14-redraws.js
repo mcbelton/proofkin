@@ -122,7 +122,8 @@ function redrawClock() {
 
 /** Runs `draw`, which may change Tasks or what is above it, and keeps the reader's place: the
  * first card in view stays at its height on the screen, also when cards above it grow, go or
- * come, and a focus in a card that the draw took off the page goes to the like control, else to
+ * come (with none in view, nothing scrolls: the reader is elsewhere on the page), and a focus in
+ * a card that the draw took off the page, or the find hides, goes to the like control, else to
  * the card's heading, without scrolling; one in Tasks but in no card, such as on the toggle of a
  * group that went, goes to Tasks' own heading. A pane at its very top stays there, so what comes
  * first shows, unless the focus or selected text is in a card: then someone reads there. Answers
@@ -143,8 +144,10 @@ function keepTasksPlace(draw) {
   // Those from the first in view on, each with its height: the first may be gone after.
   const head = document.querySelector("#tasks-pane .pane-head");
   const top = scrolled && scroller.id === "tasks-pane" ? head?.getBoundingClientRect().bottom ?? 0 : 0;
-  const seen = scrolled ? before.map((node) => ({ key: node.getAttribute("data-key"), box: node.getBoundingClientRect() }))
+  const bottom = !scrolled ? 0 : scroller.id === "tasks-pane" ? scroller.getBoundingClientRect().bottom : scroller.clientHeight;
+  const below = scrolled ? before.map((node) => ({ key: node.getAttribute("data-key"), box: node.getBoundingClientRect() }))
     .filter(({ box }) => box.height > 0 && box.bottom > top) : [];
+  const seen = below.some(({ box }) => box.top < bottom) ? below : [];
   keepTasksPlace.on = true;
   try {
     return draw();
@@ -153,7 +156,9 @@ function keepTasksPlace(draw) {
     // A card the find hides can't have the focus, nor show where the reader was.
     const now = new Map(seen.length || old ? cards().filter((node) => !node.matches(".pane-find-miss"))
       .map((node) => [node.getAttribute("data-key"), node]) : []);
-    if (inList && !active.isConnected && focusIsLost()) tasksRefocus(active, old, before, now);
+    // A card kept but hidden loses the focus too, at once or only as the browser next renders.
+    const gone = inList && (!active.isConnected || Boolean(active.closest(".pane-find-miss")));
+    if (gone && (focusIsLost() || document.activeElement === active)) tasksRefocus(active, old, before, now);
     for (const { key, box } of seen) {
       const at = now.get(key)?.getBoundingClientRect();
       if (!at?.height) continue;
@@ -232,12 +237,17 @@ function reconcileList(parent, items, { key, create, update = null, tail = [] })
   });
   for (const node of kept.values()) node.remove();
   let prev = null;
-  for (const node of [...nodes, ...tailed]) {
+  const all = [...nodes, ...tailed];
+  for (const node of all) {
     const there = prev ? prev.nextElementSibling : parent.firstElementChild;
     if (there !== node) {
-      // One row out of the way moves, not each after it: those keep their selection and scroll.
-      if (there?.nextElementSibling === node) parent.append(there);
-      else if (prev) prev.after(node);
+      // One row out of the way moves to its place, after the nearest row before it that is in the
+      // list: those it passes, and those after it, keep their selection and scroll.
+      if (there?.nextElementSibling === node) {
+        let at = all.indexOf(there) - 1;
+        while (!parent.contains(all[at])) at -= 1;
+        all[at].after(there);
+      } else if (prev) prev.after(node);
       else parent.prepend(node);
     }
     prev = node;

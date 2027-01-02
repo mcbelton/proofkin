@@ -39,29 +39,36 @@ test("rule 11: the live parts say how fresh they are, and a lost stream shows La
 });
 
 // A minute as the live boss sends it (#5173): a step's progress each second, and every 17 s two
-// state notices within 0.2 s. Only the plan that goes on is drawn again.
+// state notices within 0.2 s, each read answering the progress sent so far. Only the plan that
+// goes on is drawn again, and between the notices it says the progress that only its event brought.
 test("a minute of a busy boss's updates makes no unchanged card again and keeps the reader's place", async ({ page, agent }) => {
   test.setTimeout(240000);
   const boss = await openPlans(page, agent);
   const was = await readInTheMiddle(page);
   const going = 51789;
   const lines = Array.from({ length: 60 }, (_, i) => planTasks(going, boss.now, `Editing file ${i + 1} of 60`)[1]);
-  boss.tasks = boss.tasks.map((t) => (t.id === lines[0].id ? lines.at(-1) : t));
+  const card = page.locator(`#plan-${going}`);
   const reads = boss.reads;
-  await page.evaluate(async (tasks) => {
-    const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-    const notice = () => window.__liveStream.send({ type: "collection", collection: "state", changes: [] });
-    for (const [second, task] of tasks.entries()) {
-      window.__liveStream.send({ type: "task", task });
-      if (second % 17 === 0) {
+  for (const [second, task] of lines.entries()) {
+    boss.tasks = boss.tasks.map((t) => (t.id === task.id ? task : t));
+    const before = boss.reads;
+    await send(page, { type: "task", task });
+    if (second % 17 === 0) {
+      await page.evaluate(async () => {
+        const notice = () => window.__liveStream.send({ type: "collection", collection: "state", changes: [] });
         notice();
-        await wait(200);
+        await new Promise((resolve) => { setTimeout(resolve, 200); });
         notice();
-      }
-      await wait(1000);
+      });
+    } else if (second % 17 === 8) {
+      // Halfway between the notices: no state read brings it, only its event.
+      await expect(card, `second ${second}: the card says its progress`).toContainText(task.progress.text);
+      expect(boss.reads, `second ${second}: state reads since its event`).toBe(before);
     }
-  }, lines);
+    await page.waitForTimeout(1000);
+  }
   await drawn(page);
+  await expect(card, "the last progress").toContainText(lines.at(-1).progress.text);
   const now = await look(page);
   console.log(`a minute: ${boss.reads - reads} state reads, cards made ${JSON.stringify(now.made)}, `
     + `the card in view moved ${now.offset - was.offset} px`);

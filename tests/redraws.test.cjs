@@ -396,6 +396,26 @@ function reconcileCases() {
   Element.prototype.after = after;
   assert.equal(moves, 0);
 
+  // One row that moves down: only it moves, so text selected in any other row stays selected (a
+  // browser drops the selection of what leaves its place).
+  const order = (text) => draw([...text].map((id) => ({ id, name: id.toUpperCase() })));
+  for (const [from, to] of [["abc", "bac"], ["abcd", "bcad"], ["abcd", "bcda"], ["abc", "bxac"]]) {
+    order(from);
+    const moved = [];
+    const own = {};
+    for (const name of ["after", "before", "append", "prepend"]) {
+      own[name] = Element.prototype[name];
+      Element.prototype[name] = function counted(...rows) {
+        for (const r of rows) if (r instanceof Element && r.parentNode === list) moved.push(r.getAttribute("data-key"));
+        return own[name].apply(this, rows);
+      };
+    }
+    order(to);
+    Object.assign(Element.prototype, own);
+    assert.equal(keys().join(""), to);
+    assert.deepEqual(moved, ["a"], `${from} to ${to}: the rows moved`);
+  }
+
   // An update that answers a new row: it takes the old one's place, which is removed, and the
   // focus goes to its element of the same data-focus.
   const made = (item) => sandbox.el("li", {}, sandbox.el("button", { type: "button", "data-focus": "open", text: item.name }));
@@ -759,10 +779,12 @@ async function tasksPlaceCases() {
   warning.hidden = true;
   pane.append(warning);
   sandbox.state.approvals = [{ id: 1 }];
+  // Where the panes are under each other, the page scrolls, with `above` px of it over Tasks.
+  const page = { scrollTop: 0, clientHeight: 800, above: 0 };
   Element.prototype.getBoundingClientRect = function laidOut() {
     if (this === pane) return box(0, 800);
     if (this.matches(".pane-head")) return box(0, 40);
-    let top = 40 + (warning.hidden ? 0 : 90) - pane.scrollTop;
+    let top = 40 + (warning.hidden ? 0 : 90) - pane.scrollTop + page.above - page.scrollTop;
     for (const card of planCards()) {
       const height = heights.get(card.getAttribute("data-plan")) ?? 500;
       if (card === this) return box(top, height);
@@ -842,6 +864,49 @@ async function tasksPlaceCases() {
     await sandbox.loadMergeFreezeSetting();
   }, { changed: [99] });
   check(made[99], 1, "the merges held: the pull request step's card made");
+  // Reads that overlap, and one that a save overtakes: an older answer that comes last is dropped,
+  // so the setting and the card go on saying the same.
+  const api = sandbox.api;
+  const held = freeze;
+  const answers = [];
+  sandbox.api = () => new Promise((resolve, reject) => { answers.push({ resolve, reject }); });
+  const saysHeld = () => /held/i.test(card(99).textContent);
+  const agree = (want, what) => {
+    sandbox.flushRedraws();
+    check(Boolean(sandbox.state.mergeFreeze), want, `${what}: the setting says held`);
+    check(saysHeld(), want, `${what}: the card says held`);
+  };
+  agree(true, "before the reads");
+  const older = sandbox.loadMergeFreezeSetting();
+  const newer = sandbox.loadMergeFreezeSetting();
+  answers[1].resolve({ freeze: null });
+  await newer;
+  agree(false, "the newer read answered");
+  answers[0].resolve({ freeze: held });
+  await older;
+  agree(false, "the older read answered last");
+  const overtaken = sandbox.loadMergeFreezeSetting();
+  const save = sandbox.changeMergeFreezeSetting();
+  answers[3].resolve({ freeze: held });
+  await save;
+  answers[2].resolve({ freeze: null });
+  for (let i = 0; i < 5; i += 1) await null;
+  agree(true, "a read from before a save answered after it");
+  check(answers.length, 5, "and it is read again: reads and saves");
+  answers[4].resolve({ freeze: held });
+  await overtaken;
+  agree(true, "that read again answered");
+  // The newest read failed: the older one's answer is still the latest known.
+  const good = sandbox.loadMergeFreezeSetting();
+  const bad = sandbox.loadMergeFreezeSetting();
+  answers[6].reject(new Error("offline"));
+  await bad;
+  answers[5].resolve({ freeze: null });
+  await good;
+  agree(false, "the newest read failed");
+  sandbox.api = api;
+  await sandbox.loadMergeFreezeSetting();
+  agree(true, "read again");
   await reading("a card above comes", live([...plans, plan(200)]), { changed: [200] });
   await reading("a card above goes", live(plans), { changed: [200] });
   heights.set("159", 1700);
@@ -919,6 +984,29 @@ async function tasksPlaceCases() {
   live(found([140]))();
   sandbox.flushRedraws();
   check(document.activeElement.closest("[data-plan]")?.getAttribute("data-plan"), "140", "its card hidden by the find, the focus is in plan");
+  // A card that says the same is kept as the find hides it, and the browser takes the focus off it
+  // at once or only as it next renders; a focus that went elsewhere meanwhile stays there.
+  const elsewhere = document.createElement("button");
+  body.append(elsewhere);
+  for (const [what, during, want] of [
+    ["before the browser drops the focus", () => {}, "140"],
+    ["once the browser dropped the focus", () => { document.activeElement = body; }, "140"],
+    ["the focus moved elsewhere", () => elsewhere.focus(), "elsewhere"],
+  ]) {
+    sandbox.paneFindQuery = query;
+    sandbox.renderTasks({ rows: true });
+    const kept = card(130);
+    shared().focus();
+    sandbox.paneFindQuery = () => "findme";
+    sandbox.keepTasksPlace(() => {
+      sandbox.renderTasks({ rows: true });
+      during();
+    });
+    check(card(130) === kept && kept.matches(".pane-find-miss"), true, `${what}: its card is kept, hidden`);
+    const at = document.activeElement;
+    check(at === elsewhere ? "elsewhere" : at.closest("[data-plan]")?.getAttribute("data-plan"), want, `${what}: the focus is in`);
+  }
+  elsewhere.remove();
   sandbox.paneFindQuery = query;
   // The toggle of a group that goes: the focus goes to Tasks' heading, not to some card.
   live([...plans, task(5, "done", { finished_ms: NOW })])();
@@ -946,6 +1034,29 @@ async function tasksPlaceCases() {
   live(plans)();
   sandbox.flushRedraws();
   pane.scrollTop = 0;
+  // The panes under each other: the page scrolls. With Tasks wholly below the window, the reader is
+  // at what is above it, and nothing scrolls; a card's first pixel in view is enough to keep it.
+  const columns = sandbox.getComputedStyle;
+  sandbox.getComputedStyle = () => ({ overflowY: "visible" });
+  document.scrollingElement = page;
+  document.activeElement = body;
+  page.above = 2000;
+  const top = planCards()[0].getBoundingClientRect().top;
+  for (const [scrolled, want, what] of [
+    [300, 300, "Tasks far below the window"],
+    [top - 800, top - 800, "the first card right below the window"],
+    [top - 799, top - 299, "the first card's top in view"],
+  ]) {
+    page.scrollTop = scrolled;
+    live([...plans, plan(201)])();
+    sandbox.flushRedraws();
+    check(page.scrollTop, want, `${what}, a card that comes first leaves the page at`);
+    live(plans)();
+    sandbox.flushRedraws();
+  }
+  Object.assign(page, { scrollTop: 0, above: 0 });
+  sandbox.getComputedStyle = columns;
+  delete document.scrollingElement;
   planCards()[0].querySelector("summary").focus();
   live([...plans, plan(201)])();
   sandbox.flushRedraws();
