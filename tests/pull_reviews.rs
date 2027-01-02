@@ -109,6 +109,8 @@ enum Mode {
     ManyCiFiles,
     NoCiChange,
     ProtectedCi,
+    /// Its signed work grows a repository skill of the base to a size that still fits (#5014).
+    RepoSkill,
     ReportActivity,
     HoldForStatus,
     ReviewUpdates,
@@ -551,6 +553,7 @@ impl Executor for Reviewer {
                 | Mode::StopOnce
                 | Mode::ManyCiFiles
                 | Mode::ProtectedCi
+                | Mode::RepoSkill
                 | Mode::NoCiChange
                 | Mode::UiChange
                 | Mode::TestChange => {
@@ -1304,6 +1307,10 @@ impl Fixture {
             fs::write(clone.join("result.cjs"), "module.exports = 'broken';").unwrap();
             git(&clone, &["add", "round.test.cjs", "result.cjs"]);
         }
+        if mode == Mode::RepoSkill {
+            write_skill(&clone, &sized_skill("", ""));
+            git(&clone, &["add", "-f", "--", SKILL_FILE]);
+        }
         let package = matches!(mode, Mode::UiChange | Mode::TestChange);
         if package {
             for (file, text) in [
@@ -1348,6 +1355,9 @@ impl Fixture {
         if mode == Mode::ProtectedCi {
             fs::create_dir_all(wt.path.join(".proofkin")).unwrap();
             fs::write(wt.path.join(POLICY_FILE), "signed conventions\n").unwrap();
+        }
+        if mode == Mode::RepoSkill {
+            write_skill(&wt.path, &sized_skill("", SIGNED_SKILL));
         }
         let (work, _) = wt.commit("Signed work").await.unwrap();
         let signed = work.commit.clone().unwrap();
@@ -7933,6 +7943,185 @@ fn a_resumed_pull_request_without_its_peer_that_changes_proofkin_is_left_to_its_
                 "{output}"
             );
             assert_eq!(f.calls("MergeAttempt"), [json!({"head": f.signed})]);
+            f.shutdown().await;
+        },
+    );
+}
+
+/// The repository skill that the signed work of [`Mode::RepoSkill`] grows, and what it adds.
+const SKILL_FILE: &str = ".proofkin/skills/review.md";
+const SIGNED_SKILL: &str = "- Read the signed work's own tests first.\n";
+/// What a card says of that skill once main grew it by 441 bytes: it is 65,333 bytes at the
+/// pull request's head.
+const SKILL_OVER: &str = "repository skill .proofkin/skills/review.md would be 65,774 bytes once \
+                          merged into main, over the 65,536 byte limit";
+
+/// Skill [`SKILL_FILE`] with `first` before its rules and `last` after them, so git merges a
+/// change of each: 65,333 bytes with the signed work's alone.
+fn sized_skill(first: &str, last: &str) -> String {
+    let head = "---\nname: review\n---\n";
+    let mut rules = "- Keep this rule as it is.\n".repeat(2_500);
+    rules.truncate(65_333 - head.len() - SIGNED_SKILL.len() - 1);
+    format!("{head}{first}{rules}\n{last}")
+}
+
+fn write_skill(root: &Path, text: &str) {
+    let file = root.join(SKILL_FILE);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+impl Fixture {
+    /// Someone else pushes `text` as [`SKILL_FILE`] to main from a clone of their own: the
+    /// folder's clone doesn't have that commit, which this returns. Once in a test.
+    fn push_skill_to_main(&self, text: &str) -> String {
+        let other = self.contributor();
+        write_skill(&other, text);
+        git(&other, &["add", "-f", "--", SKILL_FILE]);
+        git(&other, &["commit", "-qm", "Grow the skill"]);
+        git(&other, &["push", "-q", "origin", "HEAD:main"]);
+        git(&other, &["rev-parse", "HEAD"])
+    }
+}
+
+/// 441 bytes of rules that main adds to the skill.
+fn base_growth() -> String {
+    format!("{}\n", "b".repeat(440))
+}
+
+impl MergePlan {
+    /// Waits for the card to report the pull request ready on base commit `base`.
+    async fn ready_on(&self, base: &str) -> Progress {
+        let on_base = || {
+            let updates = self.updates.lock().unwrap();
+            let ready = |p: &&Progress| {
+                (p.ready_pull_request.as_ref()).is_some_and(|ready| ready.base_commit == base)
+            };
+            updates.iter().rfind(ready).cloned()
+        };
+        wait_for("the card to be ready on the new base", || {
+            on_base().is_some() || self.task.is_finished()
+        })
+        .await;
+        on_base().expect("the card was ready on the new base")
+    }
+
+    fn last(&self) -> Progress {
+        self.updates.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+/// Issue #5014: a plan's pull request changes a repository skill that fits at its head. Main
+/// then grows the skill too, and git merges the two cleanly into one over the limit: the card
+/// says which skill, its merged size and the limit while the pull request still waits for its
+/// owner to merge it.
+#[test]
+fn a_plan_pull_request_whose_merge_makes_a_skill_too_large_says_so_before_its_owner_merges_it() {
+    with_fake_gh(
+        "a_plan_pull_request_whose_merge_makes_a_skill_too_large_says_so_before_its_owner_merges_it",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RepoSkill, Vec::new()).await;
+            let at_head = ["cat-file", "-s", &format!("{}:{SKILL_FILE}", f.signed)];
+            assert_eq!(bare_git(&f.reviewer.origin, &at_head), "65333");
+            let (_, run) = f.merge_plan(PlanMerge::Owner, true, "", false);
+            let fits = run.ready_on(&f.reviewer.initial.clone()).await;
+            assert_eq!(fits.skill_sizes, None, "{}", fits.text);
+            let base = f.push_skill_to_main(&sized_skill(&base_growth(), ""));
+            let over = run.ready_on(&base).await;
+            assert!(over.text.contains(SKILL_OVER), "{}", over.text);
+            assert!(over.warnings.iter().any(|w| w.starts_with(SKILL_OVER)));
+            assert!(over.merge_owner, "it is still its owner's to merge");
+            f.waits_for_owner(run, SKILL_OVER).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #5014: with automatic merges on, the card says so beside why the boss left the merge
+/// to its owner, and, once, while the merge is held, though the boss's words take the place of
+/// its agent's then.
+#[test]
+fn a_skill_a_plans_merge_makes_too_large_stays_on_the_card_while_the_merge_is_held() {
+    with_fake_gh(
+        "a_skill_a_plans_merge_makes_too_large_stays_on_the_card_while_the_merge_is_held",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RepoSkill, Vec::new()).await;
+            f.push_skill_to_main(&sized_skill(&base_growth(), ""));
+            let pauses = RunPauses::default();
+            let (_, run) = f.proofkin_plan(false, pauses.clone());
+            let left = left_for(
+                &run,
+                "the boss left the merge to you: it changes .proofkin/",
+            )
+            .await;
+            assert!(left.text.contains(SKILL_OVER), "{}", left.text);
+            assert!(pauses.hold_merge("ship", "you"));
+            run.says("merge held by you").await;
+            let held = run.last();
+            assert_eq!(held.text.matches(SKILL_OVER).count(), 1, "{}", held.text);
+            assert!(pauses.release_merge("ship"));
+            wait_for("the hold's words to go", || {
+                !run.last().text.contains("merge held by you")
+            })
+            .await;
+            let freed = run.last();
+            assert_eq!(freed.text.matches(SKILL_OVER).count(), 1, "{}", freed.text);
+            f.waits_for_owner(run, SKILL_OVER).await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #5014: no warning of a skill too large on main that the pull request leaves alone.
+#[test]
+fn a_plan_pull_request_that_leaves_a_too_large_skill_alone_has_no_size_warning() {
+    with_fake_gh(
+        "a_plan_pull_request_that_leaves_a_too_large_skill_alone_has_no_size_warning",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::Off, Vec::new()).await;
+            let (_, run) = f.merge_plan(PlanMerge::Owner, true, "", false);
+            let base = f.push_skill_to_main(&sized_skill(&base_growth(), SIGNED_SKILL));
+            let said = run.ready_on(&base).await;
+            assert_eq!(said.skill_sizes, None, "{}", said.text);
+            assert!(!said.text.contains("repository skill"), "{}", said.text);
+            f.waits_for_owner(run, "ready for you to merge").await;
+            f.shutdown().await;
+        },
+    );
+}
+
+/// Issue #5014: the boss, watching a plan's pull request whose peer is gone, measures the skill
+/// in its own clone, for which it fetches main's new commit.
+#[test]
+fn a_boss_that_watches_a_plan_pull_request_alone_says_a_skill_its_merge_makes_too_large() {
+    with_fake_gh(
+        "a_boss_that_watches_a_plan_pull_request_alone_says_a_skill_its_merge_makes_too_large",
+        async |gh| {
+            let mut f = Fixture::new(gh, Mode::RepoSkill, Vec::new()).await;
+            let clone = f.dir.path().join("boss-clone");
+            let (from, to) = (f.reviewer.origin.to_str(), clone.to_str());
+            git(f.dir.path(), &["clone", "-q", from.unwrap(), to.unwrap()]);
+            let base = f.push_skill_to_main(&sized_skill(&base_growth(), ""));
+            let profile = Profile::open_in(f.profile.dir.parent().unwrap(), "boss").unwrap();
+            let repos = vec![Repo {
+                name: "app".into(),
+                slug: "acme/app".into(),
+                host: "github.com".into(),
+                path: clone.clone(),
+                branch: "main".into(),
+            }];
+            RepoStore { repos }.save(&profile.repos_path()).unwrap();
+            let ship = "ship after impl pr @worker:app update=off comments=off ci=off";
+            let run = f.unattended_plan_in(&[ship], RunContext::default());
+            run.says(SKILL_OVER).await;
+            let said = run.last();
+            assert!(said.warnings.iter().any(|w| w.contains(SKILL_OVER)));
+            assert_eq!(git(&clone, &["rev-parse", "origin/main"]), base);
+            assert!(f.calls("MergeAttempt").is_empty());
+            assert!(!run.task.is_finished());
+            f.state["state"] = json!("MERGED"); // The owner merges it on GitHub.
+            f.save();
+            assert!(matches!(run.finish().await, StepState::Done { .. }));
             f.shutdown().await;
         },
     );

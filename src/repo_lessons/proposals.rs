@@ -2903,6 +2903,49 @@ pub(super) mod tests {
             .map(|_| ())
     }
 
+    /// Issue #5014.
+    #[tokio::test]
+    async fn a_lessons_pull_request_whose_lessons_no_longer_fit_makes_way_for_a_compaction() {
+        let mut g = gathering().await;
+        let (github, rewrite) = full_skill(&mut g, 60_000, 50_000).await;
+        let lesson = waiting(20, LOCK, 0);
+        // As after a compaction, which a small queue needn't wait for.
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.lessons = vec![lesson.clone()];
+            store.compaction.flush_after = Some(g.merged.clone());
+        })
+        .unwrap();
+        let model = Scripted::new(&[rewrite]);
+        compact(&g, &github, &model).await.unwrap();
+        assert_eq!(
+            super::super::open_pull(&g.profile, &g.repo)
+                .unwrap()
+                .unwrap()
+                .number,
+            31
+        );
+
+        let text = std::fs::read_to_string(g.repo.path.join(SKILL)).unwrap();
+        let grown = format!("Use `src/lib.rs`.{}", "x".repeat(5_530));
+        let text = text.replacen("Use `src/lib.rs`.", &grown, 1);
+        assert_eq!(lf_bytes(text.as_bytes()), 65_530);
+        github.moved(&merge_skill(&g, text.strip_suffix('\n').unwrap()).await);
+        compact(&g, &github, &model).await.unwrap();
+        assert!(model.asked().is_empty());
+        let calls = github.calls();
+        let of = |what: &str| calls.iter().filter(|call| call.starts_with(what)).count();
+        assert_eq!((of("commented on #31"), of("closed #31")), (1, 1));
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        assert!(store.pull.is_none() && store.rejected.is_empty());
+        assert_eq!(store.lessons, std::slice::from_ref(&lesson));
+
+        compact(&g, &github, &model).await.unwrap();
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let open = store.pull.unwrap();
+        assert!(open.compaction && open.number == 32);
+        assert_eq!(store.lessons, [lesson]);
+    }
+
     /// The skill the one open compaction proposes, once it is checked to hold each lesson that
     /// [`full_skill`]'s rewrite doesn't drop, with its evidence.
     async fn compacted_skill(g: &Gathering, github: &FakeGithub) -> String {

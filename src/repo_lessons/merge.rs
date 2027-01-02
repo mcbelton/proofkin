@@ -8,7 +8,10 @@
 //!   merge freeze or failing-main hold applies;
 //! - it changes only the development skill's Lessons section, with lines the boss proposed or
 //!   its owner's edits or removals of them. Anything else (another file or submodule, another
-//!   section, a link, a line the boss didn't propose) leaves it to its owner, with the reason;
+//!   section, a link, a line the boss didn't propose) leaves it to its owner, with the reason.
+//!   So does a skill over its size limit, as the merge into the base as it is now makes it.
+//!   Each look measures that first, even at a head whose checks passed, and says so on the pull
+//!   request ([`Follow::check_size`]);
 //! - each line left passes the lesson checks again: it cites its evidence and its trailing
 //!   `(evidence: …)` names nothing else, and it doesn't tell a task to skip or weaken tests or
 //!   checks, approve or merge on its own, push to the default branch, or reach secrets or the
@@ -35,6 +38,7 @@
 //! text it is about. Its CI failing goes to the feed too (#2810): once per head, with the
 //! failing checks' names and its link; the boss doesn't merge it while they fail.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -49,12 +53,14 @@ use super::proposals::{
     with_lessons,
 };
 use super::{
-    Github, Lesson, MAX_SKILL_BYTES, RepairState, Store, development_skill, git, git_output,
-    git_stdout, has_commit, lf_bytes, line, scope, takeover,
+    Github, Lesson, MAX_SKILL_BYTES, OWN_STATUS_FAILED, RepairState, Store, development_skill, git,
+    git_output, git_stdout, has_commit, lf_bytes, line, scope, takeover,
 };
 use crate::Profile;
 use crate::github::{MergeRefusal, MergeStart, Repo};
 use crate::project::StepRepo;
+use crate::pulls::CommitStatus;
+use crate::repository_skills::merged_skill_bytes;
 use crate::worktree::Worktree;
 
 /// How long, in seconds, a lessons pull request stays ready before the boss merges it under
@@ -74,6 +80,9 @@ const OFF: &str = "left to you: the boss doesn't merge this repository's lessons
                    (merge off)";
 const CHECKING: &str = "waiting for GitHub checks to finish";
 const CI_STARTING: &str = "waiting for GitHub checks to start";
+const CONFLICTS: &str = "in conflict with its base: waiting for GitHub to check it";
+/// How the `proofkin` status the boss sets for a merged skill over its limit starts (#5014).
+const OVERSIZE: &str = "The merged skill would be ";
 pub(super) const RECHECK: &str = "waiting for the boss to check GitHub again";
 const ASKING: &str = "ready: waiting for your approval";
 const APPROVED: &str = "approved: the boss checks it again before merging";
@@ -322,6 +331,10 @@ pub struct Following {
     /// (#4732), while that peer says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_taken: Option<String>,
+    /// The head whose `proofkin` status the boss failed because the merged skill would be over
+    /// its limit, and that skill's bytes, as it said on the pull request (#5014).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oversize: Option<(String, u64)>,
 }
 
 impl Following {
@@ -563,6 +576,12 @@ pub(super) async fn follow(
     if let Some(stays) = follow.leave_queue().await? {
         return Ok(stays);
     }
+    // Before its readiness, which waits while the boss's own status fails. Its owner can merge
+    // one the boss doesn't, so they hear of it too.
+    let may_change = mode != MergeMode::Off && pull.following.held.is_none();
+    if let Some(followed) = follow.check_size(may_change).await? {
+        return Ok(followed);
+    }
     if mode == MergeMode::Off {
         follow.wait(OFF.into())?;
         return Ok(Followed::default());
@@ -695,7 +714,15 @@ impl Follow<'_> {
         if let Some(followed) = follow.check_again(&head).await? {
             return Ok(followed);
         }
-        let lines = match follow.gate(&base, &head).await? {
+        // Unrelated histories have no merge to measure.
+        merge_base(repo, &head, &base).await?;
+        // Its base may have grown since it forked (#5014).
+        let size = merged_skill_bytes(&repo.path, &base, &head, &pull.file).await?;
+        let gate = match size {
+            Some(bytes) if bytes > MAX_SKILL_BYTES => Gate::Left(over_limit(bytes, repo)),
+            _ => follow.gate(&base, &head).await?,
+        };
+        let lines = match gate {
             Gate::Left(reason) => {
                 if matches!(readiness, Readiness::Repair(_)) {
                     // A repair that changed more than lessons stops here (#2816).
@@ -720,6 +747,11 @@ impl Follow<'_> {
             return follow.remove(&head, &lines, &failing).await;
         }
         let (id, ready, passed) = match readiness {
+            // In conflict, as its base moved since GitHub answered: its merged size isn't known.
+            Readiness::Ready { .. } if size.is_none() => {
+                follow.wait(CONFLICTS.into())?;
+                return Ok(Followed::default());
+            }
             Readiness::Ready { id, head, passed } => (id, head, passed),
             Readiness::Outdated(_) => return follow.update(&base, &head, &lines).await,
             Readiness::Repair(needs) if needs.head == head => {
@@ -1024,8 +1056,256 @@ impl Follow<'_> {
         takeover::withdrawn(self.profile, self.repo, self.pull.number, self.workers)
     }
 
+    /// Measures the development skill as merging the pull request now would make it, though its
+    /// head didn't change and its checks passed: its base may have grown since (#5014). Over the
+    /// limit, it says so on the pull request and fails the head's `proofkin` status; then, when
+    /// the boss `may_change` it, drops its newest lessons or leaves it to its owner. None to
+    /// follow it on.
+    async fn check_size(&self, may_change: bool) -> Result<Option<Followed>> {
+        let (github, repo, pull) = (self.github, self.repo, self.pull);
+        let base = github.fetch(repo).await?;
+        let head = github.fetch_branch(repo, &pull.branch).await?;
+        if common_ancestor(repo, &head, &base).await?.is_none() {
+            // Git won't merge it: the look at its new head says so, once it has dropped approvals.
+            return Ok(None);
+        }
+        let Some(bytes) = merged_skill_bytes(&repo.path, &base, &head, &pull.file).await? else {
+            // In conflict: it can't merge, and how large it would be isn't known.
+            return Ok(None);
+        };
+        if bytes <= MAX_SKILL_BYTES {
+            self.size_fits(&head, bytes).await?;
+            return Ok(None);
+        }
+        if self.withdrawn()? {
+            return Ok(None);
+        }
+        self.warn_size(&head, bytes).await?;
+        // A running repair round may push on the same head.
+        if !may_change || pull.repair_runs() {
+            return Ok(None);
+        }
+        self.saw(Some(head.clone()))?;
+        if !pull.compaction
+            && let Gate::Lines(lines) = self.gate(&base, &head).await?
+            && !lines.is_empty()
+        {
+            return self.shrink(&base, &head, &lines, bytes).await.map(Some);
+        }
+        self.leave(&head, &over_limit(bytes, repo)).await.map(Some)
+    }
+
+    /// Says on the pull request that the skill would be `bytes` once merged at `head`, and fails
+    /// that head's `proofkin` status: once for each head and size.
+    async fn warn_size(&self, head: &str, bytes: u64) -> Result<()> {
+        let (github, repo, pull) = (self.github, self.repo, self.pull);
+        let said = (head.to_owned(), bytes);
+        if pull.following.oversize.as_ref() == Some(&said) {
+            return Ok(());
+        }
+        let status = format!(
+            "{OVERSIZE}{bytes} bytes, over the {MAX_SKILL_BYTES} byte limit: {}",
+            pull.file
+        );
+        github
+            .set_status(repo, head, CommitStatus::Failure, &status)
+            .await?;
+        let comment = format!(
+            "Don't merge this yet: {} would be {bytes} bytes once merged into {} as it is now, \
+             over the {MAX_SKILL_BYTES} byte limit, and tasks would go without it. It needs fewer \
+             lessons here, or more room in the skill there. The boss measures it again at each \
+             look, and its `proofkin` status passes again once it fits and the other checks pass.",
+            crate::outbound::code_span(&pull.file, 0),
+            crate::outbound::code_span(&repo.branch, 0)
+        );
+        github.comment(repo, pull, &comment).await?;
+        self.following(|following| following.oversize = Some(said))?;
+        Ok(())
+    }
+
+    /// The skill fits, at `bytes`, once merged at `head`: when the boss had failed that head's
+    /// `proofkin` status for its size, it restores the failure that replaced, if any, or else
+    /// passes it once GitHub's checks did.
+    async fn size_fits(&self, head: &str, bytes: u64) -> Result<()> {
+        let (github, repo, pull) = (self.github, self.repo, self.pull);
+        let Some((failed, _)) = &pull.following.oversize else {
+            return Ok(());
+        };
+        if failed == head {
+            let endpoint = format!("repos/{}/commits/{head}/statuses?per_page=100", repo.slug);
+            let statuses = github.read(&endpoint).await?;
+            let mut own = Vec::new();
+            for status in statuses
+                .as_array()
+                .context("GitHub didn't list the head's statuses")?
+            {
+                if status["context"] == "proofkin" {
+                    let failed = status["state"] == "failure" || status["state"] == "error";
+                    let said = status["description"].as_str().unwrap_or_default();
+                    own.push((failed, said.to_owned()));
+                }
+            }
+            if own
+                .first()
+                .is_some_and(|(_, said)| said.starts_with(OVERSIZE))
+            {
+                own.retain(|(_, said)| !said.starts_with(OVERSIZE));
+                let (state, description) = match own.into_iter().next() {
+                    Some((true, said)) => (CommitStatus::Failure, said),
+                    _ => {
+                        let readiness = github.readiness(repo, pull).await?;
+                        // A repository without CI never starts a check.
+                        if !matches!(&readiness, Readiness::Waiting(why)
+                            if why == OWN_STATUS_FAILED || why == CI_STARTING)
+                        {
+                            return Ok(());
+                        }
+                        let fits = format!(
+                            "The merged skill is {bytes} bytes, within the {MAX_SKILL_BYTES} byte \
+                             limit"
+                        );
+                        (CommitStatus::Success, fits)
+                    }
+                };
+                github.set_status(repo, head, state, &description).await?;
+            }
+        }
+        self.following(|following| following.oversize = None)?;
+        Ok(())
+    }
+
+    /// Drops the newest of its lessons, whose `lines` are all it adds at `head`, until the skill,
+    /// `bytes` once merged into `base`, fits. They go back to the front of the queue, as none of
+    /// them is rejected. When none fits, closes it, so that a compaction can make room.
+    async fn shrink(
+        &self,
+        base: &str,
+        head: &str,
+        lines: &[(usize, String)],
+        bytes: u64,
+    ) -> Result<Followed> {
+        let (github, repo, pull, now) = (self.github, self.repo, self.pull, self.now);
+        let reason = over_limit(bytes, repo);
+        let mut newest: Vec<&(usize, String)> = lines.iter().collect();
+        newest.sort_unstable_by_key(|(lesson, _)| Reverse(*lesson));
+        let mut left = bytes;
+        let mut gone = Vec::new();
+        for (lesson, line) in newest {
+            if left <= MAX_SKILL_BYTES {
+                break;
+            }
+            left = left.saturating_sub(line.len() as u64 + 1);
+            gone.push((*lesson, line.as_str()));
+        }
+        gone.reverse();
+        let back: Vec<Lesson> = gone
+            .iter()
+            .map(|(lesson, _)| pull.lessons[*lesson].clone())
+            .collect();
+        let ids: Vec<&str> = back.iter().map(|lesson| lesson.id.as_str()).collect();
+        let waits = plural(back.len(), "newest lesson", "newest lessons");
+        let closes = gone.len() == lines.len();
+        let mut note = String::new();
+        let said = if closes {
+            let text = file_at(&repo.path, base, &pull.file).await?;
+            if lf_bytes(text.as_bytes()) > MAX_SKILL_BYTES {
+                let reason = format!("{reason}, which it is over without these lessons too");
+                return self.leave(head, &reason).await;
+            }
+            // Saved first: a close the boss didn't record would reject its lessons.
+            Store::update(&self.profile.dir, repo, |store| {
+                if store
+                    .pull
+                    .take_if(|open| open.number == pull.number)
+                    .is_none()
+                {
+                    return;
+                }
+                store.lessons.splice(0..0, back.iter().cloned());
+                store.reject(
+                    pull.lessons
+                        .iter()
+                        .filter(|lesson| !ids.contains(&lesson.id.as_str()))
+                        .map(|lesson| Rejected {
+                            lesson: lesson.clone(),
+                            why: REMOVED.to_owned(),
+                            pull_request: pull.url.clone(),
+                            rejected_unix: now,
+                        }),
+                );
+                store.compaction.observe(&text);
+                store.compaction.size_refused(now, &mut note);
+            })?;
+            let comment = format!(
+                "Closed by the boss: {reason}, and none of its lessons fits. Closing it rejects \
+                 none of them: they wait for a compaction to make room."
+            );
+            if let Err(error) = github.close(repo, pull, &comment).await {
+                let error = line(&format!("{error:#}"));
+                note += &format!(". The boss couldn't close it: {error}");
+            }
+            format!(
+                "Closed lessons pull request {} of {}: {reason}, and none of its lessons fits. \
+                 They wait for a compaction to make room{note}",
+                pull.url, repo.slug
+            )
+        } else {
+            let after = file_at(&repo.path, head, &pull.file).await?;
+            let dropped: Vec<&str> = gone.iter().map(|(_, line)| *line).collect();
+            let content = without(&after, &dropped);
+            let message = format!("Remove the {waits}: {reason}");
+            let commit =
+                commit_file(self.profile, repo, head, &pull.file, &content, &message).await?;
+            let fits = merged_skill_bytes(&repo.path, base, &commit, &pull.file).await?;
+            if fits.is_none_or(|bytes| bytes > MAX_SKILL_BYTES) {
+                return self.leave(head, &reason).await;
+            }
+            github
+                .push_on(repo, &pull.branch, head, &commit)
+                .await
+                .with_context(|| format!("pushing on {}", pull.branch))?;
+            Store::update(&self.profile.dir, repo, |store| {
+                let open = store.pull.as_mut();
+                let Some(open) = open.filter(|open| open.number == pull.number) else {
+                    return;
+                };
+                open.lessons
+                    .retain(|lesson| !ids.contains(&lesson.id.as_str()));
+                open.commit = commit.clone();
+                open.size_warning = size_warning(&content, &content);
+                open.following.head = None;
+                open.following.ready = None;
+                open.following.waiting = Some(format!(
+                    "its {waits} went back to the queue: waiting for GitHub to check it"
+                ));
+                store.lessons.splice(0..0, back.iter().cloned());
+                store.compaction.size_refused(now, &mut note);
+            })?;
+            format!(
+                "Lessons pull request {} of {}: {reason}, so the boss put its {waits} back in the \
+                 queue{note}",
+                pull.url, repo.slug
+            )
+        };
+        let text: Vec<&str> = gone.iter().map(|(_, line)| *line).collect();
+        audit(
+            self.profile,
+            repo,
+            self.by,
+            &text.join("\n"),
+            format!(
+                "development lessons {} of {} put back in the queue, {} {}: {reason}",
+                ids.join(", "),
+                repo.slug,
+                if closes { "closing" } else { "removed from" },
+                pull.url
+            ),
+        );
+        Ok(Followed::said(said))
+    }
+
     /// Whether its diff from `base` at `head` changes only the development skill's Lessons
-    /// section, with lines of its lessons (see the module's docs).
+    /// section, with lines of its lessons (see the module's docs). Its callers measure the skill.
     async fn gate(&self, base: &str, head: &str) -> Result<Gate> {
         let (repo, pull) = (self.repo, self.pull);
         let fork = merge_base(repo, head, base).await?;
@@ -1043,12 +1323,6 @@ impl Follow<'_> {
         }
         let before = file_at(&repo.path, fork, &pull.file).await?;
         let after = file_at(&repo.path, head, &pull.file).await?;
-        let size = lf_bytes(after.as_bytes());
-        if size > MAX_SKILL_BYTES {
-            return left(&format!(
-                "the development skill would be {size} bytes, over the {MAX_SKILL_BYTES} byte limit"
-            ));
-        }
         let (outside_before, section_before) = split(&before);
         let (outside_after, section_after) = split(&after);
         if outside_before != outside_after {
@@ -1681,6 +1955,15 @@ impl Follow<'_> {
     }
 }
 
+/// Why a lessons pull request of `repo` can't merge when the skill would then be `bytes`.
+fn over_limit(bytes: u64, repo: &Repo) -> String {
+    format!(
+        "the development skill would be {bytes} bytes once merged into {}, over the \
+         {MAX_SKILL_BYTES} byte limit",
+        repo.branch
+    )
+}
+
 /// The first 12 characters of `commit`.
 pub(super) fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
@@ -1877,6 +2160,8 @@ fn negated(before: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::super::Cited;
     use super::super::proposals::{line_of, tend_as};
     use super::super::tests::{FakeGithub, Gathering, gathering, run_git};
@@ -3072,6 +3357,209 @@ mod tests {
                 .unwrap()
                 .rejected
                 .is_empty()
+        );
+    }
+
+    /// Lessons pull request #31, ready at a head whose skill is 65,333 bytes: GitHub, its branch,
+    /// and the skill its base has once its rules grew by some bytes, which conflicts with no
+    /// lesson.
+    async fn nearly_full(
+        g: &Gathering,
+        now: u64,
+    ) -> (Arc<FakeGithub>, String, impl Fn(usize) -> String) {
+        let lines: Vec<String> = (0..5)
+            .map(|n| line_of(&lesson(n, TEXTS[n as usize], now)))
+            .collect();
+        let text = |top: usize| {
+            let rules = "Run `make test` before you finish.\n".repeat(20);
+            format!("---\nname: app-dev\n---\n{}\n{rules}", "x".repeat(top))
+        };
+        let top = 65_333 - with_lessons(&text(0), &lines).len();
+        let github = Arc::new(FakeGithub::new(&commit_on_main(g, &text(top)).await));
+        let branch = opened(g, &github, now).await;
+        let head = github.branch(&branch).unwrap();
+        let at_head = file_at(&g.repo.path, &head, SKILL).await.unwrap();
+        assert_eq!(at_head.len(), 65_333);
+        github.ready(31, "ready");
+        (github, branch, move |grown| text(top + grown))
+    }
+
+    /// The `proofkin` statuses of `head`, newest first: each its state and description.
+    async fn own_statuses(github: &FakeGithub, head: &str) -> Vec<(String, String)> {
+        let endpoint = format!("repos/acme/app/commits/{head}/statuses?per_page=100");
+        let listed = github.read(&endpoint).await.unwrap();
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|status| (text(&status["state"]), text(&status["description"])))
+            .collect()
+    }
+
+    fn comments(github: &FakeGithub) -> Vec<String> {
+        let calls = github.calls();
+        let said = calls.iter().filter(|call| call.starts_with("commented"));
+        said.cloned().collect()
+    }
+
+    /// Issue #5014: each look measures the merged skill again, though the head didn't change and
+    /// its checks passed. Too large, its status fails and the pull request says so once for each
+    /// size, whether or not the boss merges it; the status passes again only once the skill fits,
+    /// could be measured and the other checks pass.
+    #[tokio::test]
+    async fn a_base_that_grew_fails_the_status_of_an_unchanged_head_until_the_skill_fits_again() {
+        let g = gathering().await;
+        let now = crate::runs::unix_now();
+        let (github, branch, text) = nearly_full(&g, now).await;
+        let head = github.branch(&branch).unwrap();
+        tend(&g, &github, MergeMode::Off, now).await;
+        assert!(own_statuses(&github, &head).await.is_empty());
+        assert!(comments(&github).is_empty());
+
+        for (n, grown, merged) in [(1, 441, "65774"), (2, 204, "65537")] {
+            github.moved(&commit_on_main(&g, &text(grown)).await);
+            for _ in 0..3 {
+                tend(&g, &github, MergeMode::Off, now).await;
+            }
+            let statuses = own_statuses(&github, &head).await;
+            assert_eq!((statuses.len(), statuses[0].0.as_str()), (n, "failure"));
+            let said = comments(&github);
+            assert_eq!(said.len(), n, "{said:?}");
+            for part in [SKILL, merged, "65536"] {
+                assert!(statuses[0].1.contains(part), "{statuses:?}");
+                assert!(said[n - 1].contains(part), "{said:?}");
+            }
+        }
+
+        let fits = commit_on_main(&g, &text(203)).await;
+        github.moved(&"0".repeat(40));
+        let boss = boss();
+        let unmeasured = tend_as(&*github, &g.profile, &g.repo, &boss, MergeMode::Off, now);
+        assert!(unmeasured.await.is_err());
+        github.moved(&fits);
+        github.ci_fails(31, &["test"]);
+        tend(&g, &github, MergeMode::Off, now).await;
+        assert_eq!(own_statuses(&github, &head).await.len(), 2);
+
+        github.ready(31, "ready");
+        for _ in 0..2 {
+            tend(&g, &github, MergeMode::Off, now).await;
+        }
+        let statuses = own_statuses(&github, &head).await;
+        assert_eq!((statuses.len(), statuses[0].0.as_str()), (3, "success"));
+        assert!(statuses[0].1.contains("65536"), "{statuses:?}");
+        assert_eq!(comments(&github).len(), 2);
+        assert_eq!(github.branch(&branch), Some(head));
+    }
+
+    #[tokio::test]
+    async fn a_skill_that_fits_again_keeps_the_failed_status_its_head_had_before() {
+        let g = gathering().await;
+        let now = crate::runs::unix_now();
+        let (github, branch, text) = nearly_full(&g, now).await;
+        let head = github.branch(&branch).unwrap();
+        let refused = "The repair changed more than lessons";
+        github
+            .set_status(&g.repo, &head, CommitStatus::Failure, refused)
+            .await
+            .unwrap();
+        for grown in [441, 0] {
+            github.moved(&commit_on_main(&g, &text(grown)).await);
+            tend(&g, &github, MergeMode::Off, now).await;
+        }
+        let statuses = own_statuses(&github, &head).await;
+        assert!(statuses[1].1.contains("65774"), "{statuses:?}");
+        assert_eq!(statuses[0], ("failure".into(), refused.into()));
+    }
+
+    /// Issue #5014: the boss drops only as many of the newest lessons as it must, rejects none,
+    /// and merges the rest.
+    #[tokio::test]
+    async fn the_newest_lessons_go_back_to_the_queue_until_the_merged_skill_fits() {
+        let g = gathering().await;
+        let now = crate::runs::unix_now();
+        let (github, branch, text) = nearly_full(&g, now).await;
+        let all = open_pull(&g).unwrap().lessons;
+        let base = commit_on_main(&g, &text(441)).await;
+        github.moved(&base);
+        let later = lesson(7, "Name each new test for what it proves.", now);
+        Store::update(&g.profile.dir, &g.repo, |store| {
+            store.lessons = vec![later.clone()]
+        })
+        .unwrap();
+
+        let said = tend(&g, &github, MergeMode::Auto, now).await;
+        assert!(said[0].contains("65774 bytes"), "{said:?}");
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let kept = store.pull.unwrap().lessons;
+        assert_eq!(kept, all[..kept.len()]);
+        assert_eq!(store.lessons, [&all[kept.len()..], &[later]].concat());
+        assert!(store.rejected.is_empty());
+        let head = github.branch(&branch).unwrap();
+        let size = merged_skill_bytes(&g.repo.path, &base, &head, SKILL).await;
+        let size = size.unwrap().unwrap();
+        let next = line_of(&all[kept.len()]).len() as u64 + 1;
+        assert!(size <= MAX_SKILL_BYTES && size + next > MAX_SKILL_BYTES);
+        let lines: Vec<String> = kept.iter().map(line_of).collect();
+        assert_eq!(
+            file_at(&g.repo.path, &head, SKILL).await.unwrap(),
+            with_lessons(&text(0), &lines)
+        );
+
+        assert!(tend(&g, &github, MergeMode::Auto, now).await.is_empty());
+        let said = tend(&g, &github, MergeMode::Auto, now + GRACE).await;
+        assert!(said[0].starts_with("Merged"), "{said:?}");
+        assert_eq!(comments(&github).len(), 1);
+    }
+
+    /// Issue #5014: a lessons pull request that fits at its head, 65,333 bytes, isn't merged once
+    /// its base grew, even while the boss looks, so that the merged skill doesn't fit, which its
+    /// head doesn't show. One that fits to the byte merges, and one in conflict, whose merged size
+    /// isn't known, waits.
+    #[tokio::test]
+    async fn the_gate_measures_the_skill_as_merged_into_the_base_as_it_is_now() {
+        let g = gathering().await;
+        let now = crate::runs::unix_now();
+        let (github, branch, text) = nearly_full(&g, now).await;
+        let head = github.branch(&branch).unwrap();
+
+        for (grown, merged) in [(441, 65_774), (204, 65_537)] {
+            let grown = commit_on_main(&g, &text(grown)).await;
+            github.moved(&commit_on_main(&g, &text(0)).await);
+            let base = github.clone();
+            github.meanwhile(move || base.moved(&grown));
+            let why = format!(
+                "the development skill would be {merged} bytes once merged into main, over the \
+                 65536 byte limit"
+            );
+            assert_eq!(
+                tend(&g, &github, MergeMode::Auto, now + 2 * GRACE).await,
+                [format!(
+                    "Lessons pull request {URL} of acme/app: the boss leaves its merge to you: \
+                     {why}"
+                )]
+            );
+            let waiting = open_pull(&g).unwrap().following.waiting;
+            assert_eq!(waiting, Some(format!("{LEFT}{why}")));
+        }
+
+        let conflicting = format!("{}Run `make lint` too.\n", text(0));
+        github.moved(&commit_on_main(&g, &conflicting).await);
+        let said = tend(&g, &github, MergeMode::Auto, now + 2 * GRACE).await;
+        assert!(said.is_empty(), "{said:?}");
+        let waiting = open_pull(&g).unwrap().following.waiting;
+        assert_eq!(waiting.as_deref(), Some(CONFLICTS));
+        assert!(!github.calls().iter().any(|call| call.starts_with("merged")));
+        assert_eq!(github.branch(&branch), Some(head));
+
+        github.moved(&commit_on_main(&g, &text(203)).await);
+        let at = now + 3 * GRACE;
+        assert!(tend(&g, &github, MergeMode::Auto, at).await.is_empty());
+        let said = tend(&g, &github, MergeMode::Auto, at + GRACE).await;
+        assert!(
+            said[0].starts_with("Merged lessons pull request"),
+            "{said:?}"
         );
     }
 

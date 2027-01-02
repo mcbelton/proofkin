@@ -42,6 +42,7 @@ use crate::pulls::ci::CheckLimits;
 use crate::pulls::retry::{PullRef, PullWork, Watching};
 use crate::pulls::review_records::{ReviewRecord, ReviewRecords, Side};
 use crate::pulls::reviews::{self, DeclineDecision};
+use crate::pulls::skill_sizes::SkillSizes;
 use crate::pulls::{
     BaseChanged, BatchCi, ChangedFile, ChecksVerdict, ChecksWait, MergeHost, MergeWrite, PullBase,
 };
@@ -2043,7 +2044,18 @@ impl Merges {
         let Some(pull) = self.pulls.get_mut(step) else {
             return;
         };
+        // A skill its merge makes too large (#5014) is said once, whoever's words the card shows.
+        let sizes = progress.skill_sizes.as_deref().map(str::to_owned);
+        if let (Some(sizes), Some(ready)) = (&sizes, ready(progress))
+            && let Some(at) = ready_note(&progress.text, ready)
+        {
+            let after = progress.text[at.end..].replacen(&format!("; {sizes}"), "", 1);
+            progress.text.replace_range(at.end.., &after);
+        }
         show_ready_note(pull, progress);
+        if let Some(sizes) = &sizes {
+            super::placement::add_note(&mut progress.text, sizes);
+        }
         // Who merges it, and by which setting (#4620): the boss's own word, whatever the
         // folder's agent sent.
         progress.merge_by = pull
@@ -5897,6 +5909,8 @@ pub(super) async fn watch_without_peer(
     let mut queue = UnattendedQueue::new(profile, ctx, &step.id, (host, slug), pr);
     // The ready head it last saw, and since when (#4770).
     let mut ready_seen = (String::new(), 0);
+    // The repository skills its merge makes too large (#5014).
+    let mut skill_sizes = SkillSizes::default();
     // A merge holds this agent busy from its reserved head on, and once it merged, until the
     // run has taken the step's result in (#1800).
     let (merged, by_boss, creds, _merging) = loop {
@@ -6013,6 +6027,16 @@ pub(super) async fn watch_without_peer(
         // issue of a failing main that holds it, or its place in the merge queue. A merge left
         // to its owner (`left`) names the head they may ask the boss to merge (#2623).
         let ci = head_seen.ci;
+        // Whether its merge would make a repository skill too large (#5014), said before the
+        // boss or its owner merges it.
+        let mut sizes = None;
+        if let Ok((_, UnattendedPull::Ready { ready, .. }, ..)) = &checked {
+            Box::pin(skill_sizes.look_here(profile, (host, slug), &git.branch, ready)).await;
+            sizes = skill_sizes.note.clone();
+        }
+        let sizes_shown = sizes
+            .as_ref()
+            .is_none_or(|sizes| last.0.contains(sizes.as_str()));
         // Its merge is held while a sign-off still holds it too (#4575).
         let held_unsigned = AtomicBool::new(false);
         // The ready head its card's Merge anyway is for, while a setting keeps the merge with
@@ -6030,6 +6054,12 @@ pub(super) async fn watch_without_peer(
                            place: Option<String>| {
             let text = match review.went_on() {
                 Some(note) => format!("{text}; {note}"),
+                None => text,
+            };
+            // Its card shows what it needs and its warnings apart.
+            let needs = (kind == Waiting::Person).then(|| PullNeeds::person(&text));
+            let text = match &sizes {
+                Some(sizes) => format!("{text}; {sizes}"),
                 None => text,
             };
             let queue_words = place
@@ -6053,6 +6083,8 @@ pub(super) async fn watch_without_peer(
                 || last.5.as_ref() != Some(&decision)
             {
                 let mut progress = watch_progress(pull, &text, kind);
+                progress.needs = needs;
+                progress.skill_sizes = sizes.as_deref().map(Into::into);
                 progress.merge_left = left.is_some();
                 progress.ready_pull_request = shown_ready;
                 progress.merge_owner = owner;
@@ -6326,7 +6358,7 @@ pub(super) async fn watch_without_peer(
                     };
                     waiting(text, Waiting::Merge, None, false, None, place);
                 } else {
-                    if !decision_shown {
+                    if !decision_shown || !sizes_shown {
                         let text = "ready to merge; the boss merges it now".into();
                         waiting(text, Waiting::Merge, None, false, None, None);
                     }

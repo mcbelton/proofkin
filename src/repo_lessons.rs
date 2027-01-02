@@ -63,6 +63,7 @@ use crate::models::Models;
 use crate::plan::{Plan, StepState, ancestors};
 use crate::profile::INHERITED_CREDENTIAL_VARS;
 use crate::protocol::{Phase, Progress};
+use crate::pulls::CommitStatus;
 use crate::pulls::retry::PullRef;
 use crate::repository_skills::lf_bytes;
 use crate::runs::RunRecord;
@@ -829,6 +830,16 @@ pub(crate) trait Github: Send + Sync {
     /// Takes `repo`'s lessons pull request `pull`, which [`Self::merge`] added at `head`, out of
     /// its base branch's merge queue (#4620). An error leaves it there.
     async fn dequeue(&self, repo: &Repo, pull: &LessonsPull, head: &str) -> Result<()>;
+    /// Sets the boss's own `proofkin` status on `commit` of `repo`.
+    async fn set_status(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()>;
+    /// Says `comment` on `repo`'s lessons pull request `pull`.
+    async fn comment(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
     /// Closes `repo`'s lessons pull request `pull` without merging it, saying `comment` on it.
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()>;
 }
@@ -1073,6 +1084,29 @@ impl Github for Account {
     async fn dequeue(&self, repo: &Repo, pull: &LessonsPull, head: &str) -> Result<()> {
         let ready = ready_at(repo, pull, head, String::new());
         self.creds.leave_merge_queue(&repo.slug, &ready).await
+    }
+
+    async fn set_status(
+        &self,
+        repo: &Repo,
+        commit: &str,
+        state: CommitStatus,
+        description: &str,
+    ) -> Result<()> {
+        crate::pulls::set_maintenance_status(&self.api, &repo.slug, commit, state, description)
+            .await
+    }
+
+    async fn comment(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+        let state = self
+            .creds
+            .pull_request_state(&repo.slug, pull.number)
+            .await?;
+        let data = crate::pulls::reviews::confirmed(state)?;
+        let id = data["repository"]["pullRequest"]["id"]
+            .as_str()
+            .context("GitHub didn't identify the pull request")?;
+        self.creds.comment_on_pull_request(id, comment).await
     }
 
     async fn close(&self, repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
@@ -2121,7 +2155,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// What [`git`] ran as, for a command whose exit code says more than whether it worked.
-async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+pub(crate) async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C")
         .arg(dir)
@@ -2136,7 +2170,7 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     cmd.output().await.context("running git")
 }
 
-fn git_stdout(out: std::process::Output, args: &[&str]) -> Result<String> {
+pub(crate) fn git_stdout(out: std::process::Output, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         anyhow::bail!(
             "git {} failed: {}",
@@ -2848,7 +2882,14 @@ pub(crate) mod tests {
                 act();
             }
             let state = self.readiness.lock().unwrap().get(&pull.number).copied();
+            let own_failed = self.branch(&pull.branch).is_some_and(|head| {
+                let statuses = self.statuses.lock().unwrap();
+                let mut own = statuses.get(&head).into_iter().flatten().rev();
+                own.find(|status| status["context"] == "proofkin")
+                    .is_some_and(|status| status["state"] == "failure")
+            });
             Ok(match state {
+                Some("ready") if own_failed => Readiness::Waiting(OWN_STATUS_FAILED.into()),
                 Some("ready") => Readiness::Ready {
                     id: format!("PR_{}", pull.number),
                     head: self.branch(&pull.branch).unwrap_or_default(),
@@ -2949,6 +2990,26 @@ pub(crate) mod tests {
             assert_eq!(self.branch(&pull.branch).as_deref(), Some(head));
             let dequeued = format!("dequeued #{}", pull.number);
             self.calls.lock().unwrap().push(dequeued);
+            Ok(())
+        }
+
+        async fn set_status(
+            &self,
+            _repo: &Repo,
+            commit: &str,
+            state: CommitStatus,
+            description: &str,
+        ) -> Result<()> {
+            self.status(commit, "proofkin", json!(state).as_str().unwrap());
+            let mut statuses = self.statuses.lock().unwrap();
+            let status = statuses.get_mut(commit).unwrap().last_mut().unwrap();
+            status["description"] = json!(description);
+            Ok(())
+        }
+
+        async fn comment(&self, _repo: &Repo, pull: &LessonsPull, comment: &str) -> Result<()> {
+            let said = format!("commented on #{}: {comment}", pull.number);
+            self.calls.lock().unwrap().push(said);
             Ok(())
         }
 

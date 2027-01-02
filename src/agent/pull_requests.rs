@@ -1412,6 +1412,7 @@ impl Inner {
         };
         let mut link_checked = tokio::time::Instant::now();
         let mut description = crate::pulls::body::Updates::default();
+        let mut skill_sizes = crate::pulls::skill_sizes::SkillSizes::default();
         self.send_progress(
             id,
             task_id,
@@ -1942,6 +1943,19 @@ impl Inner {
                         continue;
                     }
                 }
+            }
+
+            // Whether its merge would make a repository skill too large (#5014), said before
+            // anyone merges it.
+            if let (Some(base), Some(base_commit)) = (&now.base, &now.base_commit) {
+                let ends = crate::pulls::skill_sizes::Ends {
+                    branch: &tip.branch,
+                    head: &tip.commit,
+                    base,
+                    base_commit,
+                };
+                Box::pin(skill_sizes.look(pulls, &share.name, &share.path, &ends)).await;
+                *asks.skill_sizes.lock().unwrap() = skill_sizes.note.as_deref().map(Into::into);
             }
 
             // Read the submitted review first, then its threads. A review without any
@@ -3657,6 +3671,7 @@ impl Inner {
                 // Why its Azure Boards work item isn't linked: a branch policy may need it.
                 notes.extend(unlinked.clone());
                 notes.extend(description.note.clone());
+                notes.extend(skill_sizes.note.clone());
                 let mut note = notes.join("; ");
                 // Before what its owner can ask for, which a lessons repair's reason ends with.
                 if kind == Waiting::Person
@@ -3889,7 +3904,7 @@ impl Inner {
                 ),
             };
             // Why its Azure Boards work item isn't linked, though no branch policy needs it.
-            let note = [&unlinked, &description.note]
+            let note = [&unlinked, &description.note, &skill_sizes.note]
                 .into_iter()
                 .flatten()
                 .fold(note, |note, why| format!("{note}; {why}"));
