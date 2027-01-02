@@ -1,0 +1,35 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-ROUND-FAILED-TESTS",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A review round is told the pull request's open comments and its failed tests with CI's log, fixes both with one push, and its card counts the tests. It reads the failed tests of its head and of the one just before it, without those main has too or that passed when run again, and uses up no CI fix. Without such a test, or while a writer's comment limits what a CI fix may change, it fixes only its comments.",
+      "tests": [
+        "pull_reviews::a_review_round_fixes_an_open_comment_and_the_failed_tests_with_one_push",
+        "pull_reviews::a_review_round_reads_only_the_eligible_failed_tests_of_the_head_before_its_own",
+        "pull_reviews::a_review_round_without_eligible_failed_tests_fixes_only_its_comments",
+        "pull_reviews::a_review_round_leaves_failed_tests_to_the_ci_fix_while_a_comment_limits_it",
+        "lib::pulls::ci::review::a_review_rounds_card_counts_each_failed_test_once"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-LATE-FAILED-TESTS",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A review round doesn't wait for CI that is still running, but a test that fails in CI meanwhile runs by name before the round's push, and its failure goes back to the model.",
+      "tests": [
+        "pull_reviews::a_test_that_fails_in_ci_during_a_review_round_runs_by_name_before_its_push",
+        "lib::agent::pull_rounds::a_review_round_says_which_of_the_failed_tests_it_ran_by_name_still_fail"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-LEFT-FAILING",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A review round that pushes with such a test still failing says so, and the test's CI fix comes before another review round, after a restart too, until CI passes or that fix pushed.",
+      "tests": [
+        "pull_reviews::a_failed_test_a_review_round_leaves_gets_its_ci_fix_before_the_next_open_comment",
+        "pull_reviews::a_failed_test_a_review_round_leaves_stops_going_first_once_ci_passes",
+        "lib::pulls::reviews::the_tests_a_review_round_left_failing_go_first_until_their_ci_fix_even_after_a_restart"
+      ]
+    }
+  ]
+}
