@@ -10,7 +10,7 @@
     "agent": "node agent/start.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.10.2",
