@@ -262,7 +262,7 @@ pub(super) fn with_e2e(text: &str, available: &Available) -> String {
 /// ([`fallback_takes`]), or by its own squad where it has no fallback. What the step needs is
 /// known only once the conventions are applied, which can add checks and move it to a squad, and
 /// an `e2e` they ask for stays. They apply only to a plan that parses: a step left without
-/// checks loses its `attempts=` too.
+/// checks loses its `attempts=` too, and has it again once they give it others.
 pub(super) fn without_costly_e2e(
     text: &str,
     available: &Available,
@@ -287,10 +287,11 @@ pub(super) fn without_costly_e2e(
         .map(|step| step.id.as_str())
         .collect();
     let without = |ids: &BTreeSet<&str>| {
-        conventions(&with_lines(text, ids, |line| {
+        let written = conventions(&with_lines(text, ids, |line| {
             let id = line.split_whitespace().next().unwrap_or_default();
             without_check(line, E2E, only.contains(id))
-        }))
+        }));
+        with_attempts_of(&plan, &written)
     };
     let taken = |plan: &Plan| {
         let in_squad = |id: &&str| {
@@ -319,6 +320,27 @@ pub(super) fn without_costly_e2e(
     } else {
         without(&costly)
     }
+}
+
+/// Plan `text` with the `attempts=` of `plan` on its steps that have checks but lost it.
+fn with_attempts_of(plan: &Plan, text: &str) -> String {
+    let had: BTreeMap<&str, u32> = plan
+        .steps
+        .iter()
+        .filter_map(|step| Some((step.id.as_str(), step.attempts?)))
+        .collect();
+    let now = Plan::parse_lines(text).0;
+    let lost: BTreeSet<&str> = now
+        .steps
+        .iter()
+        .filter(|step| !step.checks.is_empty() && step.attempts.is_none())
+        .map(|step| step.id.as_str())
+        .filter(|id| had.contains_key(id))
+        .collect();
+    with_lines(text, &lost, |line| {
+        let id = line.split_whitespace().next().unwrap_or_default();
+        with_option(line, &format!("attempts={}", had[id]))
+    })
 }
 
 /// The steps `ids` of `plan` that the plan check finds no error in, and one of `peers` that can
@@ -414,9 +436,14 @@ fn with_check(line: &str, check: &str) -> String {
             words[last + 1..].concat()
         );
     }
-    match text_at {
-        Some(_) => format!("{options}verify={check} {text}"),
-        None => format!("{} verify={check}", options.trim_end()),
+    with_option(line, &format!("verify={check}"))
+}
+
+/// Step line `line` with `option` after its others.
+fn with_option(line: &str, option: &str) -> String {
+    match step_text_at(line) {
+        Some(at) => format!("{}{option} {}", &line[..at], &line[at..]),
+        None => format!("{} {option}", line.trim_end()),
     }
 }
 

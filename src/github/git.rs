@@ -1589,6 +1589,8 @@ mod tests {
                 .arg(&origin)
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
                 .args(["-c", "commit.gpgsign=false"])
+                // The lock below is a file beside the ref's, which reftables don't have.
+                .args(["-c", "init.defaultRefFormat=files"])
                 .args(args)
                 .output()
                 .unwrap();
@@ -1602,7 +1604,7 @@ mod tests {
         git(&["init", "-q", "-b", "main"]);
         commit();
         let [origin_path, clone_path] = [&origin, &clone].map(|path| path.to_str().unwrap());
-        git(&["clone", "-q", origin_path, clone_path]);
+        git(&["clone", "-q", "--origin", "origin", origin_path, clone_path]);
         let repo = Repo {
             name: "app".into(),
             slug: "acme/app".into(),

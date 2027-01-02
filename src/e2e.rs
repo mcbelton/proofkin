@@ -462,31 +462,41 @@ pub(crate) async fn run_spec(
         ..Default::default()
     };
     options.env.push((ONLY_ENV.to_owned(), spec.0.clone()));
-    let (mut result, waited, found) =
+    let (result, waited, mut found) =
         run_in(slots, CHECK, command, dir, timeout, options, progress).await;
-    let (report, locations) = found.unzip();
-    let mut locations = locations.unwrap_or_default();
-    if let Some(report) = &report {
+    if let Some((report, locations)) = &mut found {
         save_attached(report, dir, &mut locations.tests);
     }
-    result.passed &= report.as_ref().is_some_and(|r| {
-        !r.tests.is_empty() && r.errors.is_empty() && r.count(Status::Failed) == 0
-    });
-    SpecRun {
-        result,
-        waited,
-        report,
-        locations,
-    }
+    SpecRun::new(result, waited, found)
 }
 
 impl SpecRun {
+    fn new(
+        mut result: CheckResult,
+        waited: Option<Duration>,
+        found: Option<(E2eReport, Locations)>,
+    ) -> Self {
+        let (report, locations) = found.unzip();
+        let locations = locations.unwrap_or_default();
+        result.passed &= locations.more_failed == 0
+            && report.as_ref().is_some_and(|r| {
+                !r.tests.is_empty() && r.errors.is_empty() && r.count(Status::Failed) == 0
+            });
+        Self {
+            result,
+            waited,
+            report,
+            locations,
+        }
+    }
+
     /// What the model is told of it: whether tests failed or none ran, each failed test's error
     /// and files, and the end of the check's output when the report doesn't say what was wrong.
     pub(crate) fn answer(&self) -> String {
         let empty = E2eReport::default();
         let report = self.report.as_ref().unwrap_or(&empty);
-        let failed = report.count(Status::Failed) > 0;
+        let listed = report.count(Status::Failed) > 0;
+        let failed = listed || self.locations.more_failed > 0;
         let tally = report.tally();
         let mut text = match self.result.exit_code {
             _ if self.result.passed => format!("Tests passed: {tally}."),
@@ -516,6 +526,12 @@ impl SpecRun {
                 .to_owned(),
         };
         text.push('\n');
+        if self.locations.more > 0 {
+            text += &format!(
+                "\nThat counts the first {MAX_TESTS} tests. Of the {} after them, {} failed.\n",
+                self.locations.more, self.locations.more_failed
+            );
+        }
         for error in &report.errors {
             text += &format!("\n- outside the tests: {}\n", indented(error));
         }
@@ -532,7 +548,7 @@ impl SpecRun {
         if places.any(|place| place.path.is_some()) {
             text += "\nThese files are in your workspace until its browser tests run again.\n";
         }
-        if !self.result.passed && !failed {
+        if !self.result.passed && !listed {
             text += &format!("\n{}", self.result.output.trim_end());
         }
         crate::redact::redact(text.trim_end()).0
@@ -692,13 +708,17 @@ pub fn parse(check: &str, json: &[u8], dir: &Path) -> Result<E2eReport> {
     parse_located(check, json, dir).map(|(report, _)| report)
 }
 
-/// Where the files of a report's tests are. It isn't in the signed report.
+/// Where the files of a report's tests are, and how the tests it has no room for went. It isn't
+/// in the signed report.
 #[derive(Debug, Default)]
 struct Locations {
     /// Those of each test, in the order of the report's tests.
     tests: Vec<Vec<Place>>,
     /// Attachments too large to keep that `tests` doesn't have.
     unlisted: u32,
+    /// The tests after the first [`MAX_TESTS`], and how many of them failed.
+    more: usize,
+    more_failed: usize,
 }
 
 /// Where a test's screenshot, trace or video is, also of one too large for the report.
@@ -760,6 +780,29 @@ fn error_text(error: &Value) -> Option<String> {
     Some(clipped)
 }
 
+fn result_is(result: &Value, statuses: &[&str]) -> bool {
+    result["status"]
+        .as_str()
+        .is_some_and(|s| statuses.contains(&s))
+}
+
+/// How a test of Playwright's report went.
+fn status_of(test: &Value) -> Status {
+    let last = list(&test["results"]).last();
+    match test["status"].as_str() {
+        Some("expected")
+            if test["expectedStatus"] == "skipped"
+                || last.is_some_and(|r| result_is(r, &["skipped"])) =>
+        {
+            Status::Skipped
+        }
+        Some("expected") => Status::Passed,
+        Some("skipped") => Status::Skipped,
+        Some("flaky") => Status::Flaky,
+        _ => Status::Failed,
+    }
+}
+
 struct Parser {
     dir: PathBuf,
     root: Option<PathBuf>,
@@ -792,7 +835,9 @@ impl Parser {
         for test in list(&spec["tests"]) {
             if self.report.tests.len() >= MAX_TESTS {
                 self.report.truncated = true;
-                return;
+                self.locations.more += 1;
+                self.locations.more_failed += usize::from(status_of(test) == Status::Failed);
+                continue;
             }
             let test = self.test(test, &title, &file);
             self.report.tests.push(test);
@@ -802,21 +847,7 @@ impl Parser {
     fn test(&mut self, test: &Value, title: &str, file: &str) -> E2eTest {
         let results = list(&test["results"]);
         let last = results.last();
-        let result_is = |r: &Value, statuses: &[&str]| {
-            r["status"].as_str().is_some_and(|s| statuses.contains(&s))
-        };
-        let status = match test["status"].as_str() {
-            Some("expected")
-                if test["expectedStatus"] == "skipped"
-                    || last.is_some_and(|r| result_is(r, &["skipped"])) =>
-            {
-                Status::Skipped
-            }
-            Some("expected") => Status::Passed,
-            Some("skipped") => Status::Skipped,
-            Some("flaky") => Status::Flaky,
-            _ => Status::Failed,
-        };
+        let status = status_of(test);
         let failing = results
             .iter()
             .rev()
@@ -845,17 +876,16 @@ impl Parser {
                 let kind = attachment["contentType"].as_str().unwrap_or_default();
                 if is_accessibility(name) {
                     self.violations(attachment, title);
-                } else if kind.starts_with("image/")
-                    && let Some(hash) = self.attach("screenshot", attachment, MAX_SCREENSHOT)
-                    && !entry.screenshots.contains(&hash)
-                {
-                    entry.screenshots.push(hash);
+                } else if kind.starts_with("image/") {
+                    self.screenshot(attachment, &mut entry);
                 }
             }
         }
         if matches!(status, Status::Failed | Status::Flaky)
             && let Some(failing) = failing
         {
+            // A flaky test's last attempt passed: the failure's screenshots are in this one.
+            let earlier = !last.is_some_and(|last| std::ptr::eq(last, failing));
             for attachment in list(&failing["attachments"]) {
                 let name = attachment["name"].as_str().unwrap_or_default();
                 let kind = attachment["contentType"].as_str().unwrap_or_default();
@@ -869,10 +899,21 @@ impl Parser {
                     // The report keeps one of each: of another, only where it is.
                     let path = self.file(attachment).map(|(_, path)| path);
                     self.locate(if trace { "trace" } else { "video" }, None, path);
+                } else if earlier && kind.starts_with("image/") {
+                    self.screenshot(attachment, &mut entry);
                 }
             }
         }
         entry
+    }
+
+    /// Keeps a screenshot of the test being read, `entry`, which has each once.
+    fn screenshot(&mut self, attachment: &Value, entry: &mut E2eTest) {
+        if let Some(hash) = self.attach("screenshot", attachment, MAX_SCREENSHOT)
+            && !entry.screenshots.contains(&hash)
+        {
+            entry.screenshots.push(hash);
+        }
     }
 
     /// The axe results a test attached: an array of violations, or axe's whole result.
@@ -1319,6 +1360,84 @@ mod tests {
         let said = "- failed: one, in a.spec.mjs\n  screenshot: 1.png\n  screenshot: 2.png\n  \
                     video: 1.webm\n  video: 2.webm\n  trace: 1.zip\n  trace: 2.zip\n";
         assert!(answer.contains(said), "{said:?} in {answer}");
+    }
+
+    fn ended_well() -> CheckResult {
+        serde_json::from_value(serde_json::json!({
+            "name": CHECK, "command": "", "exit_code": 0, "passed": true, "millis": 0,
+            "output": "the command's output",
+        }))
+        .unwrap()
+    }
+
+    /// Issue #5195: the answer on a spec gives the screenshots of a flaky test's failed attempt
+    /// with those of the retry that passed, each once.
+    #[test]
+    fn a_specs_answer_gives_the_screenshots_of_a_flaky_tests_failed_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let attached = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            serde_json::json!({ "name": "it", "contentType": "image/png", "path": path })
+        };
+        let json = serde_json::json!({ "suites": [{ "file": "a.spec.mjs", "specs": [{
+            "title": "one", "tests": [{
+                "status": "flaky",
+                "results": [
+                    { "status": "failed", "error": { "message": "no alert" },
+                      "attachments": [attached("failed.png"), attached("both.png")] },
+                    { "status": "passed",
+                      "attachments": [attached("both.png"), attached("passed.png")] },
+                ],
+            }],
+        }] }] });
+        let found = parse_located(CHECK, json.to_string().as_bytes(), dir.path()).unwrap();
+        assert_eq!(found.0.tests[0].screenshots.len(), 3);
+
+        let answer = SpecRun::new(ended_well(), None, Some(found)).answer();
+        let said = "- flaky, it passed on a retry: one, in a.spec.mjs\n  no alert\n  \
+                    screenshot: both.png\n  screenshot: passed.png\n  screenshot: failed.png\n";
+        assert!(answer.contains(said), "{said:?} in {answer}");
+    }
+
+    /// Issue #5195: a spec whose command ends well doesn't pass when a test after those the
+    /// report keeps failed, and its answer says so. More tests that passed change nothing.
+    #[test]
+    fn a_spec_with_a_failed_test_after_those_the_report_keeps_didnt_pass() {
+        let run = |last: &str| {
+            let mut statuses = vec!["expected"; MAX_TESTS + 1];
+            statuses.push(last);
+            let tests: Vec<Value> = statuses
+                .iter()
+                .map(|status| serde_json::json!({ "status": status }))
+                .collect();
+            let json = serde_json::json!({ "suites": [{
+                "file": "a.spec.mjs", "specs": [{ "title": "one", "tests": tests }],
+            }] });
+            let json = json.to_string();
+            let found = parse_located(CHECK, json.as_bytes(), Path::new(".")).unwrap();
+            assert_eq!(found.0.tests.len(), MAX_TESTS);
+            assert!(found.0.truncated);
+            SpecRun::new(ended_well(), None, Some(found))
+        };
+        let passed = run("expected");
+        assert!(passed.result.passed);
+        let answer = passed.answer();
+        assert!(answer.starts_with("Tests passed: 1000 passed."), "{answer}");
+        assert!(
+            answer.contains("Of the 2 after them, 0 failed."),
+            "{answer}"
+        );
+
+        let failed = run("unexpected");
+        assert!(!failed.result.passed);
+        let answer = failed.answer();
+        assert!(answer.starts_with("Tests failed: 1000 passed."), "{answer}");
+        assert!(
+            answer.contains("Of the 2 after them, 1 failed."),
+            "{answer}"
+        );
+        assert!(answer.ends_with("the command's output"), "{answer}");
     }
 
     #[test]

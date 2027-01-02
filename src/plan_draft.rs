@@ -4287,9 +4287,9 @@ mod tests {
         }
     }
 
-    /// The checks of the one model step `line` once the whole drafting pass has read it, in
-    /// `f` with folder app's plan conventions `conventions`.
-    async fn drafted_checks(f: &mut Fixture, conventions: &str, line: &str) -> Vec<String> {
+    /// The one model step `line` once the whole drafting pass has read it, in `f` with folder
+    /// app's plan conventions `conventions`.
+    async fn drafted_step(f: &mut Fixture, conventions: &str, line: &str) -> crate::plan::Step {
         use crate::plan::conventions::{Conventions, RepoConventions};
 
         f.available.conventions.repos = vec![RepoConventions {
@@ -4309,10 +4309,29 @@ mod tests {
             .await
             .unwrap();
         let steps = Plan::parse(&drafted.plan).unwrap().steps;
-        let step = steps.into_iter().find(|step| step.id == "style").unwrap();
-        let mut checks = step.checks;
+        steps.into_iter().find(|step| step.id == "style").unwrap()
+    }
+
+    /// The checks of [`drafted_step`].
+    async fn drafted_checks(f: &mut Fixture, conventions: &str, line: &str) -> Vec<String> {
+        let mut checks = drafted_step(f, conventions, line).await.checks;
         checks.sort();
         checks
+    }
+
+    /// Issue #5195: a step whose only check was the `e2e` taken out for its fallback squad keeps
+    /// its `attempts=` when the plan conventions give it another check.
+    #[tokio::test]
+    async fn a_step_the_conventions_check_keeps_its_attempts_when_its_e2e_goes() {
+        let mut f = browser();
+        add_peer(&mut f, "bob", &["test"]);
+        add_squad(&mut f, "backup", &["bob"]);
+        for options in ["verify=e2e attempts=2", "attempts=2 force=e2e"] {
+            let line = format!("style @alice:app or #backup {options} Change ui/app.css");
+            let step = drafted_step(&mut f, "verify: test", &line).await;
+            assert_eq!(step.checks, ["test"], "{options}");
+            assert_eq!(step.attempts, Some(2), "{options}");
+        }
     }
 
     /// Issue #5195: whether the model's `e2e` costs a step its fallback squad is decided with the
