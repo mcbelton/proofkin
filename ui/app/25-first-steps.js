@@ -268,11 +268,14 @@ function peerReviewNode(r) {
     skipped: `${r.peer} skipped: ${r.error ?? "not asked"}`,
   }[r.state] ?? `${r.peer}: ${r.state}`;
   const problem = r.state === "refused" || r.state === "failed";
+  // What its posted review left undone: a fix it couldn't check, or a thread it couldn't answer.
+  const undone = (r.state === "commented" || r.state === "changes_requested") && r.error ? ` · ${r.error}` : "";
   // Its link: the review, or the pull request GitHub's Copilot reviews.
   const link = r.state === "copilot_requested" ? ["pull request", "pull request on GitHub, where Copilot reviews it"]
     : ["review", `${r.peer}'s review on GitHub`];
   return el("p", { class: `task-progress peer-review ${r.state}${problem ? " warn-text" : ""}`, title: `Since ${stamp(r.since_ms)}` },
     text,
+    undone,
     r.url ? " · " : null,
     r.url ? externalLink(r.url, ...link) : null);
 }

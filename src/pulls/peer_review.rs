@@ -73,6 +73,8 @@ const MAX_UNREAD_CHARS: usize = 200;
 /// The most of them that the review on GitHub names.
 const MAX_UNREAD_POSTED: usize = 5;
 const MAX_TEXT_CHARS: usize = 8000;
+/// The most of why a fix wasn't checked, in characters.
+const MAX_UNCHECKED_CHARS: usize = 300;
 const MAX_CHECK_OUTPUT_CHARS: usize = 3000;
 /// Longest a check of the head may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20 * 60);
@@ -871,7 +873,10 @@ struct Verdict {
 struct FixVerdict {
     /// Its thread's number in the prompt, from 1.
     thread: usize,
-    fixed: bool,
+    /// None when it says it couldn't tell, with null: an answer without it isn't one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    fixed: Option<bool>,
+    /// What is still missing, or why it couldn't tell.
     #[serde(default)]
     missing: String,
 }
@@ -885,10 +890,14 @@ impl Verdict {
                 let (Some(fix), None) = (of.next(), of.next()) else {
                     bail!("the model's review doesn't say once whether thread {number} is fixed");
                 };
-                ensure!(
-                    fix.fixed || !fix.missing.trim().is_empty(),
-                    "the model's review doesn't say what thread {number} still misses"
-                );
+                let why = match fix.fixed {
+                    Some(true) => None,
+                    Some(false) => Some(format!("what thread {number} still misses")),
+                    None => Some(format!("why it couldn't check thread {number}")),
+                };
+                if let Some(why) = why.filter(|_| fix.missing.trim().is_empty()) {
+                    bail!("the model's review doesn't say {why}");
+                }
                 Ok(fix)
             })
             .collect::<Result<Vec<_>>>()?;
@@ -899,8 +908,17 @@ impl Verdict {
         Ok(verdicts)
     }
 
+    fn has_incomplete_fix(&self) -> bool {
+        self.fixes.iter().any(|fix| fix.fixed == Some(false))
+    }
+
     fn requests_changes(&self) -> bool {
+        // One that names no problem and couldn't tell of a fix requests nothing: a thread with its
+        // body would start the round that leaving the fix's thread alone doesn't (#5216).
         self.event.trim().eq_ignore_ascii_case("request_changes")
+            && (self.fixes.iter().all(|fix| fix.fixed.is_some())
+                || self.has_incomplete_fix()
+                || self.findings.iter().any(|f| !f.body.trim().is_empty()))
     }
 
     /// One review of `first` and of `rest`, which checked more of the earlier findings. What one
@@ -940,7 +958,7 @@ impl Verdict {
     fn is_alone(&self) -> bool {
         self.requests_changes()
             && !self.findings.iter().any(Finding::has_line)
-            && self.fixes.iter().all(|fix| fix.fixed)
+            && !self.has_incomplete_fix()
     }
 
     /// Its findings, those that say nothing left out as they are on GitHub, for the answer. The
@@ -1032,9 +1050,11 @@ whatever the instructions above say.";
 /// What [`ANSWER_FORMAT`] is followed by when the reviewer checks fixes (#4770).
 const FIXES_FORMAT: &str = "Your earlier findings, each a numbered thread below, were answered as \
 fixed. Check each on the current head: read the code, don't take the answer's word for it. Add to \
-the JSON object \"fixes\": [{\"thread\": its number, \"fixed\": true or false, \"missing\": \
-\"what is still missing, when it isn't fixed\"}], with one entry for each thread. Don't repeat \
-those findings in \"findings\".";
+the JSON object \"fixes\": [{\"thread\": its number, \"fixed\": true, false or null, \
+\"missing\": \"what is still missing, when it isn't fixed, or why you can't tell, when it is \
+null\"}], with one entry for each thread. Answer null only when what you can read doesn't show \
+whether it is fixed: the thread then waits for a person, and it is no reason to request changes. \
+Don't repeat those findings in \"findings\".";
 
 /// What a later review is told of its earlier findings (#5074). A merge waits for a problem without
 /// a thread only on the head whose review names it, so it is reported again until it is fixed.
@@ -1551,6 +1571,19 @@ async fn posted_before(
     }
 }
 
+/// What the answer for the boss says of each of `threads` that `fixes` couldn't tell of: its
+/// card shows it, and the thread waits for a person.
+fn unchecked(threads: &[FixedThread], fixes: &[&FixVerdict]) -> Vec<String> {
+    (threads.iter().zip(fixes))
+        .filter(|(_, fix)| fix.fixed.is_none())
+        .map(|(thread, fix)| {
+            let why = crate::redact::redact(&crate::runs::one_line(&fix.missing)).0;
+            let why = clip(why.trim(), MAX_UNCHECKED_CHARS);
+            format!("the fix at {} wasn't checked: {why}", thread.location)
+        })
+        .collect()
+}
+
 /// What a reviewer writes in its own thread whose fix is incomplete.
 fn missing_reply(missing: &str, by: Poster<'_>) -> String {
     let missing = clip(missing.trim(), MAX_COMMENT_CHARS);
@@ -1854,14 +1887,14 @@ impl Reviewing<'_> {
         // The new findings go first: when they can't be posted, the old threads stay as they are.
         let (repo, number, head) = (&ask.repo, ask.number, &pull.head);
         let posted = post_review(self.hub, repo, number, head, &verdict, &diff.shown, by).await?;
-        let error = if threads.is_empty() {
-            None
-        } else {
-            self.answer_threads(ask, pull, &own, &threads, &fixes, by)
+        let mut errors = unchecked(&threads, &fixes);
+        if errors.len() < threads.len()
+            && let Err(error) = self
+                .answer_threads(ask, pull, &own, &threads, &fixes, by)
                 .await
-                .err()
-                .map(|error| format!("its own threads: {error:#}"))
-        };
+        {
+            errors.push(format!("its own threads: {error:#}"));
+        }
         Ok(ReviewAnswer {
             outcome: if posted.changes {
                 ReviewOutcome::ChangesRequested
@@ -1873,7 +1906,7 @@ impl Reviewing<'_> {
             engine: offer.engine.to_string(),
             model: ran.model.or(model),
             checks_fixes: true,
-            error,
+            error: (!errors.is_empty()).then(|| errors.join("; ")),
             unthreaded: Some(posted.unthreaded),
             unread: diff.unread,
             rated: verdict.rated(),
@@ -1975,8 +2008,9 @@ impl Reviewing<'_> {
     }
 
     /// Resolves each of `threads`, which the reviews in `own` opened, that `fixes` says is fixed,
-    /// and replies in the others with what is missing. Those that changed while the model read
-    /// are left as they are, all of them when the pull request moved on.
+    /// and replies in those it says aren't with what is missing. Those it couldn't tell of stay as
+    /// the round answered them, and so do those that changed while the model read, all of them
+    /// when the pull request moved on.
     async fn answer_threads(
         &self,
         ask: &ReviewAsk,
@@ -1994,12 +2028,15 @@ impl Reviewing<'_> {
         let now = threads_to_check(self.hub, &ask.repo, &pull.id, own, &pull.author).await?;
         let mut failed = Vec::new();
         for (thread, fix) in threads.iter().zip(fixes) {
+            let Some(fixed) = fix.fixed else {
+                continue;
+            };
             let same = |now: &FixedThread| now.id == thread.id && now.reply == thread.reply;
             if !now.iter().any(same) {
                 continue;
             }
             // A reply would count as a new comment on a resolved thread, so it only resolves it.
-            let done = if fix.fixed {
+            let done = if fixed {
                 reviewer_resolve(self.hub, &thread.id).await
             } else {
                 reviewer_reply(self.hub, &thread.id, &missing_reply(&fix.missing, by)).await
@@ -2079,8 +2116,8 @@ impl Reviewing<'_> {
         }
         for (at, thread) in threads.iter().enumerate() {
             let source = format!("your review thread {}", at + 1);
-            let text = format!("At {}. {}", thread.location, thread.text);
-            add(&source, &text, MAX_TEXT_CHARS);
+            // Within its limit already, and a cut here would lose the fix's answer or the code.
+            add(&source, &thread.text, usize::MAX);
         }
         if !diff.unread.is_empty() {
             add("files not shown", &diff.unread.join("\n"), usize::MAX);
@@ -3674,6 +3711,80 @@ mod tests {
         }
     }
 
+    /// Issue #5216: the reviewer of a fix on line 667 of a new file reads the finding, then the
+    /// answer, then the end of the code. When it can't tell whether the fix is right, it posts
+    /// its review, leaves the thread as it is, and its answer says why, unlike a fix it finds
+    /// right or not. That holds when it requests changes for that alone, too: its review then only
+    /// comments, and opens no thread.
+    #[tokio::test]
+    async fn a_fix_check_reads_the_commented_code_and_one_that_cant_tell_leaves_the_thread() {
+        let page = json!({ "hasNextPage": false, "endCursor": null });
+        let hunk = crate::pulls::reviews::sample::long_hunk();
+        assert!(hunk.chars().count() > 25_000);
+        let comment = |id: &str, by: &str, body: &str, review: Value| {
+            json!({
+                "id": id, "author": { "login": by, "__typename": "User" }, "body": body,
+                "diffHunk": hunk, "pullRequestReview": review,
+            })
+        };
+        let opened = json!({ "url": format!("{}#pullrequestreview-5", ask().url) });
+        let fixed = "Fixed in `abc123`.\n\n<!-- proofkin-review-reply -->";
+        let thread = json!({
+            "id": "T1", "path": "src/lib.rs", "line": 667, "isResolved": false,
+            "isOutdated": false, "comments": { "pageInfo": page, "nodes": [
+                comment("C1", "belton", "It panics.", opened),
+                comment("C2", "worker", fixed, Value::Null),
+            ] },
+        });
+        for (event, fix, answers) in [
+            ("comment", "null", false),
+            ("request_changes", "null", false),
+            ("comment", "true", true),
+            ("comment", "false", true),
+        ] {
+            let model = FakeModel::new(&format!(
+                r#"{{"event": "{event}", "body": "Looked.", "findings": [],
+                    "fixes": [{{"thread": 1, "fixed": {fix}, "missing": "No helper shown."}}]}}"#
+            ));
+            let hub = FakeHub {
+                diff: Some(ONE_LINE.into()),
+                threads: vec![thread.clone()],
+                ..FakeHub::default()
+            };
+            let before = given(ReviewAnswer {
+                outcome: ReviewOutcome::ChangesRequested,
+                url: Some(format!("{}#pullrequestreview-5", ask().url)),
+                head: Some("first".into()),
+                login: Some("belton".into()),
+                unthreaded: Some(0),
+                ..ReviewAnswer::default()
+            });
+            let answer = answer_of(&hub, &model, &ask(), vec![before]).await;
+            assert_eq!(answer.outcome, ReviewOutcome::Commented, "{answer:?}");
+            let posts = hub.posts();
+            assert_eq!(posts.len(), 1, "{fix}");
+            assert_eq!(posts[0]["event"], "COMMENT", "{event}, {fix}");
+            assert_eq!(posts[0]["body"], "Looked.", "{event}, {fix}");
+            assert!(posts[0].get("comments").is_none(), "{event}, {fix}");
+            assert_eq!(hub.answered_threads(), answers, "{fix}");
+            let error = answer.error.unwrap_or_default();
+            let unchecked = "the fix at src/lib.rs:667 wasn't checked: No helper shown.";
+            assert_eq!(error == unchecked, !answers, "{fix}: {error}");
+            assert_eq!(error.contains("wasn't checked"), !answers, "{fix}: {error}");
+
+            let prompt = model.tasks.lock().unwrap()[0].prompt.clone();
+            let at = |text: &str| {
+                prompt
+                    .find(text)
+                    .unwrap_or_else(|| panic!("{text}: {prompt}"))
+            };
+            assert!(at("belton wrote:\nIt panics.") < at("worker wrote:\nFixed in `abc123`."));
+            assert!(at("worker wrote:\nFixed in `abc123`.") < at("let value_638 ="));
+            assert!(at("let value_638 =") < at("let value_667 = compute_it(667);"));
+            assert!(!prompt.contains("let value_637 ="));
+        }
+    }
+
     /// Issue #4770: a reviewer checks the fix of its finding only once an account that can write
     /// to the repository says that it is fixed: anyone who can comment can copy that reply. The
     /// pull request's author and a worker with its own account, which a step moved to, both can.
@@ -3814,9 +3925,14 @@ mod tests {
         assert_eq!(
             fixes(&format!("{second}, {missing}")).unwrap(),
             [
-                (false, "The empty input.".to_owned()),
-                (true, String::new())
+                (Some(false), "The empty input.".to_owned()),
+                (Some(true), String::new())
             ]
+        );
+        let unsure = r#"{"thread": 1, "fixed": null, "missing": "The code isn't shown."}"#;
+        assert_eq!(
+            fixes(&format!("{unsure}, {second}")).unwrap()[0],
+            (None, "The code isn't shown.".to_owned())
         );
         for (given, why) in [
             (second.to_owned(), "whether thread 1 is fixed"),
@@ -3827,6 +3943,18 @@ mod tests {
             (
                 format!(r#"{{"thread": 1, "fixed": false}}, {second}"#),
                 "what thread 1 still misses",
+            ),
+            (
+                format!(r#"{{"thread": 1, "fixed": null, "missing": " "}}, {second}"#),
+                "why it couldn't check thread 1",
+            ),
+            (
+                format!(r#"{{"thread": 1, "missing": "No answer."}}, {second}"#),
+                "missing field `fixed`",
+            ),
+            (
+                format!(r#"{{"thread": 1, "fixed": "null", "missing": "Text."}}, {second}"#),
+                "isn't the JSON asked for",
             ),
             (
                 format!(r#"{missing}, {second}, {{"thread": 3, "fixed": true}}"#),

@@ -48,6 +48,7 @@ use crate::inbox::triage::one_line;
 use crate::inbox::{Request, cut};
 use crate::plan::StepState;
 use crate::profile::Profile;
+use crate::pulls::reviews::thread_text;
 use crate::repo_account::RepoRef;
 use crate::runs::RunRecord;
 
@@ -176,9 +177,8 @@ pub struct Reviewing<'a> {
     pub description: &'a str,
     pub diff: &'a str,
     pub comments: &'a [String],
-    /// The handler's own threads still open on it from its earlier reviews, each with what
-    /// others replied there since its last comment: who, and what.
-    pub earlier: &'a [(Earlier, Vec<(String, String)>)],
+    /// The handler's own threads still open on it from its earlier reviews.
+    pub earlier: &'a [StillOpen],
     /// The review's own ID, which only its answer carries (see [`Review::key`]).
     pub key: &'a str,
 }
@@ -191,6 +191,15 @@ pub struct Earlier {
     pub id: String,
     #[serde(flatten)]
     pub thread: Answer,
+}
+
+/// An [`Earlier`] thread as the review of a new head reads it: with what others replied there
+/// since the handler's last comment (who, and what), and the code it is about, if its host
+/// gives it.
+pub struct StillOpen {
+    pub earlier: Earlier,
+    pub replies: Vec<(String, String)>,
+    pub hunk: String,
 }
 
 /// The plan that reviews the pull request `reviewing` says on `place`: one step on the squad's
@@ -268,19 +277,19 @@ pub fn plan(reviewing: &Reviewing<'_>, place: &Place) -> String {
         let listed: Vec<String> = reviewing
             .earlier
             .iter()
-            .map(|(earlier, replies)| {
-                let thread = &earlier.thread;
-                let mut said = format!(
+            .map(|open| {
+                let thread = &open.earlier.thread;
+                let mut said = vec![format!(
                     "{}, on {} line {}: {}",
-                    earlier.id,
+                    open.earlier.id,
                     thread.path,
                     thread.line,
                     one_line(&thread.text)
-                );
-                for (who, text) in replies {
-                    said.push_str(&format!("\n  {who} replied: {}", one_line(text)));
+                )];
+                for (who, text) in &open.replies {
+                    said.push(format!("{who} replied: {}", one_line(text)));
                 }
-                said
+                thread_text(&said, &open.hunk, MAX_TEXT_CHARS / reviewing.earlier.len())
             })
             .collect();
         body.push_str(&format!(
@@ -291,10 +300,10 @@ pub fn plan(reviewing: &Reviewing<'_>, place: &Place) -> String {
              \"status\": \"fixed\" or \"holds\", \"text\": \"<for one that holds, why, in a \
              sentence>\"}}]. Don't list one of them again among your findings: \"approve\" goes \
              only when each of them is fixed.\n\n{}",
-            envelope(
-                "its stand-in's earlier threads",
-                &listed.join("\n"),
-                MAX_TEXT_CHARS
+            // Each thread fits its share, or keeps what it must: a cut here would lose the last.
+            crate::boundary::wrap(
+                &format!("{pull}: its stand-in's earlier threads"),
+                &listed.join("\n\n")
             )
         ));
     }
@@ -1041,4 +1050,73 @@ pub fn prune(profile: &Profile, now: u64, retention_secs: u64) -> anyhow::Result
         reviews.limited.retain(|limited| now < limited.until);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inbox::actions::act::ThreadAt;
+
+    /// Issue #5216: with more said in the open threads than their part of the plan may hold,
+    /// each still has what the handler said, the newest reply and the commented code, in that
+    /// order, and says what it leaves out.
+    #[test]
+    fn every_open_thread_keeps_its_ends_and_its_code_in_a_new_heads_review() {
+        let long = |what: &str, n: usize| format!("{what}{n} {}end-{what}{n}", "word ".repeat(300));
+        let earlier: Vec<StillOpen> = (1..=4)
+            .map(|n| StillOpen {
+                earlier: Earlier {
+                    id: format!("E{n}"),
+                    thread: Answer {
+                        at: ThreadAt::default(),
+                        path: "src/lib.rs".into(),
+                        line: 667,
+                        text: long("finding", n),
+                    },
+                },
+                replies: vec![
+                    ("ben".into(), long("between", n)),
+                    ("ada".into(), long("newest", n)),
+                ],
+                hunk: format!("@@ -0,0 +1,667 @@\n+commented{n}();"),
+            })
+            .collect();
+        let place = Place {
+            squad: "devboxes".into(),
+            folder: "widgets".into(),
+        };
+        let text = plan(
+            &Reviewing {
+                owner: "alice",
+                pull: "pull request github.com/contoso-labs/widgets#12",
+                url: "https://github.com/contoso-labs/widgets/pull/12",
+                author: "ben",
+                source: "cache",
+                target: "main",
+                head: "abc123",
+                base: "base",
+                fetch: "pull/12/head",
+                title: "Cache it",
+                description: "",
+                diff: "",
+                comments: &[],
+                earlier: &earlier,
+                key: "0123456789abcdef",
+            },
+            &place,
+        );
+        let mut from = 0;
+        for n in 1..=4 {
+            for part in [
+                format!("E{n}, on src/lib.rs line 667: {}", long("finding", n)),
+                "(1 comment after the first is left out here.)".to_owned(),
+                format!("ada replied: {}", long("newest", n)),
+                format!("+commented{n}();"),
+            ] {
+                let at = text[from..].find(&part);
+                from += at.unwrap_or_else(|| panic!("{part} after {from} in {text}"));
+            }
+        }
+        assert!(!text.contains("end-between"), "{text}");
+    }
 }

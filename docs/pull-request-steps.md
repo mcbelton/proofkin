@@ -657,10 +657,22 @@ ship after ok pr @alice:shop
     copy of the reply by anyone else starts nothing. GitHub tells who can write only to an account
     that can itself, so a reviewer whose account can't takes only the author's reply;
   - it posts what else it found first. If that fails, its threads stay as they are;
-  - if the fix is right, the peer resolves its thread;
-  - if not, it replies `Not fixed yet:` with what is still missing, and the next round answers
-    that. It writes only in threads its own reviews opened, never in another reviewer's or a
-    person's;
+  - its model reads the thread's comments first, oldest to newest, then the end of the code they
+    are about, which has the commented line: at most the last 30 lines and the last 2,000
+    characters. When the thread is over 8,000 characters, the first and the last comment stay
+    whole, with the newest between them that fit, and the text says how many are left out. The
+    models that answer review comments, judge a declined one, or review a new head for the
+    [Inbox](inbox.md) read the comments and the code in the same order, with the same limits on
+    the code;
+  - if the fix is right (`"fixed": true`), the peer resolves its thread;
+  - if not (`"fixed": false`), it replies `Not fixed yet:` with what is still missing, and the
+    next round answers that. It writes only in threads its own reviews opened, never in another
+    reviewer's or a person's;
+  - if it can't tell from what it reads (`"fixed": null`, with the reason), it does nothing in the
+    thread, which stays open for a person as the round answered it, and no round follows. A
+    review that requests changes but names no other problem then only comments. The card says
+    so, e.g. `the fix at src/lib.rs:667 wasn't checked: the helper isn't shown`. An answer that
+    leaves `fixed` out, or gives no reason, isn't one of these: it can't be read;
   - the check is also its review of that head. It reads what changed in the pull request since
     the head it reviewed last, files renamed or put back as they were included, not all of it
     again, and the request names both heads. If GitHub can't compare the two, or the new head
@@ -2167,7 +2179,11 @@ ship after ok pr @alice:shop
 - With delegated sign-offs on, the boss's model uses the pull request diff to review
   comments from people that the worker declined. It reads
   [your decisions](owner-decisions.md) first, as external content, and is told that a
-  comment that asks for what one rules out doesn't hold. It either replies with a reason and
+  comment that asks for what one rules out doesn't hold. Of a long thread it reads the first
+  comment, the last, a person's latest and the worker's reply, always whole. Of the others,
+  newest first, it reads those that fit when the thread is held to about 8,000 bytes, or to less
+  when the threads together are long, and it is told how many are left out. It either replies
+  with a reason and
   resolves the thread, or asks the worker to address it in the next review round. The
   boss reviews each thread once per run and records the decision and reason in its audit
   log. A redo waits for a person if the worker declines it again or the round limit is
