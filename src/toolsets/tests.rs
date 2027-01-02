@@ -236,6 +236,11 @@ fn within_a_folder_the_first_file_in_the_designs_order_counts() {
             );
         }
     }
+    // Any white space may be between a go.mod's words.
+    let go = |text| top(&[("go.mod", text)], Tool::Go).unwrap();
+    let toolchain = "module a\n\ngo 1.22\ntoolchain\tgo1.23.0 // ours\n";
+    assert_eq!(go(toolchain), "go.mod (toolchain) says 1.23.0");
+    assert_eq!(go("module a\n\ngo \t 1.22\n"), "go.mod says 1.22");
     // The last of Node's is in the same file as its third.
     let both = r#"{"devEngines": {"runtime": {"name": "node", "version": "^20"}},
         "engines": {"node": ">=18"}}"#;
@@ -297,9 +302,26 @@ fn files_of_one_folder_that_disagree_are_noted_with_both_names() {
         ("20.11.1", "^18 || ^20"),
         ("22", "*"),
         ("lts/iron", ">=22"),
+        ("22.0.0-rc.1", ">=22.0.0-rc.1 <22.0.0"),
+        ("22.0.0-rc.2", ">22.0.0-rc.1 <22.0.0-rc.3"),
+        ("22.0.0", ">22.0.0-rc.1"),
+        ("22", ">22.0.0-rc.1 <22.0.0-rc.3"),
+        ("22.0.0-rc.1", ">=22"),
     ] {
         assert_eq!(node(nvmrc, range), [""; 0], "{nvmrc} and {range}");
     }
+    for (nvmrc, range) in [
+        ("22.0.0-rc.3", ">=22.0.0-rc.1 <22.0.0-rc.3"),
+        ("22.0.0", "<=22.0.0-rc.3"),
+        ("22.0.0-rc.1", ">=22.0.0"),
+    ] {
+        assert_eq!(node(nvmrc, range).len(), 1, "{nvmrc} and {range}");
+    }
+    let pins = [(".nvmrc", "22.0.0-rc.1"), (".node-version", "22.0.0-rc.2")];
+    assert_eq!(
+        notes(&pins, Tool::Node),
+        [".nvmrc says 22.0.0-rc.1, .node-version says 22.0.0-rc.2; the first counts"]
+    );
     assert_eq!(node("20.9.0", ">=20.10").len(), 1);
     for huge in ["4294967295", "18446744073709551615", "99999999999999999999"] {
         node(huge, &format!("^{huge}"));

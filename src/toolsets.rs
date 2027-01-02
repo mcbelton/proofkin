@@ -513,11 +513,12 @@ impl Reading<'_> {
         for file in ["go.mod", "go.work"] {
             let text = self.text(file).unwrap_or_default();
             // `toolchain default` names none.
-            let toolchain = go_directive(&text, "toolchain go");
+            let toolchain = go_directive(&text, "toolchain");
+            let toolchain = toolchain.and_then(|name| Some(name.strip_prefix("go")?.to_owned()));
             if toolchain.is_some() {
                 self.ask(Tool::Go, file, "toolchain", toolchain);
             } else {
-                self.ask(Tool::Go, file, file, go_directive(&text, "go "));
+                self.ask(Tool::Go, file, file, go_directive(&text, "go"));
             }
         }
 

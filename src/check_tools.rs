@@ -435,44 +435,48 @@ impl Wanted {
     /// can't read).
     pub fn allows(&self, have: &str) -> Option<bool> {
         let numbers = parts(have)?;
-        let alternatives = self.alternatives();
-        let mut answers = self.ties(have, numbers).into_iter().map(|tie| {
-            let mut unreadable = false;
-            for alternative in &alternatives {
-                match alternative {
-                    Some(bounds) if tie.meets(bounds, &numbers) => return Some(true),
-                    Some(_) => {}
-                    None => unreadable = true,
-                }
+        let mut unreadable = false;
+        for alternative in self.alternatives() {
+            match alternative {
+                Some(limits) if self.meets(&limits, have, numbers) => return Some(true),
+                Some(_) => {}
+                None => unreadable = true,
             }
-            (!unreadable).then_some(false)
-        });
-        let first = answers.next()?;
-        answers.all(|answer| answer == first).then_some(first)?
+        }
+        (!unreadable).then_some(false)
     }
 
-    /// How `have` compares by its prerelease with each version it names that has the same
-    /// `numbers`. Where none has, the numbers alone decide.
-    fn ties(&self, have: &str, numbers: [u64; 3]) -> Vec<Tie> {
+    /// Whether `have`, with these `numbers`, meets all of `limits`. Its prerelease is compared
+    /// with that of each limit's own version, where that has the same numbers.
+    fn meets(&self, limits: &[Limit], have: &str, numbers: [u64; 3]) -> bool {
         let from = self.from.as_str();
         let global = from == "global.json";
         let semver = global
             || matches!(from, "packageManager" | ".nvmrc" | ".node-version")
             || from.starts_with("engines.")
             || from.starts_with("devEngines.");
-        let words = self.version.split([' ', ',', '|']);
-        let words = words.map(|word| word.trim_start_matches(['<', '>', '=', '^', '~', '!']));
-        let same = words.filter(|word| parts(word) == Some(numbers));
-        let mut ties: Vec<Tie> = same
-            .map(|word| Tie {
-                order: by_prerelease(prerelease(have, semver), prerelease(word, semver)),
-                strict: global || (semver && given_parts(word).is_some_and(|g| g.len() == 3)),
-            })
-            .collect();
-        if ties.is_empty() {
-            ties.push(Tie::EVEN);
-        }
-        ties
+        let pinned = [Bound::AtLeast(numbers), Bound::AtMost(numbers)]
+            .iter()
+            .all(|only| limits.iter().any(|limit| limit.bound == *only));
+        limits.iter().all(|limit| {
+            let version = limit.version;
+            let order = if parts(version) == Some(numbers) {
+                by_prerelease(prerelease(have, semver), prerelease(version, semver))
+            } else {
+                Ordering::Equal
+            };
+            // Whether a prerelease is too old for a range that starts at its release. Where it
+            // isn't, `rustc 1.92.0-nightly` builds a crate whose minimum is 1.92.
+            let strict = pinned
+                || global
+                || (semver && given_parts(version).is_some_and(|given| given.len() == 3));
+            let order = if strict {
+                order
+            } else {
+                order.max(Ordering::Equal)
+            };
+            limit.bound.allows(&numbers, order)
+        })
     }
 
     /// Whether some version meets both it and `other`. None: it can't tell.
@@ -484,7 +488,7 @@ impl Wanted {
         for mine in self.alternatives() {
             for theirs in other.alternatives() {
                 match (&mine, theirs) {
-                    (Some(mine), Some(theirs)) if can_meet(&[&mine[..], &theirs].concat()) => {
+                    (Some(mine), Some(theirs)) if self.overlaps(mine, other, &theirs) => {
                         return Some(true);
                     }
                     (Some(_), Some(_)) => {}
@@ -495,17 +499,33 @@ impl Wanted {
         (!unreadable).then_some(false)
     }
 
+    /// Whether some version meets both its `mine` and `other`'s `theirs`: the first release
+    /// their numbers allow, a version they name, or the one right after a prerelease they name.
+    fn overlaps(&self, mine: &[Limit], other: &Self, theirs: &[Limit]) -> bool {
+        let both = |have: &str| {
+            parts(have).is_some_and(|numbers| {
+                self.meets(mine, have, numbers) && other.meets(theirs, have, numbers)
+            })
+        };
+        let limits = [mine, theirs].concat();
+        let release = first_release(&limits).map(|[a, b, c]| format!("{a}.{b}.{c}"));
+        release.is_some_and(|release| both(&release))
+            || limits.iter().any(|limit| {
+                let named = limit.version.split('+').next().unwrap_or_default();
+                both(named) || both(&format!("{named}.0"))
+            })
+    }
+
     /// The lowest version that may meet it (0.0.0 when that can't be told).
     pub(crate) fn lowest(&self) -> [u64; 3] {
         let alternatives = self.alternatives();
-        let lowest = alternatives.iter().flatten().map(|bounds| lowest(bounds));
+        let lowest = alternatives.iter().flatten().map(|limits| lowest(limits));
         lowest.min().unwrap_or_default()
     }
 
     /// The sets of conditions of which a version has to meet one. None in place of a set it
     /// can't read.
-    fn alternatives(&self) -> Vec<Option<Vec<Bound>>> {
-        let at_least = |version: &str| Some(vec![Bound::AtLeast(parts(version)?)]);
+    fn alternatives(&self) -> Vec<Option<Vec<Limit<'_>>>> {
         vec![match self.from.as_str() {
             from if from.starts_with("engines.") || from.starts_with("devEngines.") => {
                 return self.version.split("||").map(npm_comparators).collect();
@@ -523,14 +543,17 @@ impl Wanted {
                 .and_then(|_| npm_bounds("=", &self.version)),
             "requires-python" => pep440_bounds(&self.version),
             "global.json" => parts(&self.version).map(|want| {
-                sdk_bounds(want, self.roll_forward.as_deref().unwrap_or("latestPatch"))
+                let roll_forward = self.roll_forward.as_deref().unwrap_or("latestPatch");
+                limits(&self.version, sdk_bounds(want, roll_forward))
             }),
             // The SDK of the highest one builds the lower ones too.
             from if from.starts_with("TargetFramework") => {
                 let sdks = self.version.split(';').filter_map(framework_sdk);
-                sdks.max().map(|sdk| vec![Bound::AtLeast(sdk)])
+                sdks.max().map(|sdk| limits("", vec![Bound::AtLeast(sdk)]))
             }
-            _ => at_least(&self.version),
+            _ => {
+                parts(&self.version).map(|least| limits(&self.version, vec![Bound::AtLeast(least)]))
+            }
         }]
     }
 
@@ -584,7 +607,7 @@ pub fn wanted(folder: &Path, tool: Tool) -> Vec<Wanted> {
             }
         }
         Tool::Go => {
-            if let Some(version) = read("go.mod").and_then(|text| go_directive(&text, "go ")) {
+            if let Some(version) = read("go.mod").and_then(|text| go_directive(&text, "go")) {
                 wanted.push(Wanted::new("go.mod", &version));
             }
         }
@@ -638,11 +661,11 @@ fn requires_python(pyproject: &str) -> Option<String> {
     None
 }
 
-/// What follows `word` on a line of a go.mod: after `go `, the oldest Go that builds the module.
+/// The word after `word` on a line of a go.mod: after `go`, the oldest Go that builds the module.
 pub(crate) fn go_directive(go_mod: &str, word: &str) -> Option<String> {
-    go_mod.lines().map(str::trim).find_map(|line| {
-        let version = line.strip_prefix(word)?.split("//").next()?.trim();
-        (!version.is_empty()).then(|| version.to_owned())
+    go_mod.lines().find_map(|line| {
+        let mut words = line.split("//").next()?.split_whitespace();
+        (words.next()? == word).then(|| words.next().map(str::to_owned))?
     })
 }
 
@@ -727,32 +750,6 @@ fn by_prerelease(mine: Option<&str>, theirs: Option<&str>) -> Ordering {
     mine.split('.').map(key).cmp(theirs.split('.').map(key))
 }
 
-/// How a version compares with one that has the same numbers.
-#[derive(Debug, Clone, Copy)]
-struct Tie {
-    order: Ordering,
-    /// Whether a prerelease is too old for a range that starts at its release. Where it isn't,
-    /// `rustc 1.92.0-nightly` builds a crate whose minimum is 1.92.
-    strict: bool,
-}
-
-impl Tie {
-    const EVEN: Self = Self {
-        order: Ordering::Equal,
-        strict: true,
-    };
-
-    fn meets(self, bounds: &[Bound], have: &[u64; 3]) -> bool {
-        let only = [Bound::AtLeast(*have), Bound::AtMost(*have)];
-        let order = if self.strict || only.iter().all(|bound| bounds.contains(bound)) {
-            self.order
-        } else {
-            self.order.max(Ordering::Equal)
-        };
-        bounds.iter().all(|bound| bound.allows(have, order))
-    }
-}
-
 fn pad(given: &[u64]) -> [u64; 3] {
     let mut full = [0; 3];
     for (slot, part) in full.iter_mut().zip(given) {
@@ -805,11 +802,25 @@ impl Bound {
     }
 }
 
-/// The lowest version `bounds` start from (0.0.0 when they don't say).
-fn lowest(bounds: &[Bound]) -> [u64; 3] {
-    bounds
+/// A condition, with the version the repository names for it (empty when it names none), whose
+/// prerelease counts for this condition only.
+#[derive(Debug, Clone, Copy)]
+struct Limit<'a> {
+    bound: Bound,
+    version: &'a str,
+}
+
+/// The conditions `bounds` that `version` sets.
+fn limits(version: &str, bounds: Vec<Bound>) -> Vec<Limit<'_>> {
+    let limit = |bound| Limit { bound, version };
+    bounds.into_iter().map(limit).collect()
+}
+
+/// The lowest version `limits` start from (0.0.0 when they don't say).
+fn lowest(limits: &[Limit]) -> [u64; 3] {
+    limits
         .iter()
-        .filter_map(|b| match *b {
+        .filter_map(|limit| match limit.bound {
             Bound::AtLeast(v) => Some(v),
             Bound::Above([major, minor, patch]) => Some([major, minor, patch + 1]),
             _ => None,
@@ -818,21 +829,25 @@ fn lowest(bounds: &[Bound]) -> [u64; 3] {
         .unwrap_or([0, 0, 0])
 }
 
-/// Whether some version meets all of `bounds`.
-fn can_meet(bounds: &[Bound]) -> bool {
-    let mut version = lowest(bounds);
-    while let Some(unmet) = bounds.iter().find(|b| !b.allows(&version, Ordering::Equal)) {
-        version = match *unmet {
+/// The first version that meets all of `limits` by its numbers alone.
+fn first_release(limits: &[Limit]) -> Option<[u64; 3]> {
+    let mut version = lowest(limits);
+    let unmet = |version: [u64; 3]| {
+        let mut bounds = limits.iter().map(|limit| limit.bound);
+        bounds.find(|bound| !bound.allows(&version, Ordering::Equal))
+    };
+    while let Some(bound) = unmet(version) {
+        version = match bound {
             Bound::Not([major, minor, patch]) => [major, minor, patch + 1],
             Bound::Outside(_, to) => to,
-            _ => return false,
+            _ => return None,
         };
     }
-    true
+    Some(version)
 }
 
 /// The conditions of one alternative of an npm range.
-fn npm_comparators(alternative: &str) -> Option<Vec<Bound>> {
+fn npm_comparators(alternative: &str) -> Option<Vec<Limit<'_>>> {
     let alternative = alternative.trim();
     if let Some((low, high)) = alternative.split_once(" - ") {
         let mut bounds = npm_bounds(">=", low.trim())?;
@@ -843,24 +858,24 @@ fn npm_comparators(alternative: &str) -> Option<Vec<Bound>> {
     let mut words = alternative.split_whitespace();
     let mut bounds = Vec::new();
     while let Some(word) = words.next() {
-        // `>= 18` has its operator apart from its version.
-        let word = if word.chars().all(is_op) {
-            format!("{word}{}", words.next()?)
-        } else {
-            word.to_owned()
-        };
         let (op, version) = word.split_at(word.find(|c: char| !is_op(c)).unwrap_or(word.len()));
+        // `>= 18` has its operator apart from its version.
+        let version = if version.is_empty() {
+            words.next()?
+        } else {
+            version
+        };
         bounds.extend(npm_bounds(op, version)?);
     }
     Some(bounds)
 }
 
 /// The conditions `op version` sets, `version` partial or not (`>20` means 21 or later).
-fn npm_bounds(op: &str, version: &str) -> Option<Vec<Bound>> {
+fn npm_bounds<'a>(op: &str, version: &'a str) -> Option<Vec<Limit<'a>>> {
     use Bound::*;
     let given = given_parts(version)?;
     let (full, n) = (pad(&given), given.len());
-    Some(match (op, n) {
+    let bounds = match (op, n) {
         ("" | "=" | ">=" | "<=" | "^" | "~", 0) => Vec::new(),
         (_, 0) => return None,
         ("" | "=", 3) => vec![AtLeast(full), AtMost(full)],
@@ -879,12 +894,13 @@ fn npm_bounds(op: &str, version: &str) -> Option<Vec<Bound>> {
             vec![AtLeast(full), Below(after(&given, fixed.min(n)))]
         }
         _ => return None,
-    })
+    };
+    Some(limits(version, bounds))
 }
 
 /// The conditions of PEP 440 specifiers (`requires-python`): `>=3.12`, `>=3.10,<4`,
 /// `~=3.11`, `==3.12.*`, `!=3.11.*`. None when it can't read them.
-fn pep440_bounds(spec: &str) -> Option<Vec<Bound>> {
+fn pep440_bounds(spec: &str) -> Option<Vec<Limit<'_>>> {
     use Bound::*;
     let mut bounds = Vec::new();
     for clause in spec.split(',').map(str::trim).filter(|c| !c.is_empty()) {
@@ -896,7 +912,7 @@ fn pep440_bounds(spec: &str) -> Option<Vec<Bound>> {
             return None;
         }
         let (full, n) = (pad(&given), given.len());
-        bounds.extend(match (op.trim(), wildcard) {
+        let set = match (op.trim(), wildcard) {
             ("==", true) => vec![AtLeast(full), Below(after(&given, n))],
             ("==" | "===", false) => vec![AtLeast(full), AtMost(full)],
             ("!=", true) => vec![Outside(full, after(&given, n))],
@@ -907,7 +923,8 @@ fn pep440_bounds(spec: &str) -> Option<Vec<Bound>> {
             ("<", false) => vec![Below(full)],
             ("~=", false) if n >= 2 => vec![AtLeast(full), Below(after(&given, n - 1))],
             _ => return None,
-        });
+        };
+        bounds.extend(limits(version, set));
     }
     Some(bounds)
 }
@@ -982,12 +999,17 @@ fn runnable(file: &Path) -> bool {
 /// on standard error, where `java -version` answers), or why it failed. It downloads,
 /// installs and prompts for nothing.
 fn run(program: &Path, args: &[&str], dir: &Path, path: &OsStr) -> Result<String, String> {
+    // In `dir` a relative path would lead elsewhere.
+    let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+    let program = absolute(program.to_owned());
+    let path = std::env::join_paths(std::env::split_paths(path).map(absolute))
+        .unwrap_or_else(|_| path.to_owned());
     let mut tries = 0;
     let out = loop {
-        let started = Command::new(program)
+        let started = Command::new(&program)
             .args(args)
             .current_dir(dir)
-            .env("PATH", path)
+            .env("PATH", &path)
             .env("COREPACK_ENABLE_NETWORK", "0")
             .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
             .env("GOTOOLCHAIN", "local")
@@ -1843,6 +1865,9 @@ pub(crate) mod tests {
             let case = format!("{version} {roll_forward} and {have}");
             assert_eq!(sdk(version, roll_forward, have), fits, "{case}");
         }
+        let between = ">=22.0.0-rc.1 <22.0.0-rc.3";
+        let before = ">=22.0.0-rc.1 <22.0.0";
+        let either = "22.0.0-rc.1 || 22.0.0-rc.3 || 22.0.0";
         for (from, version, have, fits) in [
             ("packageManager", "10.0.0-rc.1", "10.0.0", false),
             ("packageManager", "10.0.0-rc.1", "10.0.0-rc.1", true),
@@ -1851,6 +1876,17 @@ pub(crate) mod tests {
             ("engines.node", ">=22.0.0-rc.2", "22.0.0", true),
             ("engines.node", ">=22.0.0", "22.0.0-rc.1", false),
             ("engines.node", ">=20.x", "20.0.0", true),
+            // Each bound has a prerelease of its own.
+            ("engines.node", between, "22.0.0-rc.0", false),
+            ("engines.node", between, "22.0.0-rc.1", true),
+            ("engines.node", between, "22.0.0-rc.2", true),
+            ("engines.node", between, "22.0.0-rc.3", false),
+            ("engines.node", between, "22.0.0", false),
+            ("engines.node", before, "22.0.0-rc.2", true),
+            ("engines.node", before, "22.0.0", false),
+            ("engines.node", either, "22.0.0-rc.1", true),
+            ("engines.node", either, "22.0.0-rc.2", false),
+            ("engines.node", either, "22.0.0", true),
             (".python-version", "3.13.0", "3.13.0rc1", false),
             // What follows these numbers is no prerelease, and a minimum takes one.
             (".java-version", "21.0.2-tem", "21.0.2", true),
@@ -1859,6 +1895,30 @@ pub(crate) mod tests {
             let said = Wanted::new(from, version).allows(have);
             assert_eq!(said, Some(fits), "{from} {version} and {have}");
         }
+    }
+
+    /// Node is in the first folder of the PATH and runs a program in the second.
+    #[test]
+    fn a_tool_on_a_relative_path_says_its_version() {
+        std::fs::create_dir_all("target").unwrap();
+        let home = tempfile::tempdir_in("target").unwrap();
+        let here = std::env::current_dir().unwrap();
+        let home = home.path().strip_prefix(&here).unwrap_or(home.path());
+        assert!(home.is_relative(), "{home:?}");
+        let (bin, more) = (home.join("bin"), home.join("more"));
+        write_fakes(&bin, &[("node", "")]);
+        write_fakes(&more, &[("say", "v20.11.1")]);
+        let (node, calls) = if cfg!(windows) {
+            ("node.cmd", "@call say\r\n")
+        } else {
+            ("node", "#!/bin/sh\nsay\n")
+        };
+        std::fs::write(bin.join(node), calls).unwrap();
+        let path = std::env::join_paths([bin, more]).unwrap();
+        let app = repo(&[(".nvmrc", "20\n")]);
+        let lines = project_lines("app", &resolve(app.path()), &mut Machine::new(&path));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].fits, Some(true), "{lines:?}");
     }
 
     #[test]
