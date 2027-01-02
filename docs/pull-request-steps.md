@@ -672,7 +672,9 @@ ship after ok pr @alice:shop
     summary of a review that requests changes without a finding on a line. Of a review by an
     earlier release only the threads tell what it found. When these are too long together (24,000
     characters), all findings of the newest review that has any stay, shortened if need be, and the
-    oldest are left out;
+    oldest are left out. If those of the newest are too long even with a line each, the peer's model
+    checks the rest in further prompts, each with at most that many characters of them, and the peer
+    posts one review with all it found;
   - a problem it missed before, in work that didn't change since, it is told to report only if it
     is [high](#how-a-finding-is-rated), as one that crosses a security boundary always is. When it
     reads the whole diff again, it reports as in a first review;

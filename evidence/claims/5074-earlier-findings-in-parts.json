@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-OUTSTANDING-PARTS-5074",
+      "area": "pull-requests",
+      "claim": "However many findings a peer's newest review has, its next review of the pull request is given every one, and no prompt gets more than 24,000 characters of them: when the shortest comments are still too long together, each finding gets one line with as much of its comment as fits, and those that one prompt has no room for are checked in further prompts, whose requested changes are all kept in the one review posted.",
+      "tests": [
+        "lib::pulls::peer_review::findings_too_many_for_one_prompt_are_all_checked_in_prompts_within_the_limit"
+      ]
+    }
+  ]
+}

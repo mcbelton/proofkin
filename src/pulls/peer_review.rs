@@ -53,11 +53,15 @@ const MAX_COMMENT_CHARS: usize = 4000;
 const MAX_BODY_CHARS: usize = 20_000;
 /// The most kept of each sentence that explains a finding's rating.
 const MAX_RATING_CHARS: usize = 1000;
-/// The most of its earlier findings that a reviewer is given again.
+/// The most of its earlier findings that a reviewer is given again in one prompt.
 const MAX_EARLIER_CHARS: usize = 24_000;
 /// The most of each comment of its newest review that it is given instead, in turn, until all of
 /// them fit.
-const SHORTER_COMMENTS: [usize; 4] = [MAX_RATING_CHARS, 500, 250, 100];
+const SHORTER_COMMENTS: [usize; 4] = [MAX_RATING_CHARS, 500, 250, LINE_COMMENT];
+/// The most of each comment where a finding gets one line, and the least it is cut to so that all
+/// fit in one prompt.
+const LINE_COMMENT: usize = 100;
+const MIN_LINE_COMMENT: usize = 40;
 /// The most of a review's body that is posted: GitHub takes 65,536 characters.
 const MAX_POSTED_CHARS: usize = 60_000;
 /// Starts the line, hidden on GitHub, that tells one review from any other like it.
@@ -899,6 +903,38 @@ impl Verdict {
         self.event.trim().eq_ignore_ascii_case("request_changes")
     }
 
+    /// One review of `first` and of `rest`, which checked more of the earlier findings. What one
+    /// of them requests in its summary alone becomes a finding, as another's findings would hide
+    /// it. Only `first` was asked whether threads are fixed.
+    fn joined(mut first: Self, rest: Vec<Self>) -> Self {
+        if rest.is_empty() {
+            return first;
+        }
+        first.keep_request();
+        for mut part in rest {
+            part.fixes.clear();
+            part.keep_request();
+            if part.requests_changes() {
+                first.event = part.event;
+            }
+            first.body = format!("{}\n\n{}", first.body.trim(), part.body.trim());
+            first.findings.append(&mut part.findings);
+        }
+        first.body = first.body.trim().to_owned();
+        first
+    }
+
+    /// Makes its summary a finding when it is the only place that tells what it requests.
+    fn keep_request(&mut self) {
+        if self.is_alone() {
+            let body = std::mem::take(&mut self.body);
+            self.findings.push(Finding {
+                body,
+                ..Finding::default()
+            });
+        }
+    }
+
     /// Whether it requests changes that neither a finding on a line nor a thread it was given
     /// tells of, so that its summary is posted as a finding.
     fn is_alone(&self) -> bool {
@@ -1010,6 +1046,12 @@ numbered thread below is about, in \"body\", and don't request changes for it al
 already. Say nothing of one when neither the diff nor the files you can read show whether it is \
 fixed.";
 
+/// Follows [`EARLIER_FORMAT`] in a prompt that only checks findings another had no room for.
+const ONLY_EARLIER: &str = "You found too much for one prompt, so this one only checks the \
+earlier findings listed below. Another looks for new problems and checks the numbered threads. So, \
+whatever is said of the diff below, give in \"findings\" only those of the list that you are to \
+report again, name in \"body\" only others of the list that aren't fixed, and leave out \"fixes\".";
+
 /// What a review of the change since the last one reports of the rest (#5074): what
 /// [`Rating::level`] makes high, in the words the reviewer rates with.
 const HIGH_ONLY: &str = "Concentrate on that change, with what it breaks elsewhere, and on whether \
@@ -1035,10 +1077,59 @@ fn earlier_finding(finding: &RatedFinding, most: Option<usize>) -> String {
     listed.to_string()
 }
 
-/// The findings of `before`, a reviewer's own reviews of a pull request, newest first. Empty when
-/// there are none. Every finding of the newest review that has any is listed, shortened where they
-/// are too long, as nothing else may tell of one without a thread. Older ones get the room left.
-fn earlier_findings(before: &[ReviewRecord]) -> String {
+/// `finding` on one line: where it is, its rating and no more than `most` of its comment.
+fn finding_line(finding: &RatedFinding, most: usize) -> String {
+    let path = Some(finding.path.as_str()).filter(|path| !path.is_empty());
+    let rating = finding.rating.as_ref().map_or_else(String::new, |rating| {
+        let word = |said: Value| said.as_str().unwrap_or_default().to_owned();
+        let (severity, likelihood) = (json!(rating.severity), json!(rating.likelihood));
+        let security = if rating.security { ", security" } else { "" };
+        format!(" [{}, {}{security}]", word(severity), word(likelihood))
+    });
+    let said = finding.said.split_whitespace().collect::<Vec<_>>();
+    format!(
+        "{}:{}{rating} {}\n",
+        path.unwrap_or("(no file)"),
+        finding.line,
+        clip(&said.join(" "), most)
+    )
+}
+
+/// `findings`, each on one line under `heading`, in as many parts of [`MAX_EARLIER_CHARS`] as they
+/// take: one when they fit with at least [`MIN_LINE_COMMENT`] of each comment.
+fn finding_lines(heading: &str, findings: &[RatedFinding]) -> Vec<String> {
+    let heading =
+        format!("{heading}Each as path:line [severity, likelihood], then its comment's start:\n");
+    let list = |most: usize| {
+        let mut parts = Vec::new();
+        let mut part = heading.clone();
+        let mut used = heading.chars().count();
+        for finding in findings {
+            let line = finding_line(finding, most);
+            let more = line.chars().count();
+            if used + more > MAX_EARLIER_CHARS {
+                parts.push(std::mem::replace(&mut part, heading.clone()));
+                used = heading.chars().count();
+            }
+            used += more;
+            part.push_str(&line);
+        }
+        parts.push(part);
+        parts
+    };
+    (MIN_LINE_COMMENT..=LINE_COMMENT)
+        .rev()
+        .map(list)
+        .find(|parts| parts.len() == 1)
+        .unwrap_or_else(|| list(LINE_COMMENT))
+}
+
+/// The findings of `before`, a reviewer's own reviews of a pull request, newest first, in parts
+/// that each fit a prompt. Empty when there are none. Every finding of the newest review that has
+/// any is listed, shortened where they are too long and in more than one part where that isn't
+/// enough, as nothing else may tell of one without a thread. Older ones get the room left.
+fn earlier_findings(before: &[ReviewRecord]) -> Vec<String> {
+    let mut parts = Vec::new();
     let mut text = String::new();
     for record in before.iter().rev() {
         let answer = &record.answer;
@@ -1051,8 +1142,9 @@ fn earlier_findings(before: &[ReviewRecord]) -> String {
         } else {
             ""
         };
+        let heading = format!("At {head}{maybe}:\n");
         let list = |most: Option<usize>| {
-            let mut part = format!("At {head}{maybe}:\n");
+            let mut part = heading.clone();
             if answer.rated.is_empty() {
                 part.push_str("What you found wasn't kept: only your review threads say it.\n");
             }
@@ -1072,6 +1164,10 @@ fn earlier_findings(before: &[ReviewRecord]) -> String {
                 }
                 part = list(Some(most));
             }
+            if too_long(&part) {
+                parts = finding_lines(&heading, &answer.rated);
+                part = parts.pop().unwrap_or_default();
+            }
         } else if too_long(&part) {
             let fits = part.char_indices().nth(left).map_or(0, |(end, _)| end);
             let end = part[..fits].rfind('\n').map_or(0, |at| at + 1);
@@ -1081,7 +1177,10 @@ fn earlier_findings(before: &[ReviewRecord]) -> String {
         }
         text.push_str(&part);
     }
-    text
+    if !text.is_empty() {
+        parts.push(text);
+    }
+    parts
 }
 
 fn parse_verdict(output: &str) -> Result<Verdict> {
@@ -1720,16 +1819,31 @@ impl Reviewing<'_> {
                 .context("reading its own review threads")?
         };
         let diff = self.diff(ask, pull).await?;
-        let prompt = self.prompt(&instructions, ask, pull, &diff, &threads);
-        let mut task = LlmTask::new(provider, prompt);
-        task.model = model.clone();
-        task.title = Some(format!("Review of {}#{}", ask.repo, ask.number));
-        let mut task = crate::llm::with_role(role.as_deref(), &task);
-        task.prompt = crate::boundary::guard(&task.prompt);
         let mut ctx = TaskContext::new(Access::ReadOnly, self.workspace);
         ctx.requester = self.requester;
-        let ran = executor.execute(&task, &ctx).await?;
-        let mut verdict = parse_verdict(&ran.output)?;
+        let task = |earlier: Earlier<'_>| {
+            let prompt = self.prompt(&instructions, ask, pull, &diff, &threads, earlier);
+            let mut task = LlmTask::new(provider, prompt);
+            task.model = model.clone();
+            task.title = Some(format!("Review of {}#{}", ask.repo, ask.number));
+            let mut task = crate::llm::with_role(role.as_deref(), &task);
+            task.prompt = crate::boundary::guard(&task.prompt);
+            task
+        };
+        let found = earlier_findings(&self.before);
+        let mut found = found.iter().map(String::as_str);
+        let first = task(Earlier {
+            found: found.next().unwrap_or_default(),
+            only: false,
+        });
+        let ran = executor.execute(&first, &ctx).await?;
+        let first = parse_verdict(&ran.output)?;
+        let mut rest = Vec::new();
+        for found in found {
+            let more = task(Earlier { found, only: true });
+            rest.push(parse_verdict(&executor.execute(&more, &ctx).await?.output)?);
+        }
+        let mut verdict = Verdict::joined(first, rest);
         verdict.unread = diff.unread_note;
         let fixes = verdict.fixes(threads.len())?;
         let by = Poster {
@@ -1908,16 +2022,18 @@ impl Reviewing<'_> {
         pull: &PullHead,
         diff: &ReviewDiff,
         threads: &[FixedThread],
+        Earlier { found, only }: Earlier<'_>,
     ) -> String {
         use crate::boundary::wrap_limited;
-        let fixes = if threads.is_empty() {
+        let fixes = if threads.is_empty() || only {
             String::new()
         } else {
             format!("\n\n{FIXES_FORMAT}")
         };
-        let found = earlier_findings(&self.before);
         let earlier = if found.is_empty() {
             String::new()
+        } else if only {
+            format!("\n\n{EARLIER_FORMAT}\n\n{ONLY_EARLIER}")
         } else {
             format!("\n\n{EARLIER_FORMAT}")
         };
@@ -1959,7 +2075,7 @@ impl Reviewing<'_> {
             add("the folder's checks on the head", checks, MAX_TEXT_CHARS);
         }
         if !found.is_empty() {
-            add("your earlier findings", &found, usize::MAX);
+            add("your earlier findings", found, usize::MAX);
         }
         for (at, thread) in threads.iter().enumerate() {
             let source = format!("your review thread {}", at + 1);
@@ -1973,6 +2089,14 @@ impl Reviewing<'_> {
         add("diff", &diff.text, usize::MAX);
         prompt.trim_end().to_owned()
     }
+}
+
+/// The earlier findings one prompt of a review has.
+struct Earlier<'a> {
+    /// Empty when there are none.
+    found: &'a str,
+    /// Whether it only checks these, as another prompt of the review asks for the rest.
+    only: bool,
 }
 
 /// The diff a review reads, and what the prompt says of it.
@@ -2772,7 +2896,7 @@ mod tests {
             ];
             record
         };
-        let text = earlier_findings(&[long("older", 30), long("newer", 5)]);
+        let text = earlier_findings(&[long("older", 30), long("newer", 5)]).concat();
         assert!(text.starts_with("At newer:\n"), "{text}");
         assert!(text.contains("At older:\n") && text.ends_with("too long.\n"));
         assert!(text.chars().count() < MAX_EARLIER_CHARS + 100);
@@ -2854,7 +2978,7 @@ mod tests {
         };
         for (count, chars, whole) in [(24, 600, true), (50, 1000, false)] {
             let before = [review("older", 30, 600), review("newest", count, chars)];
-            let text = earlier_findings(&before);
+            let text = earlier_findings(&before).concat();
             assert!(text.chars().count() < MAX_EARLIER_CHARS + 100, "{count}");
             assert!(text.ends_with("too long.\n"), "{text}");
             let (newest, _) = text.split_once("At older").unwrap_or((&text, ""));
@@ -2870,6 +2994,60 @@ mod tests {
             let said = last["said"].as_str().unwrap();
             assert_eq!(said == "s".repeat(chars), whole, "{said}");
             assert!(said.starts_with(&"s".repeat(250)), "{said}");
+        }
+    }
+
+    /// Issue #5074: the newest review's findings are too long even with the shortest comment each.
+    /// They get a line each, with as much of the comment as fits one prompt, and where that is too
+    /// long, too, more prompts of the same review check the rest. None is left out, no prompt gets
+    /// more than the limit, and what each prompt's answer requests is kept.
+    #[tokio::test]
+    async fn findings_too_many_for_one_prompt_are_all_checked_in_prompts_within_the_limit() {
+        let deep = format!("src/{}a.rs", "d/".repeat(450));
+        for (count, path, one) in [
+            (250, "src/lib.rs", true),
+            (600, "src/lib.rs", false),
+            (50, deep.as_str(), false),
+        ] {
+            let rated = (1..=count).map(|line| RatedFinding {
+                path: path.into(),
+                line,
+                said: "It loses\na line. ".repeat(15),
+                rating: Rating::of(rating("serious", "unusual use", true)),
+            });
+            let before = given(ReviewAnswer {
+                outcome: ReviewOutcome::ChangesRequested,
+                head: Some("first".into()),
+                unthreaded: Some(count as usize),
+                rated: rated.collect(),
+                ..ReviewAnswer::default()
+            });
+            let model = FakeModel::new(r#"{"event": "request_changes", "body": "Line lost."}"#);
+            let hub = FakeHub::default();
+            let answer = answer_of(&hub, &model, &ask(), vec![before]).await;
+            let tasks = model.tasks.lock().unwrap();
+            assert_eq!(tasks.len() == 1, one, "{count}: {}", tasks.len());
+
+            let mut lines = Vec::new();
+            for (at, task) in tasks.iter().enumerate() {
+                assert_eq!(task.prompt.contains(ONLY_EARLIER), at > 0);
+                let found = given_in(&task.prompt, "your earlier findings");
+                assert!(found.chars().count() <= MAX_EARLIER_CHARS, "{count}");
+                assert!(found.starts_with("At first (maybe without a thread):\n"));
+                for listed in found.lines().skip(2) {
+                    let rest = listed.strip_prefix(&format!("{path}:")).unwrap();
+                    let (line, rest) = rest.split_once(' ').unwrap();
+                    lines.push(line.parse::<u64>().unwrap());
+                    let said = rest.strip_prefix("[serious, unusual use, security] ");
+                    let said = said.unwrap();
+                    assert!(said.starts_with("It loses a line. It loses"), "{said}");
+                    assert!(said.chars().count() > MIN_LINE_COMMENT, "{said}");
+                }
+            }
+            assert_eq!(lines, (1..=count).collect::<Vec<_>>());
+            assert_eq!(answer.outcome, ReviewOutcome::ChangesRequested);
+            let said: Vec<_> = answer.rated.iter().map(|f| f.said.as_str()).collect();
+            assert_eq!(said, vec!["Line lost."; tasks.len()]);
         }
     }
 
