@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-REPOSITORY",
+      "area": "plans",
+      "claim": "A pull request that merges or closes takes only overlaps with that pull request in its own repository off a running plan's card: one with the same number in another repository leaves them.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_merge_in_another_repository_keeps_the_overlap_with_the_same_number"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-STEP-LEFT",
+      "area": "plans",
+      "claim": "An overlap that outlives a plan's closed pull request because a step left names the file goes once that step ends or is skipped without changing it, and stays while that pull request is open again.",
+      "tests": [
+        "lib::ui::plan_overlaps::an_overlap_kept_for_a_step_left_goes_as_that_step_ends"
+      ]
+    }
+  ]
+}

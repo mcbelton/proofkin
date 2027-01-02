@@ -534,6 +534,9 @@ pub struct Running {
     /// The repository it works in, and the files its steps change (see [`plan_files`]).
     pub repo: Option<String>,
     pub files: PlanFiles,
+    /// The files the text of its steps that may still run names: what it may change once its
+    /// pull requests have ended, and the commits that went into them with them (#5226).
+    pub to_change: PlanFiles,
     /// Its open pull requests.
     pub pulls: Vec<u64>,
     /// The plans its `wait: plan N` lines wait for.
@@ -1710,17 +1713,6 @@ impl PlanFiles {
         }
     }
 
-    /// Those its steps may still change once its pull requests have ended, which the commits that
-    /// went into them no longer are (see [`Self::named`]).
-    fn still_to_change(&self) -> Self {
-        Self {
-            files: self.named.clone(),
-            sure: BTreeSet::new(),
-            named: self.named.clone(),
-            sentences: self.sentences.clone(),
-        }
-    }
-
     /// These files but those `pulls` change that no step's text names: waiting for those pull
     /// requests settles them, with the commits that went into them (#1582).
     fn without(&self, pulls: &[&OpenPull]) -> Self {
@@ -1885,6 +1877,13 @@ pub async fn open_pulls(api: &dyn Api, repo: &str) -> Result<Vec<OpenPull>> {
         .collect())
 }
 
+/// The files an open pull request changes that a plan changes too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullDiff {
+    pub pull: u64,
+    pub files: Vec<String>,
+}
+
 /// Files a plan shares with a running plan or an open pull request, and how to run after it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overlap {
@@ -1905,6 +1904,14 @@ pub struct Overlap {
     /// rest of the plan (#1582).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pulls: Vec<u64>,
+    /// The repository of those pull requests (see [`repo_key`]): another's may have the same
+    /// number (#5226).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// What each of the running plan's open pull requests changes of `files`, so that one that
+    /// ends takes only its own along (#5226).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<PullDiff>,
     /// What the warning says, on one short line: who it shares how many files with, "Shares 2
     /// files with plan 7 (Parser)", without the files, which [`Self::problem`]'s details list
     /// (#2739).
@@ -1955,6 +1962,27 @@ impl Overlap {
             message: self.message.clone(),
             fixes,
         }
+    }
+
+    /// The open pull requests it names.
+    pub fn pull_numbers(&self) -> BTreeSet<u64> {
+        let named = self.pull.iter().chain(&self.pulls).copied();
+        named.chain(self.diffs.iter().map(|d| d.pull)).collect()
+    }
+
+    /// [`Self::pull_numbers`], each with the shared files it changes: any of them, where an
+    /// overlap kept by an earlier version doesn't say.
+    fn open_pulls(&self) -> Vec<OpenPull> {
+        let pull = |number| {
+            let diff = self.diffs.iter().find(|d| d.pull == number);
+            let files = diff.map_or(&self.files, |d| &d.files);
+            OpenPull {
+                number,
+                title: String::new(),
+                files: files.iter().cloned().collect(),
+            }
+        };
+        self.pull_numbers().into_iter().map(pull).collect()
     }
 
     /// The waits for each of [`Self::pulls`].
@@ -2101,6 +2129,13 @@ pub fn overlaps(
             Some(pull) => format!("open pull request #{}", pull.number),
             None => plan.title.clone(),
         };
+        let diff = |pull: &&OpenPull| PullDiff {
+            pull: pull.number,
+            files: (pull.files.iter())
+                .filter(|other| files.files.iter().any(|mine| same_file(mine, other)))
+                .cloned()
+                .collect(),
+        };
         let mut guessed = guesses(&both, files, None);
         guessed.extend(guesses(&both, &touched, Some(plan.plan)));
         found.push(Overlap {
@@ -2114,6 +2149,8 @@ pub fn overlaps(
             } else {
                 Vec::new()
             },
+            repo: None,
+            diffs: from.iter().map(diff).collect(),
             guesses: guessed,
             wait: Some(wait),
         });
@@ -2138,6 +2175,8 @@ pub fn overlaps(
             plan: None,
             pull: Some(pull.number),
             pulls: Vec::new(),
+            repo: None,
+            diffs: Vec::new(),
             wait: pulls_waitable.then_some(Wait::Issue(NamedIssue::Local(pull.number))),
         });
     }
@@ -2152,16 +2191,22 @@ pub struct Ended {
     pub plans: BTreeSet<u64>,
     /// The pull requests of running plans that merged or closed, each after its plan.
     pub plan_pulls: BTreeSet<(u64, u64)>,
-    /// The pull requests that merged or closed in the repository the plan works in, whoever
-    /// opened them.
-    pub pulls: BTreeSet<u64>,
+    /// The pull requests that merged or closed, whoever opened them, each after its repository
+    /// (see [`repo_key`]).
+    pub pulls: BTreeSet<(String, u64)>,
+}
+
+/// The repository `slug` on `host`, as [`Overlap::repo`] and [`Ended::pulls`] name it.
+pub fn repo_key(host: &str, slug: &str) -> String {
+    format!("{host}/{slug}").to_lowercase()
 }
 
 /// What is left of `recorded`, the overlaps found for a plan that changes `mine`, now that what
 /// `ended` names has (#5226). One with a plan that still runs outlives that plan's pull request
-/// while the plan ships more, as `ships_more` says (it has another pull request open, or still
-/// to open), or while its steps may still change a shared file, as `running` (the plans running
-/// here) says. What isn't known to have ended stays.
+/// while another that is open changes a shared file, the plan ships more, as `ships_more` says
+/// (it has another pull request open, or still to open), or its steps left may still change one,
+/// as `running` (the plans running here) says: with the files those change alone. What isn't
+/// known to have ended stays.
 pub fn still_overlapping(
     recorded: &[Overlap],
     ended: &Ended,
@@ -2171,9 +2216,16 @@ pub fn still_overlapping(
 ) -> Vec<Overlap> {
     let still = |overlap: &Overlap| -> Option<Overlap> {
         let same = || Some(overlap.clone());
+        let gone = |number: u64| {
+            let repo = overlap.repo.as_ref();
+            repo.is_some_and(|repo| ended.pulls.contains(&(repo.clone(), number)))
+        };
         let Some(plan) = overlap.plan else {
-            let over = overlap.pull.is_some_and(|n| ended.pulls.contains(&n));
-            return if over { None } else { same() };
+            return if overlap.pull.is_some_and(gone) {
+                None
+            } else {
+                same()
+            };
         };
         if ended.plans.contains(&plan) {
             return None;
@@ -2184,35 +2236,15 @@ pub fn still_overlapping(
         if theirs.left.is_some() {
             return None;
         }
-        let gone = |number: u64| ended.plan_pulls.contains(&(plan, number));
-        let named = |what: &str| format!("{} plan {plan} ({what})", shares(&overlap.files));
-        if overlap.pulls.iter().any(|n| gone(*n)) {
-            // The files come only from those pull requests' diffs.
-            let open: Vec<u64> = (overlap.pulls.iter().copied())
-                .filter(|n| !gone(*n))
-                .collect();
-            let first = *open.first()?;
-            return Some(Overlap {
-                message: named(&format!("open pull request #{first}")),
-                pull: Some(first),
-                pulls: open,
-                ..overlap.clone()
-            });
-        }
-        // It may have been found before the plan opened the pull request.
-        if !overlap.pull.iter().chain(&theirs.pulls).any(|n| gone(*n)) {
-            return same();
-        }
-        if ships_more(plan) {
-            return if overlap.pull.is_some_and(gone) {
-                Some(Overlap {
-                    message: named(&theirs.title),
-                    pull: None,
-                    ..overlap.clone()
-                })
-            } else {
-                same()
-            };
+        let (over, open): (Vec<OpenPull>, Vec<OpenPull>) =
+            (overlap.open_pulls().into_iter()).partition(|pull| gone(pull.number));
+        let more = ships_more(plan);
+        if over.is_empty() {
+            // One found before the plan opened its pull request names none.
+            let shipped = (theirs.pulls.iter()).any(|n| ended.plan_pulls.contains(&(plan, *n)));
+            if more || !open.is_empty() || !shipped {
+                return same();
+            }
         }
         // Of the shared files, this plan may change some only in its own pull requests' diffs,
         // which `mine` doesn't have.
@@ -2222,19 +2254,39 @@ pub fn still_overlapping(
             .cloned()
             .collect();
         mine.add_sure(&diffs);
+        let mine = mine.without_files(|m| !overlap.files.iter().any(|file| same_file(m, file)));
         let left = Running {
-            files: theirs.files.still_to_change(),
+            files: if more {
+                theirs.files.without(&over.iter().collect::<Vec<_>>())
+            } else {
+                theirs.to_change.clone()
+            },
+            pulls: open.iter().map(|pull| pull.number).collect(),
             ..theirs.clone()
         };
-        overlaps(&mine, &[], &[left], &[], false).pop()
+        let waitable = !overlap.pulls.is_empty();
+        let left = overlaps(&mine, &[], &[left], &open, waitable).pop()?;
+        Some(Overlap {
+            repo: left.pull.and(overlap.repo.clone()),
+            ..left
+        })
     };
     recorded.iter().filter_map(still).collect()
 }
 
-/// The pull requests `overlaps` name that no plan running here follows (#5226).
-pub fn outside_pulls(overlaps: &[Overlap]) -> BTreeSet<u64> {
-    let outside = overlaps.iter().filter(|o| o.plan.is_none());
-    outside.filter_map(|o| o.pull).collect()
+/// The pull requests of `repo` (see [`repo_key`]) that `overlaps` name, but those `followed`,
+/// whose end a step that runs here tells (#5226).
+pub fn unfollowed_pulls(
+    overlaps: &[Overlap],
+    repo: &str,
+    followed: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    overlaps
+        .iter()
+        .filter(|overlap| overlap.repo.as_deref() == Some(repo))
+        .flat_map(Overlap::pull_numbers)
+        .filter(|number| !followed.contains(number))
+        .collect()
 }
 
 /// Whether what GitHub said of a pull request (`seen`, an error when it couldn't be asked) says
@@ -3184,33 +3236,41 @@ mod tests {
 
     /// Running plan `plan` (`title`), whose steps are `text`.
     fn running_text(plan: u64, title: &str, text: &str) -> Running {
+        let files = plan_files(&Plan::parse(text).unwrap(), &ChangedFiles::new());
         Running {
             plan,
             title: title.into(),
-            files: plan_files(&Plan::parse(text).unwrap(), &ChangedFiles::new()),
+            to_change: files.clone(),
+            files,
             ..Running::default()
         }
     }
 
     /// Issue #5226: an overlap with a plan that still runs outlives one of its pull requests only
     /// for what is left: another of them that changes the files, more it ships, or a step whose
-    /// text still names one. One that names nothing that ended stays as it is.
+    /// text still names one, and only with the files those change. One that names nothing that
+    /// ended stays as it is.
     #[test]
     fn an_overlap_outlives_a_pull_request_only_for_what_is_left() {
-        let mine = PlanFiles::guessed(["src/x.rs"]);
-        let pull = |number| OpenPull {
+        let mine = PlanFiles::guessed(["src/x.rs", "src/y.rs"]);
+        let changes = |number, file: &str| OpenPull {
             number,
             title: format!("Change {number}"),
-            files: BTreeSet::from(["src/x.rs".to_owned()]),
+            files: BTreeSet::from([file.to_owned()]),
         };
+        let pull = |number| changes(number, "src/x.rs");
+        let repo = || repo_key("github.com", "acme/app");
         let ended = Ended {
             plan_pulls: BTreeSet::from([(7, 5)]),
+            pulls: BTreeSet::from([(repo(), 5)]),
             ..Ended::default()
         };
+        let waitable = std::cell::Cell::new(true);
         let left = |theirs: &Running, pulls: &[OpenPull], more: bool| {
             let theirs = std::slice::from_ref(theirs);
-            let found = overlaps(&mine, &[], theirs, pulls, true);
+            let mut found = overlaps(&mine, &[], theirs, pulls, waitable.get());
             assert_eq!(found.len(), 1);
+            found[0].repo = found[0].pull.map(|_| repo());
             let left = still_overlapping(&found, &ended, &mine, theirs, |_| more);
             (found, left)
         };
@@ -3227,6 +3287,24 @@ mod tests {
             "Shares 1 file with plan 7 (open pull request #6)"
         );
         assert!(left(&shipped, &[pull(5)], true).1.is_empty());
+
+        // Each of its pull requests changes another file, which its step's commit has too.
+        let mut each = shipped.clone();
+        each.files
+            .add_sure(&["src/x.rs".to_owned(), "src/y.rs".to_owned()]);
+        for can_wait in [true, false] {
+            waitable.set(can_wait);
+            let (found, one) = left(&each, &[pull(5), changes(6, "src/y.rs")], true);
+            assert_eq!(found[0].files, ["src/x.rs", "src/y.rs"]);
+            assert_eq!(one[0].files, ["src/y.rs"]);
+            assert_eq!(one[0].sure, BTreeMap::from([("src/y.rs".to_owned(), 1)]));
+            assert_eq!((one[0].pull, one[0].repo.clone()), (Some(6), Some(repo())));
+            assert_eq!(
+                one[0].message,
+                "Shares 1 file with plan 7 (open pull request #6)"
+            );
+        }
+        waitable.set(true);
 
         let names = Running {
             pulls: vec![5],

@@ -674,16 +674,20 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
                     card(step).is_some_and(|t| matches!(t.status, "waiting" | "running"))
                 })
                 .collect();
+            let mut to_change = crate::plan::waits::PlanFiles::default();
             for step in &control.written.steps {
+                let Some(task) = card(step).filter(|t| t.pull.is_none()) else {
+                    continue;
+                };
                 let again = unended.iter().any(|left| {
                     left.id == step.id
                         || crate::plan::waits::may_run_again(&control.written, left, step)
                 });
-                if again
-                    && changed.contains_key(&step.id)
-                    && card(step).is_some_and(|t| t.pull.is_none())
-                {
+                if again && changed.contains_key(&step.id) {
                     files.add_step(step);
+                }
+                if again || task.retry.as_ref().is_some_and(|retry| retry.now) {
+                    to_change.add_step(step);
                 }
             }
             crate::plan::waits::Running {
@@ -693,6 +697,7 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
                 title: control.title,
                 repo: control.repo,
                 files,
+                to_change,
                 pulls,
                 waits_for: control.waits_for,
                 issues,
@@ -1095,7 +1100,13 @@ pub(super) async fn plan_overlaps(
         (&work, tracker_repo),
         (Some((_, slug)), Some(repo)) if slug.eq_ignore_ascii_case(repo)
     );
-    crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable)
+    let mut found = crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable);
+    if let Some((host, slug)) = &work {
+        for overlap in found.iter_mut().filter(|o| o.pull.is_some()) {
+            overlap.repo = Some(crate::plan::waits::repo_key(host, slug));
+        }
+    }
+    found
 }
 
 /// The check at the start of plan `plan_id` (#1593), which it reaches before its first step is
@@ -1720,9 +1731,9 @@ async fn run_plan_here(
             }
         })
     });
-    // The open pull requests no plan here follows leave its card's overlaps once they merge or
+    // The open pull requests no step running here follows leave its card's overlaps once they merge or
     // close (#5226).
-    let outside = plan_overlaps::follow_outside(&shared, &plan, &pauses);
+    let outside = plan_overlaps::follow_outside(&shared, plan_id, &plan, &pauses);
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
         crate::plan::Journal(Arc::new(move |step: &str, sent: &crate::plan::SentStep| {
@@ -1926,9 +1937,6 @@ async fn run_plan_here(
                     }
                 });
                 develop::follow::step_changed(&shared, &run_id, plan_id, step, state);
-                if state.finished() {
-                    plan_overlaps::pull_ended(&shared, id);
-                }
             }
             plan_controls::show_actions(&shared, plan_id);
             if let Some(t) = &tracking {
@@ -1959,6 +1967,10 @@ async fn run_plan_here(
                 drop(kept);
                 // What happens next to its failed steps changes as each step ends (#2961).
                 queued_resume::show_retries(&shared, &run_id);
+                // Once what it changed and whether it may be tried again are known.
+                if review.is_none() {
+                    plan_overlaps::step_ended(&shared, id);
+                }
                 if resuming.is_some() {
                     shared.runs_changed();
                 }

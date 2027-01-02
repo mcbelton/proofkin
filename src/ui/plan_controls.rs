@@ -125,13 +125,18 @@ pub(super) fn show_pauses(
 /// Where the steps and waits of the running plan of `control`, whose steps' cards are in `tasks`,
 /// are now (#5226); `paused` is what holds it.
 fn plan_now(control: &PlanControl, paused: &crate::plan::Paused, tasks: &[TaskView]) -> PlanNow {
+    let ids: HashSet<u64> = control.steps.values().copied().collect();
+    let cards: HashMap<u64, &TaskView> = (tasks.iter())
+        .filter(|t| ids.contains(&t.id))
+        .map(|t| (t.id, t))
+        .collect();
     let steps: Vec<(&Step, &TaskView)> = control
         .plan
         .steps
         .iter()
         .filter_map(|step| {
             let id = control.steps.get(&step.id)?;
-            Some((step, tasks.iter().find(|t| t.id == *id)?))
+            Some((step, *cards.get(id)?))
         })
         .collect();
     let left: Vec<(&Step, &TaskView)> = (steps.iter().copied())
@@ -188,17 +193,25 @@ pub(super) fn show_actions(shared: &Shared, plan: u64) {
     let Some(control) = control else {
         return;
     };
-    for id in control.steps.values() {
-        // Worked out again after each write: one made meanwhile from a newer state isn't undone.
-        loop {
-            let actions = actions_now(shared, &control);
-            let unchanged = (shared.tasks.lock().unwrap().iter())
-                .find(|t| t.id == *id)
-                .is_none_or(|t| t.plan_run.actions == actions);
-            if unchanged {
-                break;
-            }
-            shared.update_task(*id, |t| t.plan_run.actions = actions);
+    let ids: HashSet<u64> = control.steps.values().copied().collect();
+    // Worked out again after the cards are written: what was written meanwhile from a newer state
+    // isn't undone.
+    loop {
+        let paused = control.pauses.now();
+        let (actions, stale) = {
+            let tasks = shared.tasks.lock().unwrap();
+            let actions = crate::plan::plan_actions(&plan_now(&control, &paused, &tasks));
+            let stale: Vec<u64> = (tasks.iter())
+                .filter(|t| ids.contains(&t.id) && t.plan_run.actions != actions)
+                .map(|t| t.id)
+                .collect();
+            (actions, stale)
+        };
+        if stale.is_empty() {
+            return;
+        }
+        for id in stale {
+            shared.update_task(id, |t| t.plan_run.actions.clone_from(&actions));
         }
     }
 }

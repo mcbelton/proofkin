@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-HOLD-QUEUED-STEP",
+      "area": "plans",
+      "claim": "A running plan that is paused, or that waits for another plan or issue, takes back a step that its peer says is queued and that never started, whether the peer says so before or after, so that it can't start there while the plan is held. A step that started goes on, also once it queues again or its peer reconnects. Pull request steps and steps that make Microsoft 365 changes aren't taken back.",
+      "tests": [
+        "lib::plan::step_clock::a_held_plan_takes_back_a_queued_step_but_not_one_that_started"
+      ]
+    }
+  ]
+}

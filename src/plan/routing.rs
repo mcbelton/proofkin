@@ -563,9 +563,10 @@ pub(super) async fn within<T>(
 /// the time the plan or the step is paused, nor the time its pull request is ready while
 /// `pauses` hold its merge (#2607, see [`StepClock`]); a step it cancels says how long it ran
 /// and had waited ([`TimedOut`]). When `stoppable`, pausing the step stops its work
-/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed. A
-/// step that waits for its peer to stop it, to start again there, goes on until its peer
-/// answers: neither its timeout nor a pause ends that wait (#4360).
+/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed, and so
+/// does pausing the plan, or having it wait, while the step is queued at its peer and never
+/// started (#5226). A step that waits for its peer to stop it, to start again there, goes on
+/// until its peer answers: neither its timeout nor a pause ends that wait (#4360).
 pub(super) async fn within_pauses<T>(
     clock: StepClock,
     pauses: RunPauses,
@@ -574,15 +575,26 @@ pub(super) async fn within_pauses<T>(
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let stopped = async {
-        let mut changes = pauses.subscribe();
-        if !stoppable
-            || changes
-                .wait_for(|p| p.steps.contains_key(&id))
-                .await
-                .is_err()
-            || !clock.may_be_cut_short()
-        {
-            std::future::pending::<()>().await;
+        let (mut changes, mut unstarted) = (pauses.subscribe(), clock.unstarted());
+        if !stoppable {
+            return std::future::pending().await;
+        }
+        loop {
+            let queued = *unstarted.borrow_and_update();
+            let held = {
+                let paused = changes.borrow_and_update();
+                paused.steps.contains_key(&id) || (queued && paused.holds_plan())
+            };
+            if held && clock.may_be_cut_short() {
+                return;
+            }
+            let changed = tokio::select! {
+                changed = changes.changed() => changed,
+                changed = unstarted.changed() => changed,
+            };
+            if changed.is_err() {
+                return std::future::pending().await;
+            }
         }
     };
     let timed = async {

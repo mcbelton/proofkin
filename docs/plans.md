@@ -628,8 +628,9 @@ proofkin plan pause 12 --step review --profile boss  # one step
 proofkin plan resume 12 --profile boss               # or --step review
 ```
 
-- **A paused plan** starts no step that hasn't started. Steps already running finish (stop
-  one with its own **Stop step**). A pull request step makes no review, conflict or CI
+- **A paused plan** starts no step that hasn't started. One queued at its peer that never
+  started is taken back, and sent again once the plan goes on. Steps already running finish
+  (stop one with its own **Stop step**). A pull request step makes no review, conflict or CI
   round and doesn't merge: a round in progress stops at once, as for **Pause step** below. It
   still follows the pull request, and goes on with its rounds once resumed. So **Pause plan**
   stays on the card while a pull request step runs, even with no step left to start; with only
@@ -825,7 +826,8 @@ shares under it, those that both sides change for sure first
   repository, adds `wait: #1082`: the plan waits for that pull request to merge, not for
   the rest of plan 175.
 - On a running plan's card, while a step hasn't started, it holds the plan the same way: steps
-  already running finish, and no other starts until that plan is done (`POST /api/plans/{id}/waits`
+  already running finish, and no other starts until that plan is done: one queued at its peer
+  is taken back, as for a paused plan (`POST /api/plans/{id}/waits`
   with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
   or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
   it has already, or when the plan has no step left to start, which the wait would hold).
@@ -833,8 +835,10 @@ shares under it, those that both sides change for sure first
   closes, even while that plan still has a sign-off left
   ([#5226](https://github.com/mcbelton/proofkin/issues/5226)). One with a plan that still runs
   stays while another of its pull requests is open or still to come, or a step left names a
-  shared file. When GitHub can't be asked about a pull request, its overlap stays. With no
-  overlap left, the warning goes.
+  shared file, and then names only the files those change; it goes as that step ends. A pull
+  request with the same number in another repository doesn't count. One that closed and was
+  opened again stays until it closes again. When GitHub can't be asked about a pull request, its
+  overlap stays. With no overlap left, the warning goes.
 - Once the plan has no step left to start, none can wait: **Run after it** goes, and the warning
   is one line that names what is left, such as *Its pull request may conflict with #5144 and plan
   6034*, with the files still behind **View shared files**.
@@ -878,7 +882,8 @@ it is of when it is the plan waited for; a wait cleared as not a real overlap is
 them) and `overlaps` (each with its `files`, the `plan`
 or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, the
 `pulls` the plan could wait for instead when the files come only from the running plan's
-open pull requests, `sure`: for each file both sides or one side change for sure,
+open pull requests, `repo`: the repository of its pull requests, as
+`github.com/acme/app`, `diffs`: the `files` each open `pull` of the running plan changes, `sure`: for each file both sides or one side change for sure,
 2 or 1, and `guesses`, as for a wait).
 
 Each step's task of a running plan also lists what the plan can be told to do now, in
