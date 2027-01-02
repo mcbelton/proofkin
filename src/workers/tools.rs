@@ -4,8 +4,9 @@
 //! there will do is for the agent's check in the sandbox to say ([`crate::tool_check`]). So the
 //! first start after an upgrade brings the version the new release names. A tool that couldn't
 //! be brought for a reason that may pass, such as no network or a full disk, is tried again
-//! while the worker runs, the others at its next start. All of it goes on beside the worker,
-//! which serves meanwhile.
+//! while the worker runs, the others at its next start. The machine's own Python that the check
+//! finds not to start in the sandbox is replaced while it runs too ([`own_not_started`], #4894).
+//! All of it goes on beside the worker, which serves meanwhile.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use tokio::time::Instant;
 use crate::agent::Agent;
 use crate::brought_tools::Again;
 use crate::brought_tools::missing::{Machine, State};
-use crate::llm::policy::tools::{Brought, Tool};
+use crate::llm::policy::tools::{Brought, Tool, own_not_started};
 use crate::profile::Profile;
 use crate::protocol::ToolReport;
 
@@ -34,11 +35,28 @@ pub fn spawn(agent: Agent, profile: Profile) {
         if machine.tools().next().is_none() {
             return;
         }
-        keep(&machine, &profile, BRING_AGAIN, |tool| {
+        serve(&machine, &profile, BRING_AGAIN, |tool| {
             agent.note_brought(tool)
         })
         .await;
     });
+}
+
+/// [`keep`], now and each time one of the machine's own tools turns out not to start in the
+/// sandbox, so that Proofkin's copy has to take its place.
+async fn serve(
+    machine: &Arc<Machine>,
+    profile: &Profile,
+    waits: [Duration; 2],
+    tell: impl Fn(ToolReport),
+) {
+    let mut not_started = own_not_started();
+    loop {
+        keep(machine, profile, waits, &tell).await;
+        if not_started.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Brings what `machine` lacks and removes the older copies, until neither is left to try again.
@@ -49,6 +67,7 @@ async fn keep(
     tell: impl Fn(ToolReport),
 ) {
     let start = Instant::now();
+    let mut not_started = own_not_started();
     // The tools still to bring: when each is tried, and how long it waits if that fails.
     // And whether it failed before.
     let mut due: Vec<_> = (machine.tools())
@@ -75,7 +94,17 @@ async fn keep(
         let Some(next) = due.iter().map(|(_, at, ..)| *at).chain(remove).min() else {
             return;
         };
-        tokio::time::sleep_until(next).await;
+        tokio::select! {
+            () = tokio::time::sleep_until(next) => {}
+            _ = not_started.changed() => {
+                // Those that wait to be tried again still do.
+                let waits = |tool: &Tool| due.iter().any(|((one, _), ..)| one.name == tool.name);
+                let others = machine.tools().filter(|(tool, _)| !waits(tool));
+                let now = Instant::now();
+                let others: Vec<_> = others.map(|tool| (tool, now, first, false)).collect();
+                due.extend(others);
+            }
+        }
     }
 }
 
@@ -158,7 +187,7 @@ mod tests {
     use super::*;
     use crate::brought_tools::hold;
     use crate::brought_tools::missing::tests::Fixture;
-    use crate::llm::policy::tools::{NODE, POWERSHELL};
+    use crate::llm::policy::tools::{NODE, POWERSHELL, PYTHON};
 
     /// A worker's profile.
     struct Worker {
@@ -248,6 +277,43 @@ mod tests {
         let asked = fixture.server.asked();
         assert_eq!(worker.start(&machine).await, told[2..]);
         assert_eq!(fixture.server.asked(), asked + 1);
+    }
+
+    /// Issue #4894: the worker's check finds that the machine's own Python doesn't start in the
+    /// sandbox once the start has brought what was missing, or while it waits for something else.
+    #[tokio::test]
+    async fn a_python_that_wont_start_in_the_sandbox_is_replaced_while_the_worker_runs() {
+        for waits_for_another in [false, true] {
+            let fixture = Fixture::python(true).await;
+            let fake = &fixture.fake;
+            fake.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+            let in_use = waits_for_another.then(|| {
+                // An older copy in use is looked at again after an hour.
+                let old = fake.bring_version(&PYTHON, "3.12.1");
+                hold("python", "3.12.1", old.parent().unwrap().parent().unwrap()).unwrap()
+            });
+            let worker = Worker::new();
+            let machine = Arc::new(fixture.machine(true));
+            let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+            let serves = serve(&machine, &worker.profile, BRING_AGAIN, |tool| {
+                tell.send(tool).unwrap();
+            });
+            let replaced = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(told.try_recv().is_err(), "the machine's own serves");
+                let own = PYTHON.search(&fake.search(true)).unwrap();
+                PYTHON.note_start(&own, false);
+                [told.recv().await.unwrap(), told.recv().await.unwrap()]
+            };
+            let told = tokio::select! {
+                () = serves => unreachable!("it goes on while the worker runs"),
+                told = tokio::time::timeout(Duration::from_secs(60), replaced) => told.unwrap(),
+            };
+            let expected = [None, Some(6)].map(|size| on_its_way(&PYTHON, size));
+            assert_eq!(told, expected);
+            assert_eq!(fixture.server.asked(), 1);
+            drop(in_use);
+        }
     }
 
     /// A running worker tries a download that failed again, and has the tool once one works.

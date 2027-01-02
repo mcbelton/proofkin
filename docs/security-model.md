@@ -1143,12 +1143,13 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   refuse to write there. Nothing else in Cargo's home becomes readable through this grant,
   credential files above all.
 - **Tools Proofkin brings, fixed and checked** (Windows, [#4895](https://github.com/mcbelton/proofkin/issues/4895)):
-  when the machine has no PowerShell 7 that will do, or no Node.js, Proofkin downloads its own copy
+  when the machine has no PowerShell 7 or Python that will do, or no Node.js, Proofkin downloads its own copy
   ([when and where](install.md#the-tools-a-models-shell-needs-on-windows)). What it fetches is
   fixed in the release you run; no plan, peer, repository, model or setting names it:
   - **One version of each, with its address and SHA-256**, in the table
     [src/llm/policy/tools.rs](../src/llm/policy/tools.rs). It comes from the tool's own releases
-    (`github.com/PowerShell/PowerShell`, `nodejs.org`), over HTTPS at every redirect.
+    (`github.com/PowerShell/PowerShell`, `nodejs.org`), or for Python from the portable builds of
+    `github.com/astral-sh/python-build-standalone`, over HTTPS at every redirect.
   - **Checked before it is unpacked.** A download with another SHA-256 is refused, and the bytes
     that were checked are the ones unpacked. A name in the archive that leads out of the folder, or
     a link, is refused. It is unpacked beside its place and renamed as a whole, so a half-finished
@@ -1314,6 +1315,15 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   is about Copilot's shell only. A Windows worker without PowerShell 7 still takes Claude's and
   Codex's tasks: Claude runs commands with its own Bash tool, and Codex picks its shell itself,
   in its own sandbox and at every access level. Proofkin doesn't check those.
+- **Python for the shell, read and run only** (Copilot on Windows, issue #4894): the newest Python
+  3.11 or later installed for all users, in a folder of `%ProgramFiles%` named `Python3…`, that
+  starts in the sandbox, else Proofkin's own copy (above). An install for one user, the Microsoft
+  Store's shortcut and a link to either never count. The sandbox may read and run, never write, that
+  Python's own folder and the one that holds only the scripts that make `python3` run it
+  (`tools\python3\…` beside the program), on the terms above; both come after PowerShell's and a
+  brought Node.js's on `PATH`. A command may name that `python.exe` by its full path, and no other
+  file in its folder. What runs outside the sandbox, the MCP servers and the checks a model runs
+  through `run_check`, is given the machine's own `PATH`, without that Python first.
 - **A developer prompt's MSVC environment** (Copilot on Windows, issue #1524): in the
   sandbox, rustc and the `cc` crate in build scripts can't search for Visual Studio (its
   setup API, `vswhere` and the registry fail there), so a model's builds still stopped at
@@ -1392,7 +1402,7 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   `OK` with the version (and the size of a copy Proofkin brought), or `MISS` with the reason
   and the one command that helps. A tool is `OK` only when the CLI says its command ran in the
   sandbox. One that doesn't answer in 60 seconds is stopped and is `MISS`. On Windows a missing
-  PowerShell 7 or Git counts against **Ready.**; Node.js and the Rust tools don't, as only their
+  PowerShell 7 or Git counts against **Ready.**; Node.js, Python and the Rust tools don't, as only their
   own work needs them. Elsewhere none does. A worker does the same check when it starts, and again
   when its tools change, and tells the result, never a folder of the machine, to the bosses that
   get its machine's readings. Another person's peer that doesn't get them learns only whether

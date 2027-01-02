@@ -42,7 +42,7 @@ use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 pub(crate) use cli::UPDATE_CLI;
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
-use cli::{client_options, first_powershell, shell_env, start_client};
+use cli::{client_options, first_powershell, servers_path, shell_env, start_client, with_path};
 use outputs::{PrivateOutputs, SHOWN, cut_to, shared_folders, was_cut};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
@@ -165,23 +165,29 @@ sign-ins, so don't try `gh`, downloads or `Get-CimInstance` in them. `read_power
 const POWERSHELL_NOTE: &str = "Your shell is PowerShell 7 (`pwsh`), not Windows PowerShell 5.1: \
 `&&` and `||` work.";
 
+/// What it is told too where no Python starts in its shell (#4894), once: it would look for one
+/// that does, command after command.
+const NO_PYTHON_NOTE: &str = "Python can't run in your shell here; use Node.js";
+
 /// The instructions a task's model gets: its prompt, with [`TEMP_FOLDER_NOTE`] first when its
-/// shell commands get the temp folder (`shell_gets_temp`), [`POWERSHELL_NOTE`] on `windows`, and
-/// [`sandbox_notice_note`], as that shell always runs in the sandbox, after the rule for external
-/// content, which always leads. `run_check`: whether its session has that tool.
+/// shell commands get the temp folder (`shell_gets_temp`), [`POWERSHELL_NOTE`] on `windows`, with
+/// [`NO_PYTHON_NOTE`] unless its shell `runs_python`, and [`sandbox_notice_note`], as that shell
+/// always runs in the sandbox, after the rule for external content, which always leads.
+/// `run_check`: whether its session has that tool.
 fn task_instructions(
     prompt: &str,
     shell_gets_temp: bool,
     windows: bool,
+    runs_python: bool,
     run_check: bool,
 ) -> String {
     if !shell_gets_temp {
         return prompt.to_owned();
     }
-    let shell = if windows {
-        format!("{TEMP_FOLDER_NOTE} {POWERSHELL_NOTE}")
-    } else {
-        TEMP_FOLDER_NOTE.to_owned()
+    let shell = match (windows, runs_python) {
+        (true, true) => format!("{TEMP_FOLDER_NOTE} {POWERSHELL_NOTE}"),
+        (true, false) => format!("{TEMP_FOLDER_NOTE} {POWERSHELL_NOTE} {NO_PYTHON_NOTE}."),
+        (false, _) => TEMP_FOLDER_NOTE.to_owned(),
     };
     let note = format!("{shell}\n\n{}", sandbox_notice_note(run_check));
     let rule = crate::boundary::DIRECTIVE;
@@ -293,7 +299,7 @@ impl SandboxSupport {
 /// Windows they may also read and run, not write, the folders in Visual Studio and Windows Kits
 /// of the MSVC linker and C compiler, and those the MSVC environment of a developer prompt that
 /// the Copilot CLI starts with names (`PATH`, `LIB`, `INCLUDE`, `LIBPATH` and `VCINSTALLDIR`),
-/// and the folders of PowerShell 7 and Node.js, the machine's or Proofkin's copies
+/// and the folders of PowerShell 7, Node.js and Python, the machine's or Proofkin's copies
 /// ([`super::policy::tools::TOOLS`]), that the CLI started with (`shell`): its `PATH` names
 /// those, whatever the machine has by now; no folder those variables name elsewhere.
 /// The MCP servers a task may use (its folder owner's, and the one that runs the task's
@@ -373,12 +379,14 @@ fn sandbox_policy(
 /// ([`RustToolchain::dependency_sources`], under the same denials): with its read and search
 /// tools, and in the paths its commands name. And its commands may name the programs of the
 /// toolchain the sandbox lets the shell run by their full paths
-/// ([`RustToolchain::program_folders`]: `rustfmt.exe` in a toolchain's `bin`, say).
+/// ([`RustToolchain::program_folders`]: `rustfmt.exe` in a toolchain's `bin`, say), and the one
+/// program of the Python among `tools` ([`BuildTools::python_program`]).
 fn task_workspace(
     dir: &Path,
     access: Access,
     secrets: Vec<PathBuf>,
     rust: &RustToolchain,
+    tools: &BuildTools,
 ) -> std::io::Result<Workspace> {
     let workspace = Workspace::new(dir)?;
     if access < Access::Full {
@@ -386,9 +394,11 @@ fn task_workspace(
     }
     let denied = denied_paths(secrets, rust);
     let sources = rust.dependency_sources(&denied);
+    let python = tools.python_program(&rust.readable_with(&denied, tools));
     Ok(workspace
         .with_readable(&sources)
-        .with_programs(&rust.program_folders(&denied)))
+        .with_programs(&rust.program_folders(&denied))
+        .with_program(python.as_deref()))
 }
 
 /// The temp folder that the shell commands of a task in `workspace` at `access` get
@@ -437,10 +447,12 @@ pub struct CopilotBackend {
     /// Its last call failed on that sign-in (#4476): new runs need another one, once its
     /// profile has another token.
     signed_out: AtomicBool,
-    /// The PowerShell 7 and Node.js its models' shells have, as it found them when it started:
-    /// its `PATH` is fixed since, so its sessions' sandboxes let them read these. A run on a
-    /// machine that has others by now needs another one ([`renewal`]).
+    /// The PowerShell 7, Node.js and Python its models' shells have, as it found them when it
+    /// started: its `PATH` is fixed since, so its sessions' sandboxes let them read these. A run
+    /// on a machine that has others by now needs another one ([`renewal`]).
     tools: BuildTools,
+    /// The `PATH` of its sessions' MCP servers, where that isn't its own ([`servers_path`]).
+    servers_path: Option<String>,
     /// On Windows, the PowerShell 7 its `PATH` starts with, which is its models' shell. Without
     /// one, or once it is gone, that would be Windows PowerShell 5.1: no run with a shell goes on
     /// it then (#4895).
@@ -481,7 +493,9 @@ impl CopilotBackend {
         }
         // Held before it starts, so that nothing removes them in between.
         let (tools, held) = BuildTools::held(BuildTools::from_env).await?;
-        let shell = shell_env(&tools, &RustToolchain::from_env(), std::env::var_os("PATH")).await?;
+        let (rust, path) = (RustToolchain::from_env(), std::env::var_os("PATH"));
+        let shell = shell_env(&tools, &rust, path.clone()).await?;
+        let servers_path = servers_path(&tools, &rust, path).await?;
         let powershell = first_powershell(&shell, &tools);
         env.extend(shell);
         let started =
@@ -503,6 +517,7 @@ impl CopilotBackend {
             signed_in_with: (creds.token, creds.host),
             signed_out: AtomicBool::new(false),
             tools,
+            servers_path,
             powershell,
             needs_powershell: cfg!(windows),
             _held: held,
@@ -525,10 +540,18 @@ impl CopilotBackend {
         self.signed_out.load(Ordering::SeqCst)
     }
 
-    /// Whether its models' shells have the tools in `folders`, the PowerShell 7 and Node.js the
-    /// machine has now.
+    /// Whether its models' shells have the tools in `folders`, the PowerShell 7, Node.js and
+    /// Python the machine has now.
     pub(super) fn has_tools(&self, folders: &[PathBuf]) -> bool {
         self.tools.shell_folders() == folders
+    }
+
+    /// Whether `python` runs in its models' shells ([`BuildTools::runs_python`]).
+    fn runs_python(&self) -> bool {
+        let rust = RustToolchain::from_env();
+        let denied = denied_paths(home_secret_paths(), &rust);
+        let granted = rust.readable_with(&denied, &self.tools);
+        self.tools.runs_python(&granted)
     }
 
     /// Whether its models' shell would be Windows PowerShell 5.1: it started without a
@@ -768,11 +791,12 @@ impl CopilotBackend {
                 access,
                 home_secret_paths(),
                 &RustToolchain::from_env(),
+                &self.tools,
             )
             .with_context(|| format!("opening workspace {}", workspace.display()))?
             .with_sandbox(self.sandbox.surely_denies())
             .for_task(task),
-            mcp: mcp.clone(),
+            mcp: with_path(mcp, self.servers_path.as_deref()),
             // The shell's temp folder is the model's own, in its workspace.
             temp: shell_temp(access, task.question_only, workspace),
             cuts_outputs: false,
@@ -1024,7 +1048,9 @@ impl CopilotBackend {
         } else {
             let shell = policy.temp.is_some();
             let checks = mcp.contains_key(crate::checks_mcp::SERVER);
-            let instructions = task_instructions(&task.prompt, shell, cfg!(windows), checks);
+            let windows = cfg!(windows);
+            let python = !(shell && windows) || self.runs_python();
+            let instructions = task_instructions(&task.prompt, shell, windows, python, checks);
             task_message(instructions, images.files())
         };
         let wait = session.send_and_wait(message);
@@ -2368,8 +2394,8 @@ mod tests {
                     .before_tool(shell, &command)
                     .and_then(|o| o.modified_args)
             });
-            let plain = task_instructions("Fix the build.", temp.is_some(), false, false);
-            let after_rule = task_instructions(&ruled, temp.is_some(), false, false);
+            let told = |prompt| task_instructions(prompt, temp.is_some(), false, true, false);
+            let (plain, after_rule) = (told("Fix the build."), told(&ruled));
             if access == Access::Full {
                 assert_eq!(temp, Some(temp_folder(dir.path())));
                 assert!(prefixed.iter().all(Option::is_some), "{prefixed:?}");
@@ -2393,12 +2419,26 @@ mod tests {
         let says = "Your shell is PowerShell 7 (`pwsh`), not Windows PowerShell 5.1";
         let rule = crate::boundary::DIRECTIVE;
         let ruled = format!("{rule}Fix the build.");
-        let told = task_instructions(&ruled, true, true, false);
+        let told = task_instructions(&ruled, true, true, true, false);
         assert!(told.starts_with(rule) && told.contains(says), "{told}");
         assert!(told.ends_with("\n\nFix the build."), "{told}");
-        assert!(!task_instructions(&ruled, true, false, false).contains(says));
-        let no_shell = task_instructions(&ruled, false, true, false);
+        assert!(!task_instructions(&ruled, true, false, true, false).contains(says));
+        let no_shell = task_instructions(&ruled, false, true, true, false);
         assert_eq!(no_shell, ruled);
+    }
+
+    /// Issue #4894.
+    #[test]
+    fn a_task_whose_windows_shell_has_no_python_is_told_so_once_and_no_other_is() {
+        let says = "Python can't run in your shell here; use Node.js";
+        let told = |shell, windows, python| {
+            let told = task_instructions("Fix the build.", shell, windows, python, true);
+            told.matches(says).count()
+        };
+        assert_eq!(told(true, true, false), 1);
+        assert_eq!(told(true, true, true), 0, "it runs");
+        assert_eq!(told(true, false, false), 0, "Linux and macOS");
+        assert_eq!(told(false, true, false), 0, "no shell");
     }
 
     /// The sandbox of a CLI that starts on this machine now.
@@ -4640,7 +4680,8 @@ mod tests {
             assert!(policy_paths(&config, "readwritePaths").is_empty());
 
             // The model's tools and commands may read the sources too, and only read them.
-            let ws = task_workspace(dir.path(), Access::Full, vec![ssh.clone()], &rust).unwrap();
+            let secrets = || vec![ssh.clone()];
+            let ws = task_workspace(dir.path(), Access::Full, secrets(), &rust, &tools).unwrap();
             let path = source.to_string_lossy().into_owned();
             let read = |path: &str| json!({ "kind": "read", "path": path });
             assert_eq!(refusal(Access::Full, &ws, Some(&Read), &read(&path)), None);
@@ -4673,7 +4714,7 @@ mod tests {
 
             // Without a shell, and so without the sandbox, reads stay in the workspace.
             let access = Access::WorkspaceWrite;
-            let ws = task_workspace(dir.path(), access, vec![ssh.clone()], &rust).unwrap();
+            let ws = task_workspace(dir.path(), access, secrets(), &rust, &tools).unwrap();
             assert!(refusal(access, &ws, Some(&Read), &read(&path)).is_some());
         }
     }
@@ -4756,7 +4797,8 @@ mod tests {
             }
         }
 
-        let ws = task_workspace(dir.path(), Access::Full, vec![ssh.clone()], &rust).unwrap();
+        let secrets = vec![ssh.clone()];
+        let ws = task_workspace(dir.path(), Access::Full, secrets, &rust, &build).unwrap();
         let shell = |path: &Path, args: &str| {
             let path = path.to_string_lossy().into_owned();
             json!({
@@ -4954,11 +4996,12 @@ mod tests {
     }
 
     /// Issue #4895: the sandbox lets the shell read and run, never write, the folders of the
-    /// PowerShell 7 and Node.js the table finds, the machine's or Proofkin's copies, unless one
-    /// lies in a denied path, by its name or behind a link. Off Windows they get no grant.
+    /// PowerShell 7, Node.js and Python (#4894) the table finds, the machine's or Proofkin's
+    /// copies, unless one lies in a denied path, by its name or behind a link. Off Windows they
+    /// get no grant.
     #[test]
     fn the_shell_may_read_and_run_the_powershell_and_node_found_outside_every_denied_path() {
-        use crate::llm::policy::tools::{NODE, POWERSHELL, tests::FakeMachine};
+        use crate::llm::policy::tools::{NODE, POWERSHELL, PYTHON, tests::FakeMachine};
         let mut machine = FakeMachine::new();
         let (pwsh_copy, node_copy) = (machine.bring(&POWERSHELL), machine.bring(&NODE));
         let granted = |machine: &FakeMachine, windows: bool, secret: PathBuf| {
@@ -4981,7 +5024,10 @@ mod tests {
 
         let pwsh = machine.install("Program Files/PowerShell/7", "pwsh.exe", "7.6.0");
         let node = machine.node_on_path("nodejs", "v22.1.0");
-        assert_eq!(granted(&machine, true, ssh), [pwsh, node]);
+        let python = machine.bring(&PYTHON);
+        let python3 = BuildTools::locate(None, Some(&machine.search(true))).python3;
+        let folders = [pwsh, node, python, python3.unwrap()];
+        assert_eq!(granted(&machine, true, ssh), folders);
     }
 
     /// Issue #1524: from the toolset a discovery found, which gives `PATH`, `LIB` and `INCLUDE`

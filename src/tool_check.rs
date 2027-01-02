@@ -11,7 +11,9 @@ use futures_util::future::BoxFuture;
 
 use crate::llm::copilot::UPDATE_CLI;
 use crate::llm::copilot::step_shell::{Answer, NoSandbox, RUN_LIMIT, StepShell};
-use crate::llm::policy::tools::{NeededFor, Search, TOOLS, Tool, Version, version_in};
+use crate::llm::policy::tools::{
+    FoundTool, NeededFor, PYTHON, Search, TOOLS, Tool, Version, version_in,
+};
 use crate::protocol::ToolReport;
 
 /// What finds out about the tools, for a worker's report.
@@ -238,24 +240,67 @@ async fn ask<F: Future<Output = Answer>>(
     futures_util::future::join_all(asked).await
 }
 
-/// Checks the tools in the sandbox of a step's shell. With why no shell started, if none did:
-/// each tool is MISS then.
+/// What a check found: each tool's report, why no shell started, if none did (each tool is MISS
+/// then), and the Python found outside the sandbox.
+type Checked = (Vec<ToolReport>, Option<anyhow::Error>, Option<FoundTool>);
+
+/// Checks the tools in the sandbox of a step's shell ([`Checked`]).
 async fn check() -> (Vec<ToolReport>, Option<anyhow::Error>) {
-    let outside = tokio::task::spawn_blocking(outside);
+    settled(check_once, &Search::here()).await
+}
+
+/// What `check` finds: again each time a Python of the machine doesn't start in the sandbox and
+/// another, which `search` finds then, takes its place, Proofkin's copy last.
+async fn settled<F: Future<Output = Checked>>(
+    check: impl Fn() -> F,
+    search: &Search<'_>,
+) -> (Vec<ToolReport>, Option<anyhow::Error>) {
+    loop {
+        let (mut reports, no_shell, python) = check().await;
+        if !note_python(&mut reports, python.as_ref(), search) {
+            return (reports, no_shell);
+        }
+    }
+}
+
+/// Keeps whether the Python `found` outside the sandbox started in it, by its line in `reports`,
+/// if that says: one of the machine that didn't is no longer used ([`Tool::note_start`]). Returns
+/// whether there is another to check then. One that answered without being `found`, as in a
+/// user's folders, isn't what the shell gets: it is never OK.
+fn note_python(reports: &mut [ToolReport], found: Option<&FoundTool>, search: &Search<'_>) -> bool {
+    let mut lines = reports.iter_mut();
+    let Some(line) = lines.find(|line| line.name == PYTHON.name) else {
+        return false;
+    };
+    let Some(found) = found else {
+        if line.ok {
+            *line = report(&PYTHON, Err(Why::NotFound), Outside::default());
+        }
+        return false;
+    };
+    if line.no_answer || line.no_sandbox {
+        return false;
+    }
+    PYTHON.note_start(found, line.ok);
+    !line.ok && !found.brought && PYTHON.search(search).is_some()
+}
+
+async fn check_once() -> Checked {
+    let outside = tokio::task::spawn_blocking(|| (outside(), PYTHON.search(&Search::here())));
     let shell = StepShell::open().await;
-    let outside = outside.await.unwrap_or_default();
+    let (outside, python) = outside.await.unwrap_or_default();
     match shell {
         Ok(shell) => {
             let reports = ask(needed(), &outside, |command| shell.run(command)).await;
             shell.close().await;
-            (reports, None)
+            (reports, None, python)
         }
         Err(error) => {
             let reports = needed().map(|tool| {
                 let outside = outside.get(tool.name).copied().unwrap_or_default();
                 report(tool, Err(Why::no_shell(&error)), outside)
             });
-            (reports.collect(), Some(error))
+            (reports.collect(), Some(error), python)
         }
     }
 }
@@ -292,6 +337,7 @@ fn doctor_line(report: &ToolReport) -> String {
         let only = match needed_for(report) {
             Some(NeededFor::RustWork) => " (only Rust work needs it)",
             Some(NeededFor::NodeWork) => " (only Node.js work needs it)",
+            Some(NeededFor::PythonWork) => " (only Python work needs it)",
             Some(NeededFor::AllWork) | None => "",
         };
         let why = report.why.as_deref().unwrap_or("missing");
@@ -301,8 +347,8 @@ fn doctor_line(report: &ToolReport) -> String {
     crate::setup::report_line(report.ok, &report.name, &detail)
 }
 
-/// Whether no tool is missing that all work in a shell needs. One that only Rust or Node.js
-/// work needs stops no other work.
+/// Whether no tool is missing that all work in a shell needs. One that only Rust, Node.js or
+/// Python work needs stops no other work.
 fn all_work_has_its_tools(reports: &[ToolReport]) -> bool {
     let missing = reports.iter().filter(|report| !report.ok);
     missing
@@ -339,7 +385,7 @@ pub(crate) fn cleaned(reports: Vec<ToolReport>) -> Vec<ToolReport> {
 mod tests {
     use super::*;
     use crate::llm::policy::tools::{
-        GIT, MSVC, NODE, POWERSHELL, RUST, WINDOWS_SDK, no_powershell,
+        GIT, MSVC, NODE, POWERSHELL, RUST, WINDOWS_SDK, no_powershell, tests::FakeMachine,
     };
 
     /// What a tool printed in the sandbox, ending with `code`.
@@ -379,6 +425,7 @@ mod tests {
         for (tool, text, code, version) in [
             (&POWERSHELL, "PowerShell 7.6.11", 0, "7.6.11"),
             (&NODE, "v24.18.0", 0, "24.18.0"),
+            (&PYTHON, "Python 3.13.18 (main, Dec 15 2026)", 0, "3.13.18"),
             (&GIT, "git version 2.56.1.vfs.0.1", 0, "2.56.1.vfs.0.1"),
             (&RUST, "rustc 1.101.0 (0123abc 2026-10-01)", 0, "1.101.0"),
             (
@@ -576,6 +623,81 @@ mod tests {
         }
     }
 
+    /// What a model's shell has of Python on `machine`, whose own doesn't start in the sandbox as
+    /// `own` says, and how many checks that took.
+    async fn python_line(machine: &FakeMachine, own: &Answer) -> (ToolReport, usize) {
+        let search = machine.search(true);
+        let checks = std::cell::Cell::new(0);
+        let check = async || {
+            checks.set(checks.get() + 1);
+            let found = PYTHON.search(&search);
+            let brought = found.as_ref().is_some_and(|found| found.brought);
+            let answer = match brought {
+                true => said("Python 3.13.18", 0),
+                false => own.clone(),
+            };
+            let outside = Outside {
+                found: found.is_some(),
+                brought: brought.then_some(8),
+            };
+            let line = report(&PYTHON, judge(&PYTHON, &answer, outside.found), outside);
+            (vec![line], None, found)
+        };
+        let (mut reports, _) = settled(check, &search).await;
+        (reports.remove(0), checks.get())
+    }
+
+    /// Issue #4894: one for all users that the sandbox doesn't start gives way to Proofkin's copy.
+    #[tokio::test]
+    async fn a_python_for_all_users_that_fails_in_the_sandbox_gives_way_to_proofkins_copy() {
+        let denied = said("Program 'python.exe' failed to run: Access is denied.", 1);
+        let machine = FakeMachine::new();
+        let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let of = |machine: &FakeMachine| {
+            let found = PYTHON.search(&machine.search(true));
+            found.map(|found| (found.folder, found.brought))
+        };
+
+        // No answer says nothing of it, and one that starts is kept.
+        let hung = Answer {
+            hung: true,
+            ..Answer::default()
+        };
+        for (answer, ok) in [(hung, false), (said("Python 3.13.1", 0), true)] {
+            let (line, checks) = python_line(&machine, &answer).await;
+            assert_eq!((line.ok, checks), (ok, 1), "{line:?}");
+            assert_eq!(of(&machine), Some((own.clone(), false)));
+        }
+
+        // Without a copy it is MISS, and the machine has none that will do.
+        let (line, checks) = python_line(&machine, &denied).await;
+        assert!(!line.ok && !line.brought && checks == 1, "{line:?}");
+        let why = line.why.as_deref();
+        assert_eq!(why, Some("it can't be started in the sandbox"));
+        assert_eq!(of(&machine), None);
+
+        let machine = FakeMachine::new();
+        machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        machine.install("Program Files/Python311", "python.exe", "Python 3.11.9");
+        let copy = machine.bring(&PYTHON);
+        let (line, checks) = python_line(&machine, &denied).await;
+        assert!(line.ok && line.brought && checks == 3, "{line:?}");
+        assert_eq!(line.version.as_deref(), Some("3.13.18"));
+        assert_eq!(of(&machine), Some((copy, true)));
+    }
+
+    /// Issue #4894: as one in a user's folders that the sandbox happens to start.
+    #[tokio::test]
+    async fn a_python_that_answers_but_isnt_one_the_shell_gets_is_never_ok() {
+        let mut machine = FakeMachine::new();
+        let user = machine.install("Users/ann/Python313", "python.exe", "Python 3.13.1");
+        machine.path.push(user);
+        let (line, _) = python_line(&machine, &said("Python 3.13.1", 0)).await;
+        assert!(!line.ok && line.version.is_none(), "{line:?}");
+        assert_eq!(line.why.as_deref(), Some("not found"));
+        assert_eq!(line.help.as_deref(), Some(PYTHON.help));
+    }
+
     #[test]
     fn another_program_of_a_tools_name_is_not_the_tool() {
         let gits_link = said("link: missing operand\nTry 'link --help' for more.", 1);
@@ -594,7 +716,7 @@ mod tests {
     async fn a_missing_tool_that_only_rust_or_node_work_needs_stops_no_other_work() {
         let missing = || said("bash: command not found", 127);
         let reports_without = |tool| async move { reports(&[(tool, missing())]).await };
-        for tool in [&RUST, &MSVC, &WINDOWS_SDK, &NODE] {
+        for tool in [&RUST, &MSVC, &WINDOWS_SDK, &NODE, &PYTHON] {
             let reports = reports_without(tool).await;
             assert_eq!(reports.iter().filter(|report| !report.ok).count(), 1);
             assert!(all_work_has_its_tools(&reports), "{}", tool.name);
@@ -610,6 +732,7 @@ mod tests {
         let answers = [
             (&POWERSHELL, said("PowerShell 7.1.0", 0)),
             (&NODE, said("v26.15.1", 0)),
+            (&PYTHON, said("Python 3.10.4", 0)),
             (&RUST, said("bash: rustc: command not found", 127)),
         ];
         let mut reports = reports(&answers).await;
@@ -617,11 +740,14 @@ mod tests {
         reports[1].size = Some(90 << 20);
         let lines: Vec<String> = reports.iter().map(doctor_line).collect();
         assert_eq!(
-            lines[..4],
+            lines[..5],
             [
                 "  MISS PowerShell 7           7.1.0 is too old: it needs 7.4.0 or later: winget \
                  install --id Microsoft.PowerShell -e --source winget --installer-type wix",
                 "  OK   Node.js                26.15.1 (brought by Proofkin, 90 MiB)",
+                "  MISS Python                 3.10.4 is too old: it needs 3.11.0 or later (only \
+                 Python work needs it): install Python 3.11 or later for all users \
+                 (https://www.python.org/downloads/windows/)",
                 "  OK   Git                    99.1.2",
                 "  MISS Rust                   not found (only Rust work needs it): install Rust \
                  with rustup (https://rustup.rs)",

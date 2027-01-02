@@ -42,6 +42,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = "0.11.1"
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+# Unpacks, with flate2, the tar.gz of a tool Proofkin brings (src/brought_tools.rs), and of the
+# release on Unix (src/upgrade.rs).
+tar = "0.4.46"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 uuid = { version = "1.29.2", default-features = false, features = ["v4"] }
@@ -49,10 +52,8 @@ webpki-roots = "1.0.12"
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
-# Unpack the release's tar.gz (src/upgrade.rs) with flate2; already locked.
 # Signals a check's process group directly (an external `kill` varies by distro).
 libc = "0.2"
-tar = "0.4.46"
 
 [target.'cfg(windows)'.dependencies]
 # Finds the MSVC linker and Windows SDK as rustc does, for the model's sandbox (src/llm/policy.rs).

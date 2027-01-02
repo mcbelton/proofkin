@@ -1,5 +1,5 @@
 //! Another Copilot CLI once the token of the one that runs go on is no longer GitHub's (#4634),
-//! or once this machine has another PowerShell 7 or Node.js for its models' shells (#4895).
+//! or once this machine has another PowerShell 7, Node.js or Python for its models' shells (#4895).
 //!
 //! A CLI keeps the token it started with until it ends. The GitHub CLI says nothing of a
 //! token's expiry, but renews one that has expired or soon will before it gives it: so a token

@@ -969,8 +969,8 @@ runs commands in a shell runs them in PowerShell 7 (`pwsh`), never in Windows Po
 and the model is told so. Linux and macOS don't change.
 
 - **A worker brings what it needs when it starts**, so its first start after an upgrade brings
-  the version the new release names: PowerShell 7 when the machine has none that will do, and
-  Node.js when it has none at all ([where, and how to turn it
+  the version the new release names: PowerShell 7 and Python when the machine has none that will do,
+  and Node.js when it has none at all ([where, and how to turn it
   off](install.md#the-tools-a-models-shell-needs-on-windows)). It says so in its terminal, and
   its row on the Peers page shows **Being brought**, then **OK** with its size. An older copy
   that will do serves until the new one is there: its row stays **OK** and says that a newer

@@ -157,10 +157,10 @@ fn without_program(brought: &Brought, folder: &Path) -> BringError {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::brought_tools::tests::{Server, leak, ok, zip_of};
+    use crate::brought_tools::tests::{Server, leak, ok, tar_file, tar_gz, zip_of};
     use crate::evidence::sha256_hex;
     use crate::llm::policy::tools::tests::{FakeMachine, brought_from};
-    use crate::llm::policy::tools::{NODE, POWERSHELL};
+    use crate::llm::policy::tools::{NODE, POWERSHELL, PYTHON};
 
     /// A machine of a test, with the server its made-up archives of PowerShell 7 and Node.js
     /// come from.
@@ -196,6 +196,30 @@ pub(crate) mod tests {
                 server,
                 table,
                 nodes,
+            }
+        }
+
+        /// One that needs only Python, whose archive the server gives if it `serves` it.
+        pub(crate) async fn python(serves: bool) -> Self {
+            let python = tar_gz(&[
+                tar_file("python/python.exe", "python"),
+                tar_file("other/LICENSE.txt", "PSF"),
+            ]);
+            let answers = if serves {
+                vec![("/python.tar.gz", ok(&python))]
+            } else {
+                Vec::new()
+            };
+            let server = Server::start(answers).await;
+            let (url, sha256) = (
+                leak(server.url("/python.tar.gz")),
+                leak(sha256_hex(&python)),
+            );
+            Self {
+                fake: FakeMachine::new(),
+                server,
+                table: vec![brought_from(&PYTHON, url, sha256, Some("python"))],
+                nodes: Vec::new(),
             }
         }
 
@@ -263,6 +287,36 @@ pub(crate) mod tests {
             assert_eq!(here(&states[1].1), (brought, size, brought), "{own:?}");
             assert_eq!(fixture.server.asked(), 1 + usize::from(brought), "{own:?}");
         }
+    }
+
+    /// Issue #4894: Proofkin's Python comes only where none for all users will do, and it is
+    /// never one of a user's folders.
+    #[tokio::test]
+    async fn python_is_brought_only_when_none_for_all_users_will_do() {
+        for (own, brought) in [
+            (Some(("Program Files/Python311", "Python 3.11.0")), false),
+            (Some(("Program Files/Python310", "Python 3.10.11")), true),
+            (Some(("Users/ann/Python313", "Python 3.13.1")), true),
+            (None, true),
+        ] {
+            let mut fixture = Fixture::python(true).await;
+            if let Some((at, says)) = own {
+                let folder = fixture.fake.install(at, "python.exe", says);
+                fixture.fake.path.push(folder);
+            }
+            let states = fixture.provide(true, true).await;
+            let size = brought.then_some(6);
+            assert_eq!(here(&states[0].1), (brought, size, brought), "{own:?}");
+            assert_eq!(fixture.server.asked(), usize::from(brought), "{own:?}");
+        }
+        let fixture = Fixture::python(false).await;
+        let states = fixture.provide(true, true).await;
+        let State::Failed(error) = &states[0].1 else {
+            panic!("{:?}", states[0]);
+        };
+        assert_eq!(error.reason, Reason::Refused);
+        assert!(PYTHON.search(&fixture.fake.search(true)).is_none());
+        assert_eq!(fixture.provide(false, true).await, []);
     }
 
     /// The copy an earlier release brought is used until the version this one names is there,

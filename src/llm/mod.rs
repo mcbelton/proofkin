@@ -908,9 +908,9 @@ pub struct SdkExecutor {
     /// Gives the credentials of another Copilot CLI and starts it; none in most tests'
     /// executors.
     copilot_source: Option<Arc<dyn CliSource>>,
-    /// Finds the folders of the PowerShell 7 and Node.js its models' shells need, before each
-    /// Copilot run: a CLI that started with others is replaced (#4895). None off Windows, whose
-    /// shells need neither.
+    /// Finds the folders of the PowerShell 7, Node.js and Python its models' shells need, before
+    /// each Copilot run: a CLI that started with others is replaced (#4895). None off Windows,
+    /// whose shells need none of them.
     shell_folders: Option<Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>>,
     bridge: Option<Shared<Bridge>>,
     accounts: Vec<(Provider, String)>,

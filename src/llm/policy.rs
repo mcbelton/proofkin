@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) use shell_places::sets_temp;
 use shell_places::{Places, Wildcards};
-use tools::{FoundTool, NODE, POWERSHELL, Search};
+use tools::{FoundTool, NODE, POWERSHELL, PYTHON, Search};
 
 /// Why a shell command that names the home folder is refused, and one that names a URL.
 const HOME_REFUSAL: &str = "shell commands may not reference the home folder: name files in the \
@@ -780,8 +780,8 @@ impl FoundLinker {
 /// What a model's shell runs besides the Rust toolchain on a Windows worker, whose sandbox
 /// grants only what it is told to: PowerShell 7, the shell itself, the MSVC linker and C
 /// compiler, with the MSVC environment a developer prompt has for them, the Windows SDK they
-/// use, and Node.js. The table of the tools ([`tools::TOOLS`]) says how each is found, what of
-/// it the sandbox grants and what goes on `PATH`.
+/// use, Node.js and Python. The table of the tools ([`tools::TOOLS`]) says how each is found,
+/// what of it the sandbox grants and what goes on `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildTools {
     /// The MSVC linker found, if one was.
@@ -799,6 +799,10 @@ pub struct BuildTools {
     pub powershell: Option<FoundTool>,
     /// The Node.js the shell runs, as [`NODE`] finds it.
     pub node: Option<FoundTool>,
+    /// The Python the shell runs, as [`PYTHON`] finds it.
+    pub python: Option<FoundTool>,
+    /// The folder of the `python3` that runs it, where it has none ([`tools::python3_for`]).
+    pub python3: Option<PathBuf>,
 }
 
 /// How often a copy that can't be held, as an agent removes it, is looked for. Its folder goes at
@@ -808,8 +812,8 @@ const HOLD_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl BuildTools {
     /// This machine's: on Windows, the linker and compiler the cc crate finds, and the
-    /// PowerShell 7 and Node.js the table finds; elsewhere none, since the sandboxes there read
-    /// system folders anyway.
+    /// PowerShell 7, Node.js and Python the table finds; elsewhere none, since the sandboxes
+    /// there read system folders anyway.
     pub fn from_env() -> Self {
         Self::locate(Self::linker_here(), Some(&Search::here()))
     }
@@ -821,11 +825,13 @@ impl BuildTools {
         None
     }
 
-    /// This machine's linker and compiler with the PowerShell 7 and Node.js of `shell`.
+    /// This machine's linker and compiler with the PowerShell 7, Node.js and Python of `shell`.
     pub(super) fn with_shell_of(shell: &Self) -> Self {
         Self {
             powershell: shell.powershell.clone(),
             node: shell.node.clone(),
+            python: shell.python.clone(),
+            python3: shell.python3.clone(),
             ..Self::locate(Self::linker_here(), None)
         }
     }
@@ -844,8 +850,21 @@ impl BuildTools {
         let mut tools = Self {
             powershell: search.and_then(|search| POWERSHELL.search(search)),
             node: search.and_then(|search| NODE.search(search)),
+            python: search.and_then(|search| PYTHON.search(search)),
             ..Self::default()
         };
+        let folder = search.and_then(|search| search.tools.as_deref());
+        if let Some((python, folder)) = tools.python.as_ref().zip(folder) {
+            tools.python3 = tools::python3_for(python, folder).unwrap_or_else(|error| {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!(
+                        "  copilot: a model's shell has no `python3`, only `python`: {error}"
+                    );
+                });
+                None
+            });
+        }
         let Some(found) = found else {
             return tools;
         };
@@ -906,21 +925,41 @@ impl BuildTools {
     }
 
     /// The folders the shell's `PATH` starts with, in the table's order: PowerShell 7's, then
-    /// that of a Node.js Proofkin brought. Only those among `granted`, what the sandbox may
-    /// read and run ([`RustToolchain::readable_with`]).
+    /// that of a Node.js Proofkin brought, then Python's and its `python3`'s. Only those among
+    /// `granted`, what the sandbox may read and run ([`RustToolchain::readable_with`]).
     pub(super) fn first_on_path(&self, granted: &[PathBuf]) -> Vec<PathBuf> {
         tools::TOOLS
             .iter()
             .filter_map(|tool| (tool.first_on_path)(self))
             .map(|found| &found.folder)
+            .chain(&self.python3)
             .filter(|folder| granted.contains(folder))
             .cloned()
             .collect()
     }
 
-    /// The folders of the PowerShell 7 and Node.js the shell has.
+    /// The program of the Python the shell has, if its folder is among `granted`, what the
+    /// sandbox may read and run: the one a command may name by its full path.
+    pub(super) fn python_program(&self, granted: &[PathBuf]) -> Option<PathBuf> {
+        let python = self.python.as_ref()?;
+        let program = python.folder.join("python.exe");
+        granted.contains(&python.folder).then_some(program)
+    }
+
+    /// Whether `python` runs in the shell: one is there, its folder is among `granted`, and no
+    /// check found that it doesn't start in the sandbox.
+    pub(super) fn runs_python(&self, granted: &[PathBuf]) -> bool {
+        let starts = self
+            .python
+            .as_ref()
+            .is_some_and(|found| PYTHON.starts(found));
+        starts && self.python_program(granted).is_some()
+    }
+
+    /// The folders of the PowerShell 7, Node.js and Python the shell has.
     pub(super) fn shell_folders(&self) -> Vec<PathBuf> {
-        let found = [&self.powershell, &self.node].into_iter().flatten();
+        let found = [&self.powershell, &self.node, &self.python];
+        let found = found.into_iter().flatten();
         found.map(|tool| tool.folder.clone()).collect()
     }
 
@@ -945,6 +984,7 @@ impl BuildTools {
             for (tool, found) in [
                 (&POWERSHELL, &mut tools.powershell),
                 (&NODE, &mut tools.node),
+                (&PYTHON, &mut tools.python),
             ] {
                 let Some(copy) = found.as_ref().filter(|copy| copy.brought) else {
                     continue;
@@ -962,6 +1002,7 @@ impl BuildTools {
                 }
             }
             if !going || tries == HOLD_TRIES {
+                tools.python3 = tools.python3.filter(|_| tools.python.is_some());
                 return Ok((tools, held));
             }
             tries += 1;
@@ -1276,6 +1317,9 @@ pub struct Workspace {
     /// Folders outside it whose programs shell commands may name, canonicalized
     /// ([`Self::with_programs`]).
     programs: Vec<PathBuf>,
+    /// The one program outside it that they may name too, whatever is beside it, canonicalized
+    /// ([`Self::with_program`]).
+    program: Option<PathBuf>,
     /// Proofkin's profile folders ([`profile_folders`]), resolved as paths are: nothing in them
     /// is read or written ([`Self::in_profile`]).
     profile: Vec<PathBuf>,
@@ -1307,6 +1351,7 @@ impl Workspace {
             readable: Vec::new(),
             outputs: None,
             programs: Vec::new(),
+            program: None,
             profile,
             changes: Vec::new(),
             refusals: None,
@@ -1366,9 +1411,17 @@ impl Workspace {
         self
     }
 
+    /// This workspace, whose shell commands may name `program` by its path, as they may those of
+    /// [`Self::with_programs`], but nothing else in its folder (#4894). Left out if it can't be
+    /// resolved.
+    pub(super) fn with_program(mut self, program: Option<&Path>) -> Self {
+        self.program = program.and_then(|program| std::fs::canonicalize(program).ok());
+        self
+    }
+
     /// Why a shell command may not name `path`, or `None` if it may: a program in a folder of
-    /// [`Self::with_programs`] (a toolchain's `rustfmt.exe` by its full path, #3343), else what
-    /// [`Self::check_read`] says.
+    /// [`Self::with_programs`] (a toolchain's `rustfmt.exe` by its full path, #3343) or that of
+    /// [`Self::with_program`], else what [`Self::check_read`] says.
     pub fn check_shell_path(&self, path: &str) -> Option<String> {
         if self.is_program(path) {
             return None;
@@ -1377,23 +1430,32 @@ impl Workspace {
     }
 
     /// Whether `path`, after resolving `..` and links, names a program ([`program_file`]) right
-    /// in a folder of [`Self::with_programs`], whose name isn't a credential file's, outside
-    /// the profile. The program is the one the shell runs for `path` as written, which follows
-    /// a link before a `..` after it on Unix, so `bin/link/../x` is no `bin/x` there.
+    /// in a folder of [`Self::with_programs`], or that of [`Self::with_program`], whose name
+    /// isn't a credential file's, outside the profile. The program is the one the shell runs for
+    /// `path` as written, which follows a link before a `..` after it on Unix, so
+    /// `bin/link/../x` is no `bin/x` there.
     fn is_program(&self, path: &str) -> bool {
-        if self.programs.is_empty() || !shell_places::stays_here(&self.root, path) {
+        let none = self.programs.is_empty() && self.program.is_none();
+        if none || !shell_places::stays_here(&self.root, path) {
             return false;
         }
         let in_programs = |path: &Path| {
             path.parent()
                 .is_some_and(|folder| self.programs.iter().any(|kept| same_folder(kept, folder)))
         };
+        let one = self.program.as_deref();
+        let beside_one = |path: &Path| {
+            let folders = one.and_then(Path::parent).zip(path.parent());
+            folders.is_some_and(|(kept, folder)| same_folder(kept, folder))
+        };
         let named = Path::new(path);
         let Some(program) = resolve(&self.root, named)
-            .filter(|resolved| in_programs(resolved))
+            .filter(|resolved| in_programs(resolved) || beside_one(resolved))
             .and_then(|_| absolute(&self.root, named))
             .and_then(|written| program_file(&written))
-            .filter(|program| in_programs(program))
+            .filter(|program| {
+                in_programs(program) || one.is_some_and(|one| same_folder(one, program))
+            })
         else {
             return false;
         };

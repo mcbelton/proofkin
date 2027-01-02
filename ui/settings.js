@@ -90,8 +90,8 @@ const SETTINGS = [
   },
   {
     id: "bring-tools", section: "agent", name: "Tools for models' shell",
-    what: "On Windows, let Proofkin download its own copy of PowerShell 7 or Node.js when a model's shell needs one this machine lacks. On by default.",
-    words: "bring_tools powershell pwsh node nodejs download install shell windows machine worker 4895",
+    what: "On Windows, let Proofkin download its own copy of PowerShell 7, Node.js or Python when a model's shell needs one this machine lacks. On by default.",
+    words: "bring_tools powershell pwsh node nodejs python download install shell windows machine worker 4895",
     value: ({ bringTools }) => settingsOnOff(bringTools),
   },
   {

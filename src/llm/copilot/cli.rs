@@ -323,7 +323,7 @@ fn same_env_name(a: &OsStr, b: &OsStr) -> bool {
 /// really runs first (#17). Where a Rust home is linked, use the targets for the CLI's
 /// toolchain discovery and put Cargo's real `bin` ahead of the link (#3343). Ahead of all go
 /// the folders the table of tools puts first ([`BuildTools::first_on_path`], #4895):
-/// PowerShell 7's, which the CLI then takes for its shell, and a brought Node.js's.
+/// PowerShell 7's, which the CLI then takes for its shell, a brought Node.js's, and Python's.
 /// They reach the shell only through the CLI's environment
 /// ([`env_with_overrides`]), never through a prefix of its commands: the CLI would take every
 /// folder a `$env:PATH = …` names for a path the command uses, which the shell check refuses
@@ -374,6 +374,44 @@ pub(super) async fn shell_env(
         }
     }
     Ok(env)
+}
+
+/// The `PATH` of the MCP servers the Copilot CLI starts, the checks tool among them, where `tools`
+/// put a Python first on its own: they run outside the sandbox, and there `python` stays the
+/// machine's, as in the checks after the model, with the packages it may have (#4894). None: the
+/// CLI's own.
+pub(super) async fn servers_path(
+    tools: &BuildTools,
+    rust: &RustToolchain,
+    path: Option<OsString>,
+) -> Result<Option<String>> {
+    if tools.python.is_none() {
+        return Ok(None);
+    }
+    let others = BuildTools {
+        python: None,
+        python3: None,
+        ..tools.clone()
+    };
+    let env = shell_env(&others, rust, path.clone()).await?;
+    let theirs = env.into_iter().find(|(name, _)| name == "PATH");
+    let path = theirs.map(|(_, path)| path).or(path);
+    Ok(path.and_then(|path| path.into_string().ok()))
+}
+
+/// `mcp`, with `path` ([`servers_path`]) as the `PATH` of each server that sets none itself.
+pub(super) fn with_path(
+    mcp: &BTreeMap<String, McpServer>,
+    path: Option<&str>,
+) -> BTreeMap<String, McpServer> {
+    let mut mcp = mcp.clone();
+    for server in mcp.values_mut() {
+        let sets = |name: &String| name.eq_ignore_ascii_case("PATH");
+        if let Some(path) = path.filter(|_| !server.env.keys().any(sets)) {
+            server.env.insert("PATH".to_owned(), path.to_owned());
+        }
+    }
+    mcp
 }
 
 /// The PowerShell 7 of `tools`, where the `PATH` of `env`, which [`shell_env`] gave for them,
@@ -1121,6 +1159,41 @@ mod tests {
         assert_eq!(start(&machine, true, &none).await, (Some(own), true));
         std::fs::remove_file(pwsh.join("pwsh.exe")).unwrap();
         assert_eq!(start(&machine, true, &none).await, (None, false));
+    }
+
+    /// Issue #4894: an MCP server, or a check that the model runs, may need the packages of the
+    /// machine's own Python, which the sandbox may not start.
+    #[tokio::test]
+    async fn mcp_servers_keep_the_machines_python_while_the_shell_gets_proofkins() {
+        use crate::llm::policy::tools::{PYTHON, tests::FakeMachine};
+
+        let machine = FakeMachine::new();
+        let pwsh = machine.install("Program Files/PowerShell/7", "pwsh.exe", "7.6.0");
+        let own = machine.install("Users/ann/Python312", "python.exe", "Python 3.12.1");
+        let copy = machine.bring(&PYTHON);
+        let tools = BuildTools::locate(None, Some(&machine.search(true)));
+        let (rust, path) = (RustToolchain::default(), own.clone().into_os_string());
+        let folders = |path: &OsStr| std::env::split_paths(path).collect::<Vec<_>>();
+        let env = shell_env(&tools, &rust, Some(path.clone())).await.unwrap();
+        let python3 = tools.python3.clone().unwrap();
+        let shells = [pwsh.clone(), copy, python3, own.clone()];
+        assert_eq!(folders(&env[0].1), shells);
+
+        let servers = servers_path(&tools, &rust, Some(path.clone())).await;
+        let servers = servers.unwrap().unwrap();
+        assert_eq!(folders(OsStr::new(&servers)), [pwsh, own]);
+        let plain = McpServer::local("python", Vec::new());
+        let mut sets = plain.clone();
+        sets.env.insert("Path".to_owned(), "its own".to_owned());
+        let mcp = BTreeMap::from([("plain".to_owned(), plain), ("sets".to_owned(), sets)]);
+        let with = with_path(&mcp, Some(&servers));
+        assert_eq!(with["plain"].env["PATH"], servers);
+        assert_eq!(with["sets"], mcp["sets"]);
+
+        // Without a Python for the shell, as off Windows, they get the CLI's.
+        let none = servers_path(&BuildTools::default(), &rust, Some(path)).await;
+        assert_eq!(none.unwrap(), None);
+        assert_eq!(with_path(&mcp, None), mcp);
     }
 
     #[tokio::test]

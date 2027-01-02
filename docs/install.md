@@ -202,7 +202,7 @@ repository are built in the tests with test keys.
 
 | You want to | Install |
 | --- | --- |
-| Run Copilot tasks | Copilot CLI: `winget install GitHub.Copilot` (or `npm install -g @github/copilot`) and a GitHub account with Copilot. On Windows, Proofkin downloads [PowerShell 7 and Node.js](#the-tools-a-models-shell-needs-on-windows) itself if the machine lacks them |
+| Run Copilot tasks | Copilot CLI: `winget install GitHub.Copilot` (or `npm install -g @github/copilot`) and a GitHub account with Copilot. On Windows, Proofkin downloads [PowerShell 7, Node.js and Python](#the-tools-a-models-shell-needs-on-windows) itself if the machine lacks them |
 | Sign agents in to GitHub accounts easily | GitHub CLI: `winget install GitHub.cli`, then `gh auth login` per account |
 | Run Claude or Codex tasks | Node.js 18+, then `proofkin setup` (installs the Claude Agent SDK and Codex SDK into `~/.proofkin/bridge`; add `--registry <mirror>` if public npm is blocked) |
 | Builds that run fast on a worker | `proofkin setup work-drive --profile <name>`, after `proofkin doctor --profile <name>` shows where its work folders cost the checks time: a Dev Drive on Windows, off `/mnt/` in WSL, out of Spotlight and Time Machine on macOS ([work drive](work-drive.md)) |
@@ -210,8 +210,8 @@ repository are built in the tests with test keys.
 
 **The tools a model's shell needs** ([#4895](https://github.com/mcbelton/proofkin/issues/4895)).
 On Windows a Copilot model's shell is PowerShell 7 (`pwsh`), never Windows PowerShell 5.1.
-`proofkin setup` and a worker's start download it, and Node.js, when the machine has none that
-will do ([when, where and how to turn it off](#the-tools-a-models-shell-needs-on-windows)).
+`proofkin setup` and a worker's start download it, and Node.js and Python, when the machine has
+none that will do ([when, where and how to turn it off](#the-tools-a-models-shell-needs-on-windows)).
 Git and, for Rust work, the MSVC build tools and the Windows SDK stay the machine's own:
 `proofkin doctor` says which are missing and what helps
 ([the lines](commands.md#doctor-and-the-tools-a-models-shell-needs)). `install.ps1` and the
@@ -222,7 +222,7 @@ one the machine has.
 **3. Check, sign in, connect**
 
 ```powershell
-proofkin doctor                                         # checks CLIs (Copilot's protocol too), the tools a model's shell needs as they answer in its sandbox (PowerShell 7, Node.js, Git, Rust, MSVC, the Windows SDK), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors), and for each linked github.com repository whether the agent listens to its GitHub events (since when, and the events heard) or looks instead and why, with `gh extension install cli/gh-webhook` when gh has no webhook extension ([GitHub events](docs/github-events.md))
+proofkin doctor                                         # checks CLIs (Copilot's protocol too), the tools a model's shell needs as they answer in its sandbox (PowerShell 7, Node.js, Python, Git, Rust, MSVC, the Windows SDK), bridge, npx and Azure sign-in (for Azure Data Explorer and Microsoft Dev Box), the installs of the Dev Box MCP server the profiles offer or wake members' Dev Boxes with (Node.js 18+, the pinned version, its tools/list), internet relay, profiles, for each profile whether this machine is company-managed (and how it knows) and its Dev Box, and where each profile's worktrees, clones and toolchain caches are for this OS (a Dev Drive on Windows, /mnt/ in WSL, Spotlight and Time Machine on macOS, antivirus's share of the processors), and for each linked github.com repository whether the agent listens to its GitHub events (since when, and the events heard) or looks instead and why, with `gh extension install cli/gh-webhook` when gh has no webhook extension ([GitHub events](docs/github-events.md))
 proofkin doctor --profile me                            # also the Rust toolchain of the folders whose checks run Cargo, the other tools folders' checks need (Node and its package managers, Python, Go, .NET, Java, make) with the versions their repositories ask for, each folder's git hook setup (pre-commit, husky, lefthook or a committed core.hooksPath folder, or none) with the hook tools and pre-commit hook environments it needs that this machine lacks and how to install them, Node and Playwright's browsers for e2e checks, the profile's relays, and GitHub's answers about its linked repositories (SSO, IP allow list, enterprise boundary); of the work folders, only this profile's
 proofkin auth login copilot --profile me --gh-user <github-login>
 proofkin start --profile me --repo <owner>/<repo> --check test="cargo test"   # links your repository with its checks, without questions
@@ -253,8 +253,9 @@ Building from source is described in the [development guide](develop.md).
 ### The tools a model's shell needs on Windows
 
 On Windows a Copilot model's shell needs PowerShell 7.4 or later, installed for all users, and
-Node.js 18 or later (issue #4895). When the machine has no such PowerShell, or no Node.js on
-`PATH`, Proofkin downloads its own copy from the tool's official release and checks its SHA-256
+Node.js 18 or later (issue #4895), and a Python that starts there (issue #4894). When the
+machine has no such PowerShell, no Node.js on `PATH` or no such Python, Proofkin downloads its
+own copy, one fixed release of each, and checks its SHA-256
 ([why it is safe to trust](security-model.md#the-shell-sandbox-full)), for you only and without
 administrator rights:
 
@@ -265,7 +266,8 @@ administrator rights:
   size and folder, or why it
   failed; a serving agent prints the same in its terminal and tells its boss, whose Peers page
   shows it.
-- **Where:** in `tools\powershell\<version>` and `tools\node\<version>` beside the installed
+- **Where:** in `tools\powershell\<version>`, `tools\node\<version>` and
+  `tools\python\<version>` beside the installed
   program (`%LOCALAPPDATA%\proofkin\bin\tools\…` with the installer's default folder), one copy
   for all profiles, each with its own license. After an upgrade an older version that will do is
   used until the new one is there, and goes once no run uses it. Proofkin removes only versions
@@ -278,8 +280,11 @@ administrator rights:
   start. To do it yourself, use the command it prints:
   `winget install --id Microsoft.PowerShell -e --source winget --installer-type wix` for
   PowerShell (an install from the Microsoft Store or for one user won't do), or
-  [nodejs.org](https://nodejs.org) for Node.js. A running agent finds a new PowerShell 7 within
-  a minute; restart it after installing Node.js, as it keeps the `PATH` it started with.
+  [nodejs.org](https://nodejs.org) for Node.js, or Python 3.11 or later installed for all users
+  ([python.org](https://www.python.org/downloads/windows/), the installer's "Install for all
+  users" option) for Python. A running agent finds a new PowerShell 7 within
+  a minute, and a new Python at its next Copilot run; restart it after installing Node.js, as it
+  keeps the `PATH` it started with.
 - **To turn it off:** `proofkin setup --no-tools` for that command, and **Settings › This agent ›
   Tools for models' shell** for the agent's starts
   ([`bring_tools`](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)). A digital
@@ -287,7 +292,46 @@ administrator rights:
 
 Your own install always comes first, and then nothing is downloaded; nor is anything on Linux
 and macOS. That holds for a Node.js older than 18 too: your repositories may need that very
-version, so it stays the one in the shell, and its line says that it is too old.
+version, so it stays the one in the shell, and its line says that it is too old. Python is the
+exception: see below.
+
+#### Python
+
+A model's shell has both `python` and `python3`. Proofkin picks, in this order:
+
+1. **Python 3.11 or later installed for all users** (in a folder of `%ProgramFiles%`) that starts
+   in the model's sandbox.
+2. **Otherwise Proofkin's own copy:** CPython 3.13.18 from
+   [python-build-standalone](https://github.com/astral-sh/python-build-standalone) release
+   20261215, the `x86_64` or `aarch64` build for your machine, a build that runs from its folder
+   without an installer. It is fixed in the release you run, with its SHA-256, and checked like the
+   other tools ([why it is safe to trust](security-model.md#the-shell-sandbox-full)).
+
+An install for one user (`%LOCALAPPDATA%`) and the Microsoft Store's shortcut in `WindowsApps`
+never count: the sandbox may not start them, and `python` on `PATH` may find that shortcut first.
+The shell's `PATH` puts the chosen Python before it.
+
+- **What it is for:** the standard library only, such as running a script the model wrote to a
+  file. There is no `pip install`, as the sandbox has no network. Proofkin doesn't set up
+  project packages or virtual environments.
+- **The sandbox:** may read and run the chosen Python's own folder, and that of the scripts that
+  make `python3` run it, never write them, and never a folder that is or holds a credential store.
+  The command check lets that program through by its full path, and no other file in its folder.
+- **Your own Python stays** where it was on the `PATH` of what runs outside the sandbox: your MCP
+  servers and the checks, also those a model runs while it works.
+- **What doctor says:** `proofkin doctor` and a worker's **Details** on the Peers page list Python
+  with the other tools. A Python in a user's folders shows as `MISS`, or as replaced by Proofkin's
+  copy, never as OK.
+- **When there is none** (no download yet, or it failed), the model is told once, at the start:
+  *Python can't run in your shell here; use Node.js*.
+
+**Licenses.** CPython is under the [Python Software Foundation License Version
+2](https://docs.python.org/3/license.html#psf-license). The standalone distribution bundles other
+components, such as OpenSSL, SQLite, zlib and Tcl/Tk, each under its own license; the
+[python-build-standalone documentation](https://gregoryszorc.com/docs/python-build-standalone/main/)
+explains them, and the license files that come with the copy stay in its folder. The project's
+own build scripts are under the
+[MPL-2.0](https://github.com/astral-sh/python-build-standalone/blob/main/LICENSE).
 
 Claude and Codex tasks still need a Node.js and npm of your own, on `PATH`:
 `proofkin setup` installs their bridge after the tools, so on a machine without npm it ends with

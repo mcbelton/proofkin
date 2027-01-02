@@ -150,8 +150,8 @@ accounts, which stay as they are
 ## Bringing the tools a model's shell needs (`bring_tools`)
 
 ([#4895](https://github.com/mcbelton/proofkin/issues/4895).) On Windows, a serving agent brings
-PowerShell 7 and Node.js when it starts, the first when the machine has none that will do, the
-second when it has none at all ([when and where](install.md#the-tools-a-models-shell-needs-on-windows),
+PowerShell 7, Python and Node.js when it starts, the first two when the machine has none that will
+do, Node.js when it has none at all ([when and where](install.md#the-tools-a-models-shell-needs-on-windows),
 [what it does without](lifecycle.md#a-windows-worker-and-its-shell)). The setting is **Settings ›
 This agent › Tools for models' shell**, saved as `bring_tools` in the profile:
 

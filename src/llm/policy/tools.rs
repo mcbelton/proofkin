@@ -7,12 +7,14 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 
 use super::{
     BuildTools, RustToolchain, in_folder_named, is_within, nameable_folder, without_verbatim,
@@ -59,6 +61,8 @@ pub enum NeededFor {
     AllWork,
     /// Work that runs Node.js.
     NodeWork,
+    /// Work that runs Python.
+    PythonWork,
     /// Work that builds Rust.
     RustWork,
 }
@@ -66,10 +70,12 @@ pub enum NeededFor {
 /// How a [`Tool`] is found on the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoundBy {
-    /// Installed for all users: `program`, in a folder of `folder` in Program Files. An install
-    /// from the Microsoft Store or for one user isn't there: the sandbox can't start those.
+    /// Installed for all users: `program`, in a folder of `folder` in Program Files (empty: of
+    /// Program Files itself) whose name starts with `named`, in lowercase. An install from the
+    /// Microsoft Store or for one user isn't there: the sandbox can't start those.
     ProgramFiles {
         folder: &'static str,
+        named: &'static str,
         program: &'static str,
     },
     /// The first program on `PATH` with one of these names, the earlier name first in a folder.
@@ -135,7 +141,15 @@ const GIT_NAMES: &[&str] = if cfg!(windows) {
 };
 
 /// The tools, in the order their folders go on the shell's `PATH`.
-pub static TOOLS: [&Tool; 6] = [&POWERSHELL, &NODE, &GIT, &RUST, &MSVC, &WINDOWS_SDK];
+pub static TOOLS: [&Tool; 7] = [
+    &POWERSHELL,
+    &NODE,
+    &PYTHON,
+    &GIT,
+    &RUST,
+    &MSVC,
+    &WINDOWS_SDK,
+];
 
 /// Windows PowerShell 5.1 never counts: it takes what a program writes to its error stream
 /// under `2>&1` for a failure.
@@ -146,6 +160,7 @@ pub static POWERSHELL: Tool = Tool {
     oldest: Some([7, 4, 0]),
     found_by: FoundBy::ProgramFiles {
         folder: "PowerShell",
+        named: "",
         program: "pwsh.exe",
     },
     brought: Some(Brought {
@@ -213,6 +228,52 @@ pub static NODE: Tool = Tool {
     before_version: "v",
     version_fails: false,
     help: "install Node.js 18 or later (https://nodejs.org)",
+};
+
+/// Only a Windows worker needs the row: the sandboxes elsewhere run the system's own. The one in a
+/// user's folders, the Microsoft Store's shortcut among them, can't start in the sandbox, so none
+/// of `PATH` counts.
+pub static PYTHON: Tool = Tool {
+    name: "Python",
+    needed_for: NeededFor::PythonWork,
+    windows_only: true,
+    oldest: Some([3, 11, 0]),
+    found_by: FoundBy::ProgramFiles {
+        folder: "",
+        named: "python3",
+        program: "python.exe",
+    },
+    brought: Some(Brought {
+        name: "python",
+        version: "3.13.18",
+        program: "python.exe",
+        archives: [
+            Archive {
+                arch: "x86_64",
+                name: "cpython-3.13.18+20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+                url: "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+                sha256: "8eeb270d51cc9cd544cb6c314719f170b251859b61016ec7915494d016ef5932",
+                root: Some("python"),
+            },
+            Archive {
+                arch: "aarch64",
+                name: "cpython-3.13.18+20261215-aarch64-pc-windows-msvc-install_only_stripped.tar.gz",
+                url: "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-pc-windows-msvc-install_only_stripped.tar.gz",
+                sha256: "5c4f730b340221d5513ca9f6490d85e987b7ea295287534bd03a5b4712e0b6db",
+                root: Some("python"),
+            },
+        ],
+    }),
+    folders: |_, tools| {
+        let python = tools.python.iter().map(|tool| &tool.folder);
+        python.chain(&tools.python3).cloned().collect()
+    },
+    first_on_path: |tools| tools.python.as_ref(),
+    // `python --version` answers without the standard library, which every script needs.
+    version_command: "python -c \"import sys; print('Python', sys.version)\"",
+    before_version: "Python ",
+    version_fails: false,
+    help: "install Python 3.11 or later for all users (https://www.python.org/downloads/windows/)",
 };
 
 /// The Copilot CLI's own grants cover it.
@@ -310,6 +371,93 @@ pub struct FoundTool {
     pub version: Version,
     /// Whether it is Proofkin's copy, not the machine's.
     pub brought: bool,
+}
+
+/// The machine's own programs, and Proofkin's copies, that a check found not to start in the
+/// sandbox, each with when it last changed: another one in its place may start.
+static NOT_STARTED: Mutex<Vec<(PathBuf, Option<SystemTime>)>> = Mutex::new(Vec::new());
+
+/// Counts the machine's own programs that [`Tool::note_start`] found not to start.
+static OWN_NOT_STARTED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// Changes each time one of the machine's own programs turns out not to start in the sandbox, so
+/// that Proofkin's copy has to take its place.
+pub(crate) fn own_not_started() -> watch::Receiver<u64> {
+    OWN_NOT_STARTED.subscribe()
+}
+
+fn with_change(program: PathBuf) -> (PathBuf, Option<SystemTime>) {
+    let changed = std::fs::metadata(&program).and_then(|meta| meta.modified());
+    (program, changed.ok())
+}
+
+/// The folder of the `python3` that runs `python` in a model's shell, in Proofkin's `tools`
+/// folder: Python for Windows has only a `python.exe`, and the next `python3` on `PATH` is the
+/// Microsoft Store's shortcut. None when `python` has its own. PowerShell takes the `.ps1`, which
+/// passes on arguments of several lines and lists (`a,b`) too (but no bare `--`, which PowerShell
+/// keeps from a script), and other programs the `.cmd`. The folder's name goes by what the scripts
+/// say, so that one that a running shell uses never changes.
+pub(super) fn python3_for(python: &FoundTool, tools: &Path) -> std::io::Result<Option<PathBuf>> {
+    let program = python.folder.join("python.exe");
+    if python.folder.join("python3.exe").is_file() {
+        return Ok(None);
+    }
+    // What both scripts hold as it is.
+    let plain = |c: char| c.is_ascii_alphanumeric() || " .:/\\-_()~".contains(c);
+    let text = program.to_string_lossy().into_owned();
+    let (in_cmd, in_ps1) = if text.chars().all(plain) {
+        (text.clone(), text.clone())
+    } else if let (true, Some(version)) = (python.brought, python.folder.file_name()) {
+        // Proofkin's copy, in the folder of a user named Zoë, say, is named from the scripts' own,
+        // for which cmd takes the current one when a script's name is in quotes.
+        let inside = format!("..\\..\\python\\{}\\python.exe", version.display());
+        (format!("%~dp0{inside}"), format!("$PSScriptRoot\\{inside}"))
+    } else {
+        let text = format!("{text} can't be named in a script");
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, text));
+    };
+    let scripts = [
+        ("python3.cmd", format!("@\"{in_cmd}\" %*\r\n")),
+        (
+            "python3.ps1",
+            format!(
+                "$a = foreach ($b in $args) {{ \
+                 if ($b -is [array]) {{ $b -join ',' }} else {{ $b }} }}\r\n\
+                 if ($MyInvocation.ExpectingInput) {{ $input | & \"{in_ps1}\" $a }} \
+                 else {{ & \"{in_ps1}\" $a }}\r\nexit $LASTEXITCODE\r\n"
+            ),
+        ),
+    ];
+    let said = scripts.each_ref().map(|(_, text)| text.as_str()).concat();
+    let key = &crate::evidence::sha256_hex(said.as_bytes())[..16];
+    let folder = tools.join("python3").join(key);
+    std::fs::create_dir_all(&folder)?;
+    let is_folder = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    if ![tools.join("python3"), folder.clone()]
+        .iter()
+        .all(|f| is_folder(f))
+    {
+        let text = format!("{} is a link", folder.display());
+        return Err(std::io::Error::new(ErrorKind::AlreadyExists, text));
+    }
+    for (name, text) in scripts {
+        let script = folder.join(name);
+        let there = || std::fs::read_to_string(&script).is_ok_and(|there| there == text);
+        if there() {
+            continue;
+        }
+        // Another agent of this machine may write it too.
+        let new = folder.join(format!(".new-{}", uuid::Uuid::new_v4()));
+        let written = std::fs::write(&new, &text).and_then(|()| std::fs::rename(&new, &script));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&new);
+            if !there() {
+                return Err(error);
+            }
+        }
+    }
+    let real = without_verbatim(std::fs::canonicalize(&folder)?);
+    Ok(nameable_folder(&real).then_some(real))
 }
 
 /// What a Windows worker lacks when its report says so ([`no_powershell`]), after its name.
@@ -441,7 +589,8 @@ impl Candidate {
 
 impl Tool {
     /// The tool to use: the machine's, else, on Windows, Proofkin's copy. Of those installed for
-    /// all users that is the newest that will do; the one on `PATH` is what a command runs, so it
+    /// all users that is the newest that will do and that no check found not to start in the
+    /// sandbox ([`Self::note_start`]); the one on `PATH` is what a command runs, so it
     /// is used whatever its version. None for the tools [`RustToolchain`] and
     /// [`super::FoundLinker`] find.
     pub fn search(&self, search: &Search) -> Option<FoundTool> {
@@ -449,10 +598,14 @@ impl Tool {
             return None;
         }
         let candidates = match self.found_by {
-            FoundBy::ProgramFiles { folder, program } => search
+            FoundBy::ProgramFiles {
+                folder,
+                named,
+                program,
+            } => search
                 .program_files
                 .as_deref()
-                .map(|root| for_all_users(root, folder, program))
+                .map(|root| for_all_users(root, folder, named, program))
                 .unwrap_or_default(),
             FoundBy::Path(names) => search
                 .path
@@ -478,14 +631,52 @@ impl Tool {
                 let said = (search.version)(&found.program)?;
                 let version = version_in(&said)?;
                 let will_do = self.will_do(version) && !self.is_preview(&said);
-                (any || will_do).then_some(FoundTool {
+                let found = FoundTool {
                     folder: found.folder,
                     version,
                     brought: false,
-                })
+                };
+                (any || (will_do && self.starts(&found))).then_some(found)
             })
             .max_by_key(|found| found.version)
             .or_else(|| self.brought_copy(search))
+    }
+
+    /// The program of `found`.
+    fn program_of(&self, found: &FoundTool) -> Option<PathBuf> {
+        let program = match self.found_by {
+            FoundBy::ProgramFiles { program, .. } => program,
+            _ => self.brought.as_ref()?.program,
+        };
+        Some(found.folder.join(program))
+    }
+
+    /// Whether no check in the sandbox found that `found` doesn't start there.
+    pub(crate) fn starts(&self, found: &FoundTool) -> bool {
+        let not_started = NOT_STARTED.lock().unwrap();
+        not_started.is_empty()
+            || self
+                .program_of(found)
+                .is_none_or(|program| !not_started.contains(&with_change(program)))
+    }
+
+    /// Keeps whether a check in the sandbox found that `found` `starts` there.
+    pub(crate) fn note_start(&self, found: &FoundTool, starts: bool) {
+        let Some(program) = self.program_of(found) else {
+            return;
+        };
+        let new = {
+            let mut not_started = NOT_STARTED.lock().unwrap();
+            let known = not_started.iter().any(|(path, _)| *path == program);
+            not_started.retain(|(path, _)| *path != program);
+            if !starts {
+                not_started.push(with_change(program));
+            }
+            !starts && !known
+        };
+        if new && !found.brought {
+            OWN_NOT_STARTED.send_modify(|count| *count += 1);
+        }
     }
 
     pub fn will_do(&self, version: Version) -> bool {
@@ -493,12 +684,14 @@ impl Tool {
     }
 
     /// Whether what it `said` is the version of a preview, which never counts for a tool that is
-    /// installed for all users, whatever its folder is named.
+    /// installed for all users, whatever its folder is named: `7.8.0-rc.1`, `3.14.0rc1`.
     pub(crate) fn is_preview(&self, said: &str) -> bool {
         matches!(self.found_by, FoundBy::ProgramFiles { .. })
             && version_word(said)
                 .and_then(|word| word.split('+').next())
-                .is_some_and(|version| version.contains('-'))
+                .is_some_and(|version| {
+                    version.contains(|c: char| c == '-' || c.is_ascii_alphabetic())
+                })
     }
 
     /// `found`, a copy Proofkin brought, held for use, so that no agent removes it meanwhile.
@@ -551,9 +744,9 @@ fn brought_version(brought: &Brought, version: &str, tools: &Path) -> Option<Fou
 }
 
 /// Each release of a tool installed for all users: `program` in a folder of `folder` in
-/// `program_files`. Not a preview, nor a link that leads out of Program Files or to a
-/// Microsoft Store install.
-fn for_all_users(program_files: &Path, folder: &str, program: &str) -> Vec<Candidate> {
+/// `program_files` whose name starts with `named`. Not a preview, nor a link that leads out of
+/// Program Files, to all of it or to a Microsoft Store install.
+fn for_all_users(program_files: &Path, folder: &str, named: &str, program: &str) -> Vec<Candidate> {
     let Ok(root) = std::fs::canonicalize(program_files).map(without_verbatim) else {
         return Vec::new();
     };
@@ -563,11 +756,12 @@ fn for_all_users(program_files: &Path, folder: &str, program: &str) -> Vec<Candi
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().to_lowercase();
-            !name.contains("preview")
+            name.starts_with(named) && !name.contains("preview")
         })
         .filter_map(|entry| Candidate::new(entry.path().join(program)))
         .filter(|found| {
             is_within(&found.folder, &root)
+                && !is_within(&root, &found.folder)
                 && !in_folder_named(&found.folder, |name| name == "windowsapps")
         })
         .collect()
@@ -969,6 +1163,15 @@ pub(crate) mod tests {
         crate::llm::policy::tests::link_dir(&user, &installs.join("7"));
         crate::llm::policy::tests::link_dir(&store, &installs.join("8"));
         assert_eq!(machine.found(&POWERSHELL), None);
+
+        // Nor one to all of Program Files, which would be granted whole.
+        let all = machine.folder("Program Files");
+        for (number, to) in [&user, &store, &all].into_iter().enumerate() {
+            std::fs::write(to.join("python.exe"), "Python 3.13.1").unwrap();
+            let link = all.join(format!("Python3{number}"));
+            crate::llm::policy::tests::link_dir(to, &link);
+        }
+        assert_eq!(machine.found(&PYTHON), None);
     }
 
     /// Until the version this release names is there, the newest copy that will do of those
@@ -992,6 +1195,214 @@ pub(crate) mod tests {
         assert_eq!(upgrade().kept, [("7.5.0".into(), "in use".into())]);
         drop(held);
         assert_eq!(upgrade().removed, ["7.5.0"]);
+    }
+
+    /// Issue #4894: what `PATH` has first, the Store's shortcut or a user's own, never counts.
+    #[test]
+    fn python_is_the_machines_newest_for_all_users_from_3_11_on_else_proofkins_copy() {
+        let mut machine = FakeMachine::new();
+        assert_eq!(machine.found(&PYTHON), None, "none");
+        let user = "Users/ann/AppData/Local";
+        for at in [
+            "Microsoft/WindowsApps",
+            "Python/bin",
+            "Programs/Python/Python313",
+        ] {
+            let folder = machine.install(&format!("{user}/{at}"), "python.exe", "Python 3.13.1");
+            machine.path.push(folder);
+        }
+        for (at, says) in [
+            (
+                "WindowsApps/PythonSoftwareFoundation.Python.3.13",
+                "Python 3.13.1",
+            ),
+            ("Python310", "Python 3.10.11"),
+            ("Python314", "Python 3.14.0rc1"),
+            ("SomeApp", "Python 3.12.1"),
+        ] {
+            machine.install(&format!("Program Files/{at}"), "python.exe", says);
+        }
+        assert_eq!(machine.found(&PYTHON), None);
+        let copy = machine.bring(&PYTHON);
+        assert_eq!(machine.found(&PYTHON), Some((copy, [3, 13, 18], true)));
+
+        let oldest = machine.install("Program Files/Python311", "python.exe", "Python 3.11.0");
+        assert_eq!(machine.found(&PYTHON), Some((oldest, [3, 11, 0], false)));
+        let newer = machine.install("Program Files/Python312", "python.exe", "Python 3.12.4");
+        machine.path.push(newer.clone());
+        assert_eq!(machine.found(&PYTHON), Some((newer, [3, 12, 4], false)));
+        assert_eq!(PYTHON.search(&machine.search(false)), None);
+    }
+
+    /// Another Python in the place of one that didn't start may start.
+    #[test]
+    fn a_python_that_didnt_start_in_the_sandbox_is_skipped_until_its_file_changes() {
+        let machine = FakeMachine::new();
+        let older = machine.install("Program Files/Python311", "python.exe", "Python 3.11.9");
+        let newer = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let found = PYTHON.search(&machine.search(true)).unwrap();
+        assert_eq!(found.folder, newer);
+        PYTHON.note_start(&found, false);
+        assert_eq!(machine.found(&PYTHON), Some((older, [3, 11, 9], false)));
+
+        let program = std::fs::File::options();
+        let program = program.clone().write(true).open(newer.join("python.exe"));
+        let later = SystemTime::now() + Duration::from_secs(60);
+        program.unwrap().set_modified(later).unwrap();
+        assert_eq!(machine.found(&PYTHON), Some((newer, [3, 13, 1], false)));
+    }
+
+    /// Issue #4894.
+    #[test]
+    fn proofkins_python_is_one_fixed_build_for_each_architecture() {
+        let brought = PYTHON.brought.unwrap();
+        for arch in ["x86_64", "aarch64"] {
+            let archive = brought.archive(arch).unwrap();
+            let name = format!(
+                "cpython-{}+20261215-{arch}-pc-windows-msvc-install_only_stripped.tar.gz",
+                brought.version
+            );
+            let url = format!(
+                "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/{}",
+                name.replace('+', "%2B")
+            );
+            assert_eq!((archive.name, archive.url), (&*name, &*url));
+            assert_eq!(archive.root, Some("python"));
+        }
+    }
+
+    /// The tools of a model's shell on `machine`.
+    fn located(machine: &FakeMachine) -> BuildTools {
+        BuildTools::locate(None, Some(&machine.search(true)))
+    }
+
+    /// Issue #4894: its own folder and that of its `python3`, in no credential store nor with one
+    /// inside.
+    #[test]
+    fn python_is_granted_by_its_own_folder_and_never_with_a_credential_store() {
+        let own = |machine: &FakeMachine| {
+            machine.install("Program Files/Python313", "python.exe", "Python 3.13.1")
+        };
+        let copy = |machine: &FakeMachine| machine.bring(&PYTHON);
+        for has in [&own as &dyn Fn(&FakeMachine) -> PathBuf, &copy] {
+            let machine = FakeMachine::new();
+            let folder = has(&machine);
+            let tools = located(&machine);
+            let python3 = tools.python3.clone().unwrap();
+            let granted = tools.readable(&[]);
+            assert_eq!(granted, [folder.clone(), python3]);
+            assert_eq!(tools.first_on_path(&granted), granted);
+            let program = folder.join("python.exe");
+            assert_eq!(tools.python_program(&granted), Some(program));
+            assert!(tools.runs_python(&granted));
+
+            for own in &granted {
+                let above = own.parent().unwrap().to_path_buf();
+                for secret in [own.join(".aws"), own.clone(), above] {
+                    let left = tools.readable(std::slice::from_ref(&secret));
+                    assert!(!left.contains(own), "{secret:?}");
+                    let runs = left.contains(&folder);
+                    assert_eq!(tools.python_program(&left).is_some(), runs, "{secret:?}");
+                    assert_eq!(tools.runs_python(&left), runs, "{secret:?}");
+                }
+            }
+
+            // The model is told of one that is there but doesn't start.
+            PYTHON.note_start(tools.python.as_ref().unwrap(), false);
+            assert!(!tools.runs_python(&granted));
+        }
+        assert!(!BuildTools::default().runs_python(&[]), "none");
+    }
+
+    /// Issue #4894: by its own path or one through a link, but not what a link beside it leads to.
+    #[test]
+    fn a_command_may_name_the_python_by_its_full_path_but_nothing_beside_it() {
+        use crate::llm::policy::tests::link_dir;
+        let machine = FakeMachine::new();
+        let folder = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        for beside in ["pythonw.exe", "python313.dll", "pip.exe"] {
+            std::fs::write(folder.join(beside), "").unwrap();
+        }
+        let user = machine.install("Users/ann/Python313", "python.exe", "Python 3.13.1");
+        link_dir(&user, &folder.join("users"));
+        #[cfg(unix)]
+        for program in ["python.exe", "pythonw.exe", "pip.exe", "users/python.exe"] {
+            use std::os::unix::fs::PermissionsExt;
+            let runs = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(folder.join(program), runs).unwrap();
+        }
+        let tools = located(&machine);
+        let program = tools.python_program(&tools.readable(&[])).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let plain = crate::llm::policy::Workspace::new(dir.path()).unwrap();
+        let workspace = plain.clone().with_program(Some(&program));
+        let run = |program: &Path| format!("& '{}' scripts/a.py", program.display());
+        assert!(plain.check_command(&run(&program)).is_some());
+        let linked = machine.root.path().join("linked");
+        link_dir(&folder, &linked);
+        for folder in [folder, linked] {
+            let named = workspace.check_command(&run(&folder.join("python.exe")));
+            assert_eq!(named, None);
+            for other in "pythonw.exe python313.dll pip.exe users/python.exe .".split(' ') {
+                let refused = workspace.check_command(&run(&folder.join(other)));
+                assert!(refused.is_some(), "{other}");
+            }
+        }
+        for name in ["python", "python3"] {
+            let named = workspace.check_command(&format!("{name} scripts/a.py"));
+            assert_eq!(named, None);
+        }
+    }
+
+    /// Issue #4894: in the shell that the Copilot CLI starts, ahead of the Store's shortcuts, with
+    /// the same arguments, also where Proofkin is in the folder of a user whose name a script can't
+    /// hold. The Python here is Windows' command prompt, which runs from any folder. Without a
+    /// PowerShell 7 it is skipped, but not in CI.
+    #[cfg(windows)]
+    #[test]
+    fn python_and_python3_both_run_the_python_found_ahead_of_the_stores_shortcuts() {
+        let Some(pwsh) = POWERSHELL.search(&Search::here()) else {
+            assert!(std::env::var_os("CI").is_none(), "{}", POWERSHELL.help);
+            eprintln!("skipped: no PowerShell 7 here: {}", POWERSHELL.help);
+            return;
+        };
+        let machine = FakeMachine::new();
+        let store = machine.install("Users/ann/WindowsApps", "python.exe", "");
+        std::fs::write(store.join("python3.exe"), "").unwrap();
+        machine.bring(&PYTHON);
+        let zoes = machine.root.path().join("Zoë O'Brien");
+        std::fs::rename(machine.root.path().join("proofkin"), &zoes).unwrap();
+        machine.install("Program Files/Python313", "python.exe", "");
+        for brought in [false, true] {
+            let search = Search {
+                version: &|_| Some("Python 3.13.1".to_owned()),
+                tools: Some(zoes.join("tools")),
+                ..machine.search(true)
+            };
+            let tools = BuildTools::locate(None, Some(&search));
+            let python = tools.python.as_ref().unwrap();
+            assert_eq!(python.brought, brought);
+            let prompt = std::env::var_os("ComSpec").unwrap();
+            std::fs::copy(prompt, python.folder.join("python.exe")).unwrap();
+            let mut path = tools.first_on_path(&tools.readable(&[]));
+            path.push(store.clone());
+            let script = "foreach ($name in 'python', 'python3') { \
+                          & $name /d /c echo 1,b '&' exit 3; \
+                          \"$name ended: $LASTEXITCODE\" }; \
+                          & $env:ComSpec /d /c 'python3 /d /c exit 4'; \"cmd: $LASTEXITCODE\"";
+            let out = std::process::Command::new(pwsh.folder.join("pwsh.exe"))
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("PATH", std::env::join_paths(path).unwrap())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(said.matches("1,b").count(), 2, "{out:?}");
+            for ended in ["python ended: 3", "python3 ended: 3", "cmd: 4"] {
+                assert!(said.contains(ended), "{ended}: {out:?}");
+            }
+            // The copy takes its place.
+            let _ = std::fs::remove_dir_all(machine.root.path().join("Program Files/Python313"));
+        }
     }
 
     /// Work may need the Node.js the machine has, whatever its version: Proofkin's takes the

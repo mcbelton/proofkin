@@ -558,6 +558,7 @@ impl FakeCli {
             ),
             signed_out: AtomicBool::new(false),
             tools: Default::default(),
+            servers_path: None,
             powershell: None,
             needs_powershell: false,
             _held: Vec::new(),

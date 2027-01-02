@@ -1,8 +1,8 @@
 //! Downloads, checks and unpacks the tools Proofkin brings for a model's shell (#4895), such as
 //! PowerShell 7, for this user only and without administrator rights.
 //!
-//! A tool is a zip archive of its project's own release, fixed in this release of Proofkin with
-//! its SHA-256. It lands in `<tools>/<name>/<version>`, one copy for all profiles:
+//! A tool is a zip or tar.gz archive of its project's own release, fixed in this release of
+//! Proofkin with its SHA-256. It lands in `<tools>/<name>/<version>`, one copy for all profiles:
 //!
 //! - [`bring`] gives a version, held while it is used ([`InUse`]), and gets it when it isn't
 //!   there. The archive is checked whole, in memory, and those same bytes are unpacked into a
@@ -21,12 +21,14 @@
 //!
 //! No folder here is ever a link: what is locked, unpacked and removed would be in another one.
 
+use std::cell::Cell;
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Cursor, ErrorKind, Read};
+use std::io::{self, Cursor, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use flate2::bufread::MultiGzDecoder;
 use reqwest::{StatusCode, Url};
 
 use crate::evidence::sha256_hex;
@@ -44,6 +46,9 @@ const UNPACKED: Limits = Limits {
     entries: 30_000,
     bytes: 1024 * 1024 * 1024,
 };
+/// How much of a tar may come before an entry's content, with its long name and the rest of the
+/// entry before, and after the last entry: the tar reader holds a long name in memory.
+const TAR_HEADERS: u64 = 64 * 1024;
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// How long a download may stand still.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
@@ -69,7 +74,7 @@ pub struct Tool {
     pub version: &'static str,
     /// Where its archive is: an `https://` address.
     pub url: &'static str,
-    /// The archive's name, as errors say it.
+    /// The archive's name, as errors say it: a tar.gz when it ends with `.tar.gz`, else a zip.
     pub archive: &'static str,
     /// The SHA-256 of the whole archive, in hex.
     pub sha256: &'static str,
@@ -292,7 +297,7 @@ async fn bring_with(tool: Tool, tools: &Path, downloads: Downloads) -> Brought<I
         // The lock goes along: when this future is dropped, the unpacking still ends alone.
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            place.install(&tool, &archive)
+            place.install(&tool, &archive, UNPACKED)
         })
         .await
         .map_err(|error| {
@@ -565,7 +570,7 @@ impl Place {
     }
 
     /// Checks `archive` and makes it the tool's version. The caller holds `.lock`.
-    fn install(&self, tool: &Tool, archive: &[u8]) -> Brought<InUse> {
+    fn install(&self, tool: &Tool, archive: &[u8], limits: Limits) -> Brought<InUse> {
         let got = sha256_hex(archive);
         if !got.eq_ignore_ascii_case(tool.sha256) {
             let text = format!(
@@ -579,7 +584,7 @@ impl Place {
         self.remove_leftovers();
         let staged = Staged(self.dir.join(format!("{NEW}{}", uuid::Uuid::new_v4())));
         fs::create_dir(&staged.0).map_err(|error| write_failed(error, &staged.0))?;
-        unpack(archive, tool, &staged.0, UNPACKED)?;
+        unpack(archive, tool, &staged.0, limits)?;
         let dir = self.dir.join(tool.version);
         let failed = |error| write_failed(error, &dir);
         // Its lock first: it says that the version is Proofkin's.
@@ -675,39 +680,37 @@ struct Limits {
     bytes: u64,
 }
 
-/// Unpacks the zip `archive` of `tool` into the empty folder `root`.
+/// What an entry of an archive is: a link or a device is none of the first two.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Folder,
+    Other,
+}
+
+/// Unpacks the `archive` of `tool` into the empty folder `root`.
 fn unpack(archive: &[u8], tool: &Tool, root: &Path, limits: Limits) -> Brought<()> {
     let bad = |what: String| {
         let text = format!("{} can't be unpacked: {what}", tool.archive);
         BringError::new(Reason::BadArchive, text)
     };
-    let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|e| bad(e.to_string()))?;
-    if zip.len() > limits.entries {
-        return Err(bad(format!("it has more than {} entries", limits.entries)));
-    }
     let mut left = limits.bytes;
     let mut files = 0;
-    for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(|e| bad(e.to_string()))?;
-        let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
-        // A file, a folder, or an archive that doesn't say.
-        let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
-        if !matches!(kind, 0 | 0o100000 | 0o040000) {
+    // Unpacks one entry, and returns how many bytes a file had.
+    let mut put = |name: &str, kind: Kind, entry: &mut dyn Read| {
+        if kind == Kind::Other {
             return Err(bad(format!("{name:?} is a link or a special file")));
         }
-        let path = safe_path(&name).ok_or_else(|| {
+        let path = safe_path(name).ok_or_else(|| {
             bad(format!(
                 "{name:?} would leave its folder or isn't a file name"
             ))
         })?;
-        let path = match tool.folder {
-            None => path.as_path(),
-            Some(folder) => match path.strip_prefix(folder) {
-                Ok(inside) => inside,
-                Err(_) => continue,
-            },
+        let inside = match tool.folder {
+            None => Some(path.as_path()),
+            Some(folder) => path.strip_prefix(folder).ok(),
         };
-        let target = root.join(path);
+        let target = root.join(inside.unwrap_or(Path::new("")));
         let failed = |error: io::Error| match error.kind() {
             ErrorKind::InvalidData
             | ErrorKind::InvalidInput
@@ -715,20 +718,44 @@ fn unpack(archive: &[u8], tool: &Tool, root: &Path, limits: Limits) -> Brought<(
             | ErrorKind::AlreadyExists => bad(format!("{name:?}: {error}")),
             _ => write_failed(error, &target),
         };
-        if entry.is_dir() {
+        if kind == Kind::Folder {
             fs::create_dir_all(&target).map_err(failed)?;
-            continue;
+            return Ok(0);
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(failed)?;
+        // What is outside the tool's folder is unpacked to nowhere: a tar has no other way past it.
+        let mut file: Box<dyn Write> = Box::new(io::sink());
+        if inside.is_some() {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(failed)?;
+            }
+            file = Box::new(File::create_new(&target).map_err(failed)?);
+            files += 1;
         }
-        let mut file = File::create_new(&target).map_err(failed)?;
         // One byte more than may be written tells a file over the limit from one at it.
-        let written = io::copy(&mut entry.by_ref().take(left + 1), &mut file).map_err(failed)?;
+        let written = io::copy(&mut entry.take(left + 1), &mut file).map_err(failed)?;
         left = left
             .checked_sub(written)
             .ok_or_else(|| bad(format!("it unpacks to more than {} bytes", limits.bytes)))?;
-        files += 1;
+        Ok(written)
+    };
+    if tool.archive.ends_with(".tar.gz") {
+        untar(archive, limits.entries, bad, &mut put)?;
+    } else {
+        let mut zip = zip::ZipArchive::new(Cursor::new(archive)).map_err(|e| bad(e.to_string()))?;
+        if zip.len() > limits.entries {
+            return Err(bad(format!("it has more than {} entries", limits.entries)));
+        }
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).map_err(|e| bad(e.to_string()))?;
+            let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
+            let kind = match entry.unix_mode().unwrap_or_default() & 0o170000 {
+                // A file, a folder, or an archive that doesn't say.
+                0 | 0o100000 | 0o040000 if entry.is_dir() => Kind::Folder,
+                0 | 0o100000 | 0o040000 => Kind::File,
+                _ => Kind::Other,
+            };
+            put(&name, kind, &mut entry)?;
+        }
     }
     if files == 0 {
         return Err(bad(match tool.folder {
@@ -737,6 +764,78 @@ fn unpack(archive: &[u8], tool: &Tool, root: &Path, limits: Limits) -> Brought<(
         }));
     }
     Ok(())
+}
+
+/// Has `put` unpack each entry of the tar.gz `archive`, which may have `most`.
+fn untar(
+    archive: &[u8],
+    most: usize,
+    bad: impl Fn(String) -> BringError,
+    put: &mut dyn FnMut(&str, Kind, &mut dyn Read) -> Brought<u64>,
+) -> Brought<()> {
+    let (allowed, ended) = (Cell::new(TAR_HEADERS), Cell::new(false));
+    let mut tar = tar::Archive::new(Metered {
+        inner: MultiGzDecoder::new(archive),
+        allowed: &allowed,
+        ended: &ended,
+    });
+    let unread = |error: io::Error| bad(error.to_string());
+    for (index, entry) in tar.entries().map_err(unread)?.enumerate() {
+        let mut entry = entry.map_err(unread)?;
+        if index == most {
+            return Err(bad(format!("it has more than {most} entries")));
+        }
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let kind = entry.header().entry_type();
+        let kind = match (kind.is_file(), kind.is_dir()) {
+            (true, _) if !name.ends_with('/') => Kind::File,
+            // An old tar tells a folder only by its name.
+            (true, _) | (_, true) => Kind::Folder,
+            _ => Kind::Other,
+        };
+        let size = entry.size();
+        // The limit on what is unpacked bounds a file.
+        allowed.set(u64::MAX);
+        if put(&name, kind, &mut entry)? != size && kind == Kind::File {
+            return Err(bad(format!("{name:?} breaks off")));
+        }
+        allowed.set(TAR_HEADERS);
+    }
+    if ended.get() {
+        return Err(bad("it breaks off".to_owned()));
+    }
+    // The checksum of the gzip comes last, and is checked only when read.
+    let mut rest = Vec::new();
+    tar.into_inner().read_to_end(&mut rest).map_err(unread)?;
+    if rest.iter().any(|byte| *byte != 0) {
+        return Err(bad("it goes on after its end".to_owned()));
+    }
+    Ok(())
+}
+
+/// The unpacked stream of a tar.gz, which gives no more than is `allowed`.
+struct Metered<'a, R> {
+    inner: R,
+    allowed: &'a Cell<u64>,
+    /// Whether the last read found the end of the stream.
+    ended: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let allowed = self.allowed.get();
+        if allowed == 0 {
+            let text = "what it has beside its files is too long";
+            return Err(io::Error::new(ErrorKind::InvalidData, text));
+        }
+        let most = buffer
+            .len()
+            .min(usize::try_from(allowed).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buffer[..most])?;
+        self.allowed.set(allowed - read as u64);
+        self.ended.set(read == 0 && most > 0);
+        Ok(read)
+    }
 }
 
 /// The path of the archive entry `name` in the folder it is unpacked to: none for one that
@@ -753,7 +852,6 @@ fn safe_path(name: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::io::Write;
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1271,6 +1369,208 @@ pub(crate) mod tests {
         ] {
             let error = unpacked(&archive, limits).unwrap_err();
             assert!(error.contains(what), "{error}");
+        }
+    }
+
+    /// An entry as a tar holds it, whatever its name: [`tar::Builder`] refuses an unsafe one.
+    fn tar_entry(kind: tar::EntryType, name: &str, link: &str, content: &[u8]) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(0o755);
+        header.set_size(content.len() as u64);
+        let old = header.as_old_mut();
+        old.name[..name.len()].copy_from_slice(name.as_bytes());
+        old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+        header.set_cksum();
+        let mut entry = [header.as_bytes(), content].concat();
+        entry.resize(entry.len().next_multiple_of(512), 0);
+        entry
+    }
+
+    pub(crate) fn tar_file(name: &str, content: &str) -> Vec<u8> {
+        tar_entry(tar::EntryType::Regular, name, "", content.as_bytes())
+    }
+
+    fn gzip(content: &[u8]) -> Vec<u8> {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(content).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    /// A tar.gz of `entries`, with its end.
+    pub(crate) fn tar_gz(entries: &[Vec<u8>]) -> Vec<u8> {
+        gzip(&[entries.concat(), vec![0; 1024]].concat())
+    }
+
+    /// A portable Python, whose tar.gz holds all of it in `python`.
+    fn python(archive: &[u8]) -> Tool {
+        Tool {
+            archive: "python.tar.gz",
+            folder: Some("python"),
+            ..tool("3.14.0", String::new(), archive)
+        }
+    }
+
+    /// Installs `archive` as `tool` in the empty folder `tools`. One that is refused leaves
+    /// nothing there, nor beside it.
+    fn installed(tool: &Tool, archive: &[u8], tools: &Path, limits: Limits) -> Brought<InUse> {
+        let place = Place::new(tool.name, tools);
+        fs::create_dir(&place.dir).unwrap();
+        let installed = place.install(tool, archive, limits);
+        assert_eq!(fs::read_dir(tools).unwrap().count(), 1);
+        if installed.is_err() {
+            assert_eq!(fs::read_dir(&place.dir).unwrap().count(), 0);
+        }
+        installed
+    }
+
+    /// Why the Python in `archive` is refused as one that can't be unpacked.
+    fn refused(archive: &[u8], limits: Limits) -> String {
+        let tools = tempfile::tempdir().unwrap();
+        let error = installed(&python(archive), archive, tools.path(), limits).unwrap_err();
+        assert_eq!(error.reason, Reason::BadArchive, "{error}");
+        error.to_string()
+    }
+
+    #[test]
+    fn a_tar_gz_with_a_portable_python_is_installed_from_its_folder() {
+        // Longer than a tar's header holds.
+        let long = format!("Lib/site-packages/{}/a.py", "long".repeat(30));
+        let named = format!("python/{long}\0");
+        let archive = tar_gz(&[
+            tar_entry(tar::EntryType::Directory, "python/", "", b""),
+            tar_entry(tar::EntryType::Directory, "python/DLLs/", "", b""),
+            tar_file("python/python.exe", "the program"),
+            tar_file("python/LICENSE.txt", "PSF"),
+            tar_file("python/Lib/venv/scripts/nt/venvlauncher.exe", "launcher"),
+            tar_file("python/Lib/empty.py", ""),
+            tar_entry(tar::EntryType::GNULongName, "long", "", named.as_bytes()),
+            tar_file("python/Lib/cut", "long"),
+            tar_file("other/b.txt", "b"),
+        ]);
+        let tools = tempfile::tempdir().unwrap();
+        let held = installed(&python(&archive), &archive, tools.path(), UNPACKED).unwrap();
+        assert_eq!(held.dir(), tools.path().join("t").join("3.14.0"));
+        for (name, content) in [
+            ("python.exe", "the program"),
+            ("LICENSE.txt", "PSF"),
+            ("Lib/venv/scripts/nt/venvlauncher.exe", "launcher"),
+            ("Lib/empty.py", ""),
+            (&long, "long"),
+        ] {
+            assert_eq!(read(held.dir(), name), content, "{name}");
+        }
+        assert!(held.dir().join("DLLs").is_dir());
+        assert_eq!(fs::read_dir(held.dir()).unwrap().count(), 4);
+        assert!(is_there("t", "3.14.0", tools.path()));
+    }
+
+    #[test]
+    fn a_tar_gz_with_the_wrong_checksum_is_not_unpacked() {
+        let archive = tar_gz(&[tar_file("python/python.exe", "the program")]);
+        let tools = tempfile::tempdir().unwrap();
+        let other = python(b"another archive");
+        let error = installed(&other, &archive, tools.path(), UNPACKED).unwrap_err();
+        assert_eq!(error.reason, Reason::WrongChecksum, "{error}");
+    }
+
+    #[test]
+    fn a_tar_gz_entry_that_could_leave_the_folder_is_refused() {
+        let program = tar_file("python/python.exe", "the program");
+        for name in [
+            "../evil",
+            "python/../../evil",
+            "python\\..\\..\\evil",
+            "/evil",
+            "C:\\evil",
+            "python/C:/evil",
+            "python/python.exe:stream",
+            "python/NUL",
+            "python//evil",
+        ] {
+            let error = refused(&tar_gz(&[program.clone(), tar_file(name, "x")]), UNPACKED);
+            assert!(error.contains(&format!("{name:?} would leave")), "{error}");
+        }
+        for (kind, link) in [
+            (tar::EntryType::Symlink, "../../evil"),
+            (tar::EntryType::Link, "../../evil"),
+            (tar::EntryType::Symlink, "python.exe"),
+            (tar::EntryType::Fifo, ""),
+            (tar::EntryType::Char, ""),
+        ] {
+            let linked = tar_entry(kind, "python/link", link, b"");
+            // What would be written through it.
+            let through = tar_file("python/link/evil", "x");
+            let error = refused(&tar_gz(&[program.clone(), linked, through]), UNPACKED);
+            assert!(error.contains("\"python/link\" is a link"), "{error}");
+        }
+        let error = refused(&tar_gz(&[program.clone(), program]), UNPACKED);
+        assert!(error.contains("\"python/python.exe\""), "{error}");
+    }
+
+    #[test]
+    fn a_damaged_tar_gz_is_refused() {
+        let program = tar_file("python/python.exe", "the program");
+        let whole = tar_gz(std::slice::from_ref(&program));
+        let mut wrong_sum = whole.clone();
+        // The gzip ends with its checksum and its length, each of 4 bytes.
+        let sum = wrong_sum.len() - 8;
+        wrong_sum[sum] ^= 1;
+        let mut wrong_header = program.clone();
+        wrong_header[0] = b'P';
+        for (archive, what) in [
+            (Vec::new(), "nothing"),
+            (b"not an archive".to_vec(), "another file"),
+            (zip_of(&[("python/python.exe", "the program")]), "a zip"),
+            (gzip(&[b'x'; 2048]), "a gzip of another file"),
+            (whole[..whole.len() / 2].to_vec(), "half of it"),
+            (whole[..whole.len() - 1].to_vec(), "all but a byte"),
+            (wrong_sum, "a wrong checksum in the gzip"),
+            ([&whole[..], b"more"].concat(), "more after the gzip"),
+            (tar_gz(&[wrong_header]), "a wrong checksum in a header"),
+            (gzip(&program[..515]), "a file cut short"),
+            (gzip(&program), "no end"),
+            (
+                gzip(&[&program[..], &[0; 1024], &program].concat()),
+                "more after the end",
+            ),
+            (tar_gz(&[]), "no files"),
+            (tar_gz(&[tar_file("other/a", "a")]), "none in its folder"),
+        ] {
+            let tools = tempfile::tempdir().unwrap();
+            let done = installed(&python(&archive), &archive, tools.path(), UNPACKED);
+            let error = done.expect_err(what);
+            assert_eq!(error.reason, Reason::BadArchive, "{what}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_tar_gz_over_a_limit_is_refused() {
+        let limits = |entries, bytes| Limits { entries, bytes };
+        // What is left out counts too: it is unpacked to get past it.
+        for second in ["python/b", "other/b"] {
+            let archive = tar_gz(&[tar_file("python/a", "abc"), tar_file(second, "de")]);
+            let tools = tempfile::tempdir().unwrap();
+            installed(&python(&archive), &archive, tools.path(), limits(2, 5)).unwrap();
+            for (limits, what) in [
+                (limits(1, 5), "more than 1 entries"),
+                (limits(2, 4), "more than 4 bytes"),
+            ] {
+                let error = refused(&archive, limits);
+                assert!(error.contains(what), "{error}");
+            }
+        }
+        // A long name, and what follows the end, are held in memory.
+        let long = vec![b'a'; TAR_HEADERS as usize + 1];
+        let long = tar_entry(tar::EntryType::GNULongName, "long", "", &long);
+        let file = tar_file("python/a", "abc");
+        let padding = vec![0; TAR_HEADERS as usize + 512];
+        for archive in [
+            tar_gz(&[file.clone(), long, file.clone()]),
+            tar_gz(&[file, padding]),
+        ] {
+            let error = refused(&archive, UNPACKED);
+            assert!(error.contains("is too long"), "{error}");
         }
     }
 }

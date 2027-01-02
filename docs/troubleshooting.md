@@ -624,13 +624,13 @@ proofkin doctor
 ```
 
 It asks each tool for its version **in the model's sandbox**, which takes up to a minute or so:
-PowerShell 7 (Windows), Node.js, Git, Rust, and on Windows MSVC and the Windows SDK. Each gets
+Node.js, Git, Rust, and on Windows PowerShell 7, Python, MSVC and the Windows SDK. Each gets
 one line, and a `MISS` ends with the command or the sentence that helps:
 
 | The line says | What it means | What helps |
 | --- | --- | --- |
 | `5.1.… is too old: it needs 7.4.0 or later` | The machine has no PowerShell 7 that will do, so its shell is Windows PowerShell. One from the Microsoft Store or installed for one user doesn't count: the sandbox can't start it, though it runs in your terminal. It needn't be removed. | `proofkin setup`, which downloads one, or the line's command, which installs one for all users. |
-| `not found` | No such program is on the shell's `PATH`. | For Node.js, `proofkin setup` downloads one. Proofkin doesn't bring Git or the Rust tools: install them as the line says. |
+| `not found` | No such program is on the shell's `PATH`. A Python installed for one user only [never counts](install.md#python), so it says this of one too. | For Node.js and Python, `proofkin setup` downloads one. Proofkin doesn't bring Git or the Rust tools: install them as the line says. |
 | `it can't be started in the sandbox` | The machine has the tool, but where the sandbox can't run it: an install for one user, say. | Install it for all users. |
 | `16.20.2 is too old: it needs 18.0.0 or later` | The first one on `PATH` is too old. | Update it. |
 | `it didn't answer in 60 seconds and was stopped` | It hangs in the sandbox. | Try again when the machine is less busy, then install it again. |
@@ -645,7 +645,7 @@ one line, and a `MISS` ends with the command or the sentence that helps:
 For Rust, the MSVC tools and the Windows SDK, see also
 [a worker that can't build](#a-worker-that-cant-build).
 
-**Proofkin couldn't bring PowerShell 7 or Node.js.** The worker's line on **Peers** then also
+**Proofkin couldn't bring PowerShell 7, Node.js or Python.** The worker's line on **Peers** then also
 says why, and so do `proofkin setup` and the agent, in its terminal. The agent tries again while it
 runs when the reason may pass (no network, a broken, refused or blocked download, a busy folder):
 after 5 minutes, then ever later, up to an hour. When the disk is full or the folder can't be

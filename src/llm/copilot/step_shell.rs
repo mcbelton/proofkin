@@ -133,6 +133,7 @@ impl StepShell {
                 access,
                 home_secret_paths(),
                 &RustToolchain::from_env(),
+                tools,
             )?,
             mcp: Default::default(),
             temp: shell_temp(access, false, work),
