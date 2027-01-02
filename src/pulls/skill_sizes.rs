@@ -60,6 +60,21 @@ impl SkillSizes {
         }
     }
 
+    /// [`Self::look`] at `head` when its host doesn't report the commit of its `base`, as Azure
+    /// DevOps doesn't while policies or conflicts hold the pull request. What was said of another
+    /// head gives way to that the size isn't known. Otherwise it says nothing: each push waits
+    /// for policies, and it is measured once they pass.
+    pub(crate) fn base_unread(&mut self, head: &str, base: Option<&str>) {
+        if self.note.is_none() || self.measured.as_ref().is_some_and(|(at, _)| at == head) {
+            return;
+        }
+        self.measured = None;
+        self.note = Some(unmeasured(
+            base.unwrap_or("its base"),
+            "its host doesn't report the base's commit until the pull request can merge",
+        ));
+    }
+
     /// [`Self::look`] for `branch` at `head` into `base`, which the boss watches without its
     /// folder's agent: in the boss's own clone of repository `slug` on `host`. Without one, it
     /// says nothing. When `base` is why it couldn't be read, what was measured at `head` stays,

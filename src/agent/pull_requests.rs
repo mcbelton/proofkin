@@ -1969,8 +1969,10 @@ impl Inner {
                     base_commit,
                 };
                 Box::pin(skill_sizes.look(pulls, &share.name, &share.path, &ends)).await;
-                *asks.skill_sizes.lock().unwrap() = skill_sizes.note.as_deref().map(Into::into);
+            } else {
+                skill_sizes.base_unread(&tip.commit, now.base.as_deref());
             }
+            *asks.skill_sizes.lock().unwrap() = skill_sizes.note.as_deref().map(Into::into);
 
             // Read the submitted review first, then its threads. A review without any
             // comments also counts as finished; a review of the old head doesn't.

@@ -1171,7 +1171,7 @@ pub(super) async fn tend_scoped(
             && merge::has_pushed(github, repo, pull.number, &shrinking.commit).await?
         {
             // The reply to that push was lost: the lessons it dropped aren't rejected.
-            said.extend(merge::shrunk(profile, repo, by, &pull, shrinking, now).await?);
+            said.extend(merge::shrunk(profile, repo, by, &pull, shrinking, now)?);
             pull = as_followed()?;
         }
         super::repair::closed(&pull, workers);
@@ -2926,12 +2926,23 @@ pub(super) mod tests {
     /// A lessons pull request, #31, whose one lesson no longer fits, as its base grew by `grown`
     /// bytes from 60,000, and the model that can compact the skill.
     async fn outgrown(grown: usize) -> (Gathering, FakeGithub, Scripted, Lesson) {
+        let lesson = waiting(20, LOCK, 0);
+        let lessons = std::slice::from_ref(&lesson);
+        let (g, github, model) = outgrown_with(grown, lessons, None).await;
+        (g, github, model, lesson)
+    }
+
+    /// [`outgrown`] with these `lessons`, whose base got the line of `on_base` too.
+    async fn outgrown_with(
+        grown: usize,
+        lessons: &[Lesson],
+        on_base: Option<&Lesson>,
+    ) -> (Gathering, FakeGithub, Scripted) {
         let mut g = gathering().await;
         let (github, rewrite) = full_skill(&mut g, 60_000, 50_000).await;
-        let lesson = waiting(20, LOCK, 0);
         // As after a compaction, which a small queue needn't wait for.
         Store::update(&g.profile.dir, &g.repo, |store| {
-            store.lessons = vec![lesson.clone()];
+            store.lessons = lessons.to_vec();
             store.compaction.flush_after = Some(g.merged.clone());
         })
         .unwrap();
@@ -2944,8 +2955,13 @@ pub(super) mod tests {
         let more = format!("Use `src/lib.rs`.{}", "x".repeat(grown));
         let text = text.replacen("Use `src/lib.rs`.", &more, 1);
         assert_eq!(lf_bytes(text.as_bytes()), 60_000 + grown as u64);
+        let first = "- Use cents for totals.";
+        let text = match on_base {
+            Some(lesson) => text.replacen(first, &format!("{}\r\n{first}", line_of(lesson)), 1),
+            None => text,
+        };
         github.moved(&merge_skill(&g, text.strip_suffix('\n').unwrap()).await);
-        (g, github, model, lesson)
+        (g, github, model)
     }
 
     /// The comments on #31 and its closes.
@@ -2981,6 +2997,24 @@ pub(super) mod tests {
             assert!(model.asked().is_empty());
             assert_eq!(closing_calls(&github), (2, 1));
             made_way_for_a_compaction(&g, &github, &model, &lesson).await;
+        }
+    }
+
+    /// Issue #5014: a lesson the base has already is in the skill: closing the pull request
+    /// neither puts it back in the queue nor rejects it.
+    #[tokio::test]
+    async fn a_lesson_the_base_has_doesnt_wait_again_once_its_pull_request_makes_way() {
+        let (there, other) = (waiting(20, LOCK, 0), waiting(21, CLIPPY, 0));
+        for back in [&[][..], std::slice::from_ref(&other)] {
+            let lessons = [std::slice::from_ref(&there), back].concat();
+            let (g, github, model) = outgrown_with(5_600, &lessons, Some(&there)).await;
+            let open = super::super::open_pull(&g.profile, &g.repo).unwrap();
+            assert_eq!(open.unwrap().lessons, lessons);
+            compact(&g, &github, &model).await.unwrap();
+            assert_eq!(closing_calls(&github), (2, 1));
+            let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+            assert!(store.pull.is_none() && store.rejected.is_empty());
+            assert_eq!(store.lessons, back);
         }
     }
 

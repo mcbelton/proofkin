@@ -350,6 +350,10 @@ pub struct Shrinking {
     pub lessons: Vec<String>,
     /// The merged skill's bytes with them.
     pub bytes: u64,
+    /// The pull request's [`LessonsPull::size_warning`] at that commit, which the clone may lack
+    /// once its branch is gone.
+    #[serde(default)]
+    pub size_warning: String,
 }
 
 /// What the boss did about a skill that merging a lessons pull request would make too large
@@ -372,6 +376,9 @@ pub struct Oversize {
 pub struct Closing {
     /// The ids of the lessons that go back to the queue once it closed.
     pub lessons: Vec<String>,
+    /// The ids of those its base has already: they neither go back nor are rejected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_base: Vec<String>,
     /// GitHub confirmed the comment that says why. The boss asks for the close only after that:
     /// until then, a closed pull request was closed by someone else.
     #[serde(default)]
@@ -668,8 +675,9 @@ pub(super) async fn follow(
 
 /// Follows up lessons pull request `number`, which GitHub says closed once the boss asked it to
 /// because none of its lessons fits (#5014): they go back to the front of the queue, rather than
-/// be rejected, and wait for a compaction of the skill, whose base says `text`. What happened,
-/// in words; None when another look followed it first.
+/// be rejected, and wait for a compaction of the skill, whose base says `text`. Those the base
+/// has already are in the skill, so they are only forgotten. What happened, in words; None when
+/// another look followed it first.
 pub(super) fn made_way(
     profile: &Profile,
     repo: &Repo,
@@ -682,9 +690,11 @@ pub(super) fn made_way(
     let closed = Store::update(&profile.dir, repo, |store| {
         let open = store.pull.as_ref().filter(|open| open.number == number)?;
         let over = open.following.oversize.as_ref()?;
-        let ids = &over.closing.as_ref()?.lessons;
-        let (back, removed): (Vec<Lesson>, Vec<Lesson>) =
-            (open.lessons.iter().cloned()).partition(|lesson| ids.contains(&lesson.id));
+        let closing = over.closing.as_ref()?;
+        let (back, removed): (Vec<Lesson>, Vec<Lesson>) = (open.lessons.iter())
+            .filter(|lesson| !closing.on_base.contains(&lesson.id))
+            .cloned()
+            .partition(|lesson| closing.lessons.contains(&lesson.id));
         let (url, bytes) = (open.url.clone(), over.bytes);
         store.pull = None;
         store.lessons.splice(0..0, back.iter().cloned());
@@ -702,6 +712,15 @@ pub(super) fn made_way(
         return Ok(None);
     };
     let reason = over_limit(bytes, repo);
+    let none_fits = none_fits(back.is_empty());
+    if back.is_empty() {
+        let what = format!("development lessons pull request {url} closed: {reason}, {none_fits}");
+        audit(profile, repo, by, "", what);
+        return Ok(Some(format!(
+            "Closed lessons pull request {url} of {}: {reason}, and {none_fits}{note}",
+            repo.slug
+        )));
+    }
     let lines: Vec<String> = back.iter().map(line_of).collect();
     let ids: Vec<&str> = back.iter().map(|lesson| lesson.id.as_str()).collect();
     audit(
@@ -716,29 +735,49 @@ pub(super) fn made_way(
         ),
     );
     Ok(Some(format!(
-        "Closed lessons pull request {url} of {}: {reason}, and none of its lessons fits. They \
-         wait for a compaction to make room{note}",
+        "Closed lessons pull request {url} of {}: {reason}, and {none_fits}. They wait for a \
+         compaction to make room{note}",
         repo.slug
     )))
 }
 
-/// Whether `commit` is one of lessons pull request `number`'s commits, as GitHub lists them, also
-/// once it merged or closed and its branch is gone.
+/// Why closing a lessons pull request makes way for a compaction: `all_there` when its base has
+/// all of its lessons.
+fn none_fits(all_there: bool) -> &'static str {
+    if all_there {
+        "its base has each of its lessons already"
+    } else {
+        "none of its lessons fits"
+    }
+}
+
+/// Whether lessons pull request `number`'s head has `commit`, as GitHub compares them, also once
+/// it merged or closed and its branch is gone. GitHub's list of its commits stops at 250.
 pub(super) async fn has_pushed(
     github: &dyn Github,
     repo: &Repo,
     number: u64,
     commit: &str,
 ) -> Result<bool> {
-    let path = format!("repos/{}/pulls/{number}/commits?", repo.slug);
-    let commits = super::proven::rows(github, &path, None).await?;
-    Ok(commits.iter().any(|listed| listed["sha"] == commit))
+    let pull = github
+        .read(&format!("repos/{}/pulls/{number}", repo.slug))
+        .await?;
+    let head = pull["head"]["sha"]
+        .as_str()
+        .with_context(|| format!("GitHub didn't give the head of #{number}"))?;
+    let endpoint = format!("repos/{}/compare/{commit}...{head}?per_page=1", repo.slug);
+    match github.read(&endpoint).await {
+        Ok(compared) => Ok(compared["merge_base_commit"]["sha"] == commit),
+        // A commit that never reached GitHub.
+        Err(error) if format!("{error:#}").contains("(HTTP 404)") => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Records that the commit of `shrinking` is on lessons pull request `pull`'s branch (#5014): the
 /// lessons it drops go back to the front of the queue, as none of them is rejected. What
 /// happened, in words; None when another look recorded it first.
-pub(super) async fn shrunk(
+pub(super) fn shrunk(
     profile: &Profile,
     repo: &Repo,
     by: &By,
@@ -746,7 +785,6 @@ pub(super) async fn shrunk(
     shrinking: &Shrinking,
     now: u64,
 ) -> Result<Option<String>> {
-    let content = file_at(&repo.path, &shrinking.commit, &pull.file).await?;
     let waits = |n| plural(n, "newest lesson", "newest lessons");
     let mut note = String::new();
     let back = Store::update(&profile.dir, repo, |store| {
@@ -759,7 +797,7 @@ pub(super) async fn shrunk(
             .partition(|lesson| shrinking.lessons.contains(&lesson.id));
         open.lessons = kept;
         open.commit = shrinking.commit.clone();
-        open.size_warning = size_warning(&content, &content);
+        open.size_warning = shrinking.size_warning.clone();
         following.head = None;
         following.ready = None;
         following.asking = None;
@@ -1417,14 +1455,15 @@ impl Follow<'_> {
         {
             return Ok(None);
         }
-        let said = shrunk(self.profile, repo, self.by, pull, shrinking, self.now).await?;
+        let said = shrunk(self.profile, repo, self.by, pull, shrinking, self.now)?;
         Ok(Some(said.map_or_else(Followed::default, Followed::said)))
     }
 
     /// Drops the newest of its lessons, whose `lines` are all it adds at `head`, until the skill,
     /// `bytes` once merged into `base`, fits as Git merges it. They go back to the front of the
     /// queue, as none of them is rejected. A line that `base` has too stays: the merge would keep
-    /// it. When no other fits, closes it (see [`Self::make_way`]).
+    /// it. When it doesn't fit without the others either, or there is no line to keep, closes it
+    /// (see [`Self::make_way`]).
     async fn shrink(
         &self,
         base: &str,
@@ -1436,14 +1475,15 @@ impl Follow<'_> {
         let reason = over_limit(bytes, repo);
         let on_base = file_at(&repo.path, base, &pull.file).await?;
         let (_, there) = split(&on_base);
-        let mut newest: Vec<(usize, &str)> = lines
+        let (kept, mut newest): (Vec<_>, Vec<_>) = lines
             .iter()
             .map(|(lesson, line)| (*lesson, line.as_str()))
-            .filter(|(_, line)| !there.contains(line))
-            .collect();
+            .partition(|(_, line)| there.contains(line));
         newest.sort_unstable_by_key(|(lesson, _)| Reverse(*lesson));
         let after = file_at(&repo.path, head, &pull.file).await?;
-        for n in 1..newest.len() {
+        // Without a line to keep, dropping them all would leave it empty.
+        let most = newest.len().saturating_sub(usize::from(kept.is_empty()));
+        for n in 1..=most {
             let gone = &newest[..n];
             let dropped: Vec<&str> = gone.iter().map(|(_, line)| *line).collect();
             let content = without(&after, &dropped);
@@ -1463,6 +1503,7 @@ impl Follow<'_> {
                     .map(|(lesson, _)| pull.lessons[*lesson].id.clone())
                     .collect(),
                 bytes,
+                size_warning: size_warning(&content, &content),
             };
             // Saved first: the push may land though its reply is lost.
             let saved = self.following(|following| {
@@ -1475,50 +1516,58 @@ impl Follow<'_> {
                 .push_on(repo, &pull.branch, head, &shrinking.commit)
                 .await
                 .with_context(|| format!("pushing on {}", pull.branch))?;
-            let said = shrunk(self.profile, repo, self.by, pull, &shrinking, self.now).await?;
+            let said = shrunk(self.profile, repo, self.by, pull, &shrinking, self.now)?;
             return Ok(said.map_or_else(Followed::default, Followed::said));
         }
-        let ids: Vec<&str> = lines
-            .iter()
-            .map(|(lesson, _)| pull.lessons[*lesson].id.as_str())
-            .collect();
-        self.make_way(base, head, &ids, &reason).await
+        let id = |(lesson, _): &(usize, &str)| pull.lessons[*lesson].id.clone();
+        let closing = Closing {
+            lessons: newest.iter().rev().map(id).collect(),
+            on_base: kept.iter().map(id).collect(),
+            said: false,
+        };
+        self.make_way(base, head, closing, &reason).await
     }
 
     /// Closes it at `head`, as none of its lessons fits in the skill `base` has, because of
-    /// `reason`, so that a compaction can make room. Its lessons `ids` go back to the queue
-    /// only once GitHub says it closed: until then each look tries again. When no compaction can
-    /// make room there, it is left to its owner.
+    /// `reason`, so that a compaction can make room. The lessons of `closing` go back to the
+    /// queue only once GitHub says it closed: until then each look tries again. When no
+    /// compaction can make room there, it is left to its owner.
     async fn make_way(
         &self,
         base: &str,
         head: &str,
-        ids: &[&str],
+        closing: Closing,
         reason: &str,
     ) -> Result<Followed> {
         let (github, repo, pull) = (self.github, self.repo, self.pull);
         let text = file_at(&repo.path, base, &pull.file).await?;
         let compaction = Store::read(&self.profile.dir, repo)?.compaction;
+        let all_there = closing.lessons.is_empty();
+        let none_fits = none_fits(all_there);
         if !compaction.can_compact(&text) {
             self.oversize(|over| over.closing = None)?;
-            let reason =
-                format!("{reason}, none of its lessons fits, and a compaction can't make room");
+            let reason = format!("{reason}, {none_fits}, and a compaction can't make room");
             return self.leave(head, &reason).await;
         }
         // Saved first: GitHub may close it though its reply is lost (see [`made_way`]).
         let said = self.following(|following| {
             let over = following.oversize.as_mut()?;
-            let closing = over.closing.get_or_insert_default();
-            closing.lessons = ids.iter().map(|id| (*id).to_owned()).collect();
-            Some(closing.said)
+            let said = over.closing.as_ref().is_some_and(|before| before.said);
+            over.closing = Some(Closing { said, ..closing });
+            Some(said)
         })?;
         let Some(said) = said.flatten() else {
             return Ok(Followed::default());
         };
         if !said {
+            let wait = if all_there {
+                ""
+            } else {
+                ": they wait for a compaction to make room"
+            };
             let comment = format!(
-                "The boss closes this: {reason}, and none of its lessons fits. Closing it \
-                 rejects none of them: they wait for a compaction to make room."
+                "The boss closes this: {reason}, and {none_fits}. Closing it rejects none of \
+                 them{wait}."
             );
             github.comment(repo, pull, &comment).await?;
             self.oversize(|over| {
@@ -1530,8 +1579,8 @@ impl Follow<'_> {
         if let Err(error) = github.close(repo, pull, "").await {
             let error = line(&format!("{error:#}"));
             let why = format!(
-                "{reason}, and none of its lessons fits. The boss couldn't close it, and tries \
-                 again at each look: {error}"
+                "{reason}, and {none_fits}. The boss couldn't close it, and tries again at each \
+                 look: {error}"
             );
             let told = self.following(|following| {
                 following.waiting = Some(why.clone());
@@ -3881,6 +3930,109 @@ mod tests {
             assert_eq!(store.lessons, [all.remove(dropped)]);
             assert_eq!(store.pull.unwrap().lessons, all);
             assert!(store.rejected.is_empty());
+        }
+    }
+
+    /// Issue #5014: a lesson the base has keeps the pull request open when the skill fits only
+    /// without all of the others.
+    #[tokio::test]
+    async fn all_lessons_the_base_lacks_are_dropped_when_the_skill_fits_only_without_them() {
+        let g = gathering().await;
+        let now = crate::runs::unix_now();
+        let (github, _, text) = nearly_full(&g, now).await;
+        let all = open_pull(&g).unwrap().lessons;
+        let others: usize = all[1..].iter().map(|l| line_of(l).len() + 1).sum();
+        let section = format!("{SECTION}\n\n{}\n\n## Rules\n\n", line_of(&all[0]));
+        // To the byte: 65,333 + 203 is the limit.
+        let grown = text(203 + others - section.len());
+        let grown = grown.replacen("---\nx", &format!("---\n{section}x"), 1);
+        let base = commit_on_main(&g, &grown).await;
+        github.moved(&base);
+
+        tend(&g, &github, MergeMode::Auto, now).await;
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let open = store.pull.unwrap();
+        assert_eq!(open.lessons, all[..1]);
+        assert_eq!(store.lessons, all[1..]);
+        assert!(store.rejected.is_empty());
+        let head = github.branch(&open.branch).unwrap();
+        let size = merged_skill_bytes(&g.repo.path, &base, &head, SKILL).await;
+        assert_eq!(size.unwrap(), Some(MAX_SKILL_BYTES));
+        assert!(!github.calls().iter().any(|call| call.starts_with("closed")));
+    }
+
+    /// Issue #5014: GitHub lists at most 250 of a pull request's commits, so the commit that
+    /// dropped lessons may not be among them.
+    #[tokio::test]
+    async fn lessons_dropped_by_a_lost_push_github_no_longer_lists_arent_rejected() {
+        let g = gathering().await;
+        let now = crate::runs::unix_now();
+        let (github, branch, text) = nearly_full(&g, now).await;
+        let all = open_pull(&g).unwrap().lessons;
+        github.moved(&commit_on_main(&g, &text(441)).await);
+        *github.lose_push_reply.lock().unwrap() = true;
+        let boss = boss();
+        let look = tend_as(&*github, &g.profile, &g.repo, &boss, MergeMode::Auto, now);
+        assert!(look.await.is_err());
+        let dropping = github.branch(&branch).unwrap();
+
+        let mut ids: Vec<String> = (1..=600).map(|n| format!("{n:040x}")).collect();
+        ids.insert(300, dropping.clone());
+        let parents: Vec<Vec<&str>> = (0..ids.len())
+            .map(|at| {
+                ids[at.saturating_sub(1)..at]
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            })
+            .collect();
+        let commits: Vec<(&str, &[&str])> = (ids.iter().map(String::as_str))
+            .zip(parents.iter().map(Vec::as_slice))
+            .collect();
+        github.commits(31, &commits);
+        let path = "repos/acme/app/pulls/31/commits?";
+        let listed = super::super::proven::rows(&*github, path, None);
+        let listed = listed.await.unwrap();
+        assert!(listed.len() == 250 && listed.iter().all(|c| c["sha"] != dropping.as_str()));
+
+        github.set(31, "CLOSED", "");
+        tend(&g, &github, MergeMode::Auto, now).await;
+        let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+        let rejected: Vec<Lesson> = store.rejected.into_iter().map(|r| r.lesson).collect();
+        assert!(store.pull.is_none() && !store.lessons.is_empty());
+        assert_eq!([rejected, store.lessons].concat(), all);
+    }
+
+    /// Issue #5014: once its branch is gone, the clone may no longer have the commit that dropped
+    /// lessons, or be another one.
+    #[tokio::test]
+    async fn lessons_dropped_by_a_lost_push_the_clone_no_longer_has_go_back_to_the_queue() {
+        for state in ["MERGED", "CLOSED"] {
+            let g = gathering().await;
+            let now = crate::runs::unix_now();
+            let (github, branch, text) = nearly_full(&g, now).await;
+            let all = open_pull(&g).unwrap().lessons;
+            github.moved(&commit_on_main(&g, &text(441)).await);
+            *github.lose_push_reply.lock().unwrap() = true;
+            let boss = boss();
+            let look = tend_as(&*github, &g.profile, &g.repo, &boss, MergeMode::Auto, now);
+            assert!(look.await.is_err());
+
+            let gone = "ab".repeat(20);
+            Store::update(&g.profile.dir, &g.repo, |store| {
+                let following = &mut store.pull.as_mut().unwrap().following;
+                following.shrinking.as_mut().unwrap().commit = gone.clone();
+            })
+            .unwrap();
+            assert!(!has_commit(&g.repo.path, &gone).await);
+            github.commits(31, &[(&gone, &[])]);
+            github.set(31, state, &github.branch(&branch).unwrap());
+            let said = tend(&g, &github, MergeMode::Auto, now).await;
+            assert!(said[0].contains("back in the queue"), "{state}: {said:?}");
+            let store = Store::read(&g.profile.dir, &g.repo).unwrap();
+            let kept = all.len() - store.lessons.len();
+            assert!(store.pull.is_none() && (1..5).contains(&kept), "{state}");
+            assert_eq!(store.lessons, all[kept..], "{state}");
         }
     }
 

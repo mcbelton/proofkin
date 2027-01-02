@@ -2813,12 +2813,31 @@ pub(crate) mod tests {
             if let Some(part) = *self.refuses_reads.lock().unwrap() {
                 anyhow::ensure!(!endpoint.contains(part), "GET {endpoint}: Bad gateway");
             }
-            let (path, query) = endpoint.split_once('?').unwrap();
+            let (path, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
             let asked = |name: &str| {
                 let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
                 pairs.find(|(key, _)| *key == name).map(|(_, value)| value)
             };
             let parts: Vec<&str> = path.split('/').collect();
+            if let ["repos", "acme", "app", "pulls", number] = parts.as_slice() {
+                let commits = self.commits.lock().unwrap();
+                let commits = commits.get(&number.parse().unwrap());
+                let head = commits.and_then(|commits| commits.last());
+                return Ok(json!({ "head": { "sha": head.map(|head| &head["sha"]) } }));
+            }
+            if let ["repos", "acme", "app", "compare", ends] = parts.as_slice() {
+                let (from, to) = ends.split_once("...").unwrap();
+                let commits = self.commits.lock().unwrap();
+                let find = |id: &Value| commits.values().flatten().find(|c| c["sha"] == *id);
+                anyhow::ensure!(find(&json!(from)).is_some(), "gh: Not Found (HTTP 404)");
+                // Each of a fake's commits has one parent at most.
+                let mut at = find(&json!(to));
+                while let Some(commit) = at.filter(|commit| commit["sha"] != from) {
+                    at = find(&commit["parents"][0]["sha"]);
+                }
+                let base = at.map(|commit| &commit["sha"]);
+                return Ok(json!({ "merge_base_commit": { "sha": base } }));
+            }
             let ["repos", "acme", "app", of, id, list] = parts.as_slice() else {
                 anyhow::bail!("GET {endpoint}: Not Found");
             };
@@ -2833,6 +2852,10 @@ pub(crate) mod tests {
             };
             let mut rows = rows.unwrap_or_default();
             rows.reverse();
+            if *of == "pulls" {
+                // However many pages are asked for.
+                rows.truncate(250);
+            }
             if *list == "check-runs" && asked("filter") != Some("all") {
                 let mut seen = BTreeSet::new();
                 rows.retain(|run| {

@@ -3080,6 +3080,52 @@ async fn on_azure_repos_the_boss_follows_and_merges_a_pull_request_whose_agent_i
     worker.shutdown().await;
 }
 
+/// Issue #5014: Azure DevOps gives a pull request's base only once its policies pass. While they
+/// hold a new head, its card says that the merged skill size isn't known, not the last head's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_azure_repos_a_new_head_waiting_for_policies_drops_the_last_heads_skill_size() {
+    let _az = FAKE_AZ.lock().await;
+    let (_, said, _) = followed_with(&["CI".to_owned()], REPORT, async |world| {
+        let skill = ".proofkin/skills/review.md";
+        let file = world.clone.join(skill);
+        let push = || {
+            let to = format!("HEAD:refs/heads/{BRANCH}");
+            git(&world.clone, &["push", "-q", "origin", &to]);
+        };
+        git(&world.clone, &["checkout", "-q", "--detach", &world.signed]);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "x".repeat(65_600)).unwrap();
+        git(&world.clone, &["add", "-f", "--", skill]);
+        git(&world.clone, &["commit", "-qm", "Add a skill"]);
+        described(world, NO_RESULT, |state| {
+            push();
+            pass(state);
+        })
+        .await;
+        looked(world).await;
+        git(&world.clone, &["rm", "-q", "--", skill]);
+        git(&world.clone, &["commit", "-qm", "Drop the skill"]);
+        let hold = |state: &mut Value| {
+            push();
+            state["policies"][0]["status"] = json!("running");
+        };
+        world.change_once(|_| true, hold).await;
+        looked(world).await;
+        world.change_once(|_| true, pass).await;
+        looked(world).await;
+        world.change_once(|_| true, complete).await;
+    })
+    .await;
+    let size = "review.md would be 65,600 bytes once merged into main";
+    let unknown = said
+        .iter()
+        .position(|text| text.contains("once merged into main, isn't known: "))
+        .unwrap_or_else(|| panic!("{said:#?}"));
+    let (before, after) = said.split_at(unknown);
+    assert!(before.iter().any(|text| text.contains(size)), "{said:#?}");
+    assert!(!after.iter().any(|text| text.contains(size)), "{said:#?}");
+}
+
 /// Issue #5014: the boss, watching a pull request on Azure Repos alone, says a repository skill
 /// its merge makes too large. Once the pull request is at another head, whose base Azure DevOps
 /// fails to give, its card no longer says that size, but that the size isn't known.

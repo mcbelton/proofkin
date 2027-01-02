@@ -221,7 +221,9 @@ of it:
   skill .proofkin/skills/review.md would be 65,774 bytes once merged into main, over the 65,536
   byte limit: steps would leave it out*. It only warns: shorten the skill, or merge it anyway.
   When the size can't be measured, as while the pull request conflicts with its base, or has a
-  new head whose base can't be read, the card says so. The boss measures it too when it watches
+  new head whose base can't be read, the card says so. Azure DevOps gives the base only once a
+  pull request's policies pass: until then, a new head's card says that the size isn't known
+  instead of the last head's size. The boss measures it too when it watches
   the pull request without its peer, also while its checks run or fail, unless it has no linked
   clone of the repository. A peer on an older release doesn't warn. For a lessons pull request,
   see [below](#the-boss-merges-lessons).
@@ -672,7 +674,7 @@ merged size and the limit, and fails the head's `proofkin` status. One retargete
 branch isn't measured. Unless merging is `off` or you hold it, the boss then puts the newest
 lessons back in the queue until the rest fit once merged, keeping any the branch has too. When
 none fits, as when the branch's skill is over the limit already, it closes the pull request,
-rejecting no lesson, and they wait for a
+rejecting no lesson, and those the branch doesn't have wait for a
 [compaction](#the-boss-offers-a-compaction-of-the-development-skill). If GitHub doesn't close
 it, the boss keeps it as its open pull request and tries again at each look. A compaction, a
 pull request with other changes than its lessons, or one for which no compaction can make room,
