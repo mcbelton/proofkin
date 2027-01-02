@@ -8915,12 +8915,40 @@ mod tests {
         );
     }
 
+    /// Awaits `check`, which times out after `timeout`, moving the clock on to its deadline only
+    /// once [`HANG`] runs in `dir`: never during the build, which the next build can fail after
+    /// when it is ended midway.
+    async fn time_out_once_hung<T>(
+        check: impl Future<Output = T>,
+        dir: &Path,
+        timeout: Duration,
+    ) -> T {
+        let started = dir.join("started");
+        tokio::pin!(check);
+        tokio::select! {
+            _ = &mut check => panic!("the check ended before the test hung"),
+            () = async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {
+                tokio::time::pause();
+                tokio::time::advance(timeout).await;
+                tokio::time::resume();
+                check.await
+            }
+        }
+    }
+
     /// Issue #3365: a review round's merge of its base right before its push leaves a check
     /// changed that times out on this worker to the pull request's CI that runs the folder's
     /// tests, as the round's own checks do, and says so; the merge of a CI fix or an update
     /// round stops its try on it, as before.
     #[tokio::test]
     async fn a_review_rounds_merge_before_its_push_leaves_a_changed_timeout_to_ci() {
+        if check_slots::private_home().await.is_none() {
+            return;
+        }
         let repo = crate::worktree::tests::repo().await;
         // The base has a crate with three tests, so that the one test the merge adds is too
         // few to leave to the pull request's CI without running it.
@@ -8928,7 +8956,7 @@ mod tests {
         let manifest = "[package]\nname = \"merge_timeout\"\nversion = \"0.1.0\"\n\
                         edition = \"2021\"\n\n[workspace]\n";
         std::fs::write(dir.join("Cargo.toml"), manifest).unwrap();
-        std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "/target\nCargo.lock\n/started\n").unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("tests")).unwrap();
         std::fs::write(dir.join("src/lib.rs"), "pub fn one() -> u32 {\n    1\n}\n").unwrap();
@@ -8957,53 +8985,51 @@ mod tests {
             .unwrap();
         assert!(ci_runs_tests(&share, &wt.path, &[]));
         // The merge adds a test that hangs.
-        let lib = "pub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    \
-                   fn added() {\n        \
-                   std::thread::sleep(std::time::Duration::from_secs(600));\n    }\n}\n";
+        let lib = format!(
+            "pub fn one() -> u32 {{\n    1\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    \
+             fn added() {{\n        {HANG}\n    }}\n}}\n"
+        );
         std::fs::write(wt.path.join("src/lib.rs"), lib).unwrap();
         let id = SecretKey::generate().public();
-        let short = Duration::from_secs(5);
+        let timeout = Duration::from_secs(60);
         let note = "`changed` timed out on this worker; CI decides.";
 
         let mut retry = RetryRound::default();
-        let left = agent
-            .inner
-            .check_clean_merge(
-                &id,
-                7,
-                Access::Full,
-                &share,
-                &wt,
-                &signed,
-                &head,
-                None,
-                &mut retry,
-                short,
-                MergeTimeout::LeaveToCi,
-            )
-            .await
-            .unwrap();
+        let check = agent.inner.check_clean_merge(
+            &id,
+            7,
+            Access::Full,
+            &share,
+            &wt,
+            &signed,
+            &head,
+            None,
+            &mut retry,
+            timeout,
+            MergeTimeout::LeaveToCi,
+        );
+        let left = time_out_once_hung(check, &wt.path, timeout).await.unwrap();
         assert!(left.unverified.is_none());
         assert_eq!(timed_out_note(&left.timed_out).as_deref(), Some(note));
         let ran = left.ran.unwrap_or_default();
         assert!(ran.ends_with(note), "{ran}");
 
+        std::fs::remove_file(wt.path.join("started")).unwrap();
         let mut retry = RetryRound::default();
-        let stopped = agent
-            .inner
-            .check_clean_merge(
-                &id,
-                7,
-                Access::Full,
-                &share,
-                &wt,
-                &signed,
-                &head,
-                None,
-                &mut retry,
-                short,
-                MergeTimeout::WaitForLoad,
-            )
+        let check = agent.inner.check_clean_merge(
+            &id,
+            7,
+            Access::Full,
+            &share,
+            &wt,
+            &signed,
+            &head,
+            None,
+            &mut retry,
+            timeout,
+            MergeTimeout::WaitForLoad,
+        );
+        let stopped = time_out_once_hung(check, &wt.path, timeout)
             .await
             .map(|checked| checked.ran)
             .unwrap_err();

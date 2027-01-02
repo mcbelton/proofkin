@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "TOOLSETS-RELATIVE-PATH-5035",
+      "area": "checks",
+      "claim": "Doctor tells the version of a tool that a relative folder on PATH holds, and what that tool runs is still found through the other relative folders there (issue #5035).",
+      "tests": [
+        "lib::check_tools::a_tool_on_a_relative_path_says_its_version"
+      ]
+    }
+  ]
+}
