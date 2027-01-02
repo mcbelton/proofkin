@@ -1,0 +1,37 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-ROUND-CI-FIRST-UNTIL-ITS-CHECK",
+      "area": "pull request steps",
+      "claim": "Issue #4940: The CI fix of a test a review round left failing goes before another review round until the test's own check has a result on the new head without that failure, even while other checks there are green. A check that doesn't start there in time no longer holds the comments up.",
+      "tests": [
+        "pull_reviews::a_green_head_whose_failed_test_hasnt_run_keeps_its_ci_fix_first",
+        "pull_reviews::a_failed_test_whose_check_never_starts_stops_going_first_in_time"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-FAILED-TESTS-ON-FINAL-TREE",
+      "area": "pull request steps",
+      "claim": "Issue #4940: When the base is merged into a review round's checked work before its push, CI's failed tests run by name again on that merge, and only what they do there counts.",
+      "tests": [
+        "pull_reviews::a_failed_test_runs_again_on_the_merge_a_review_round_pushes"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-DROPS-CLOSED-FIXES",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A review round that fixed failed tests too pushes nothing when every thread it fixed closed before its push. The failed tests are left to a CI fix.",
+      "tests": [
+        "pull_reviews::a_review_rounds_fix_of_a_thread_resolved_before_its_push_isnt_pushed_with_failed_tests"
+      ]
+    },
+    {
+      "id": "REVIEW-ROUND-FORGETS-PASSED-TESTS",
+      "area": "pull request steps",
+      "claim": "Issue #4940: A test that failed in a review round's own run, but that CI no longer says failed right before the push, isn't reported as still failing and gets no CI fix first.",
+      "tests": [
+        "pull_reviews::a_test_that_passes_in_ci_before_a_review_rounds_push_isnt_left_failing"
+      ]
+    }
+  ]
+}
