@@ -444,7 +444,8 @@ pub(super) async fn unless_moved(
 /// task runs
 /// there (see [`StepClock::at_member`]), the run's `ledger` what it does, and its `retries`,
 /// before its result, that it started over (see [`RunRetries::hearing`]). `resend` tells
-/// whether it may still be sent to that peer (see [`super::own_peer::send_check`]).
+/// whether it may still be sent to that peer (see [`super::own_peer::send_check`]). While
+/// `held` hold the plan, a task that never started there is taken back (#5226).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rejoin(
     agent: &Agent,
@@ -462,6 +463,7 @@ pub(super) fn rejoin(
         tokio::sync::mpsc::UnboundedReceiver<bool>,
     )>,
     clock: &StepClock,
+    held: Option<&RunPauses>,
 ) -> (String, Work) {
     let peer = sent
         .peer_id
@@ -474,6 +476,10 @@ pub(super) fn rejoin(
                 .rejoin_checked_task(peer, sent.task_id, *task, origin, resend)
                 .keeping_logs()
                 .timing_out(clock.ran_out());
+            let delegation = match held {
+                Some(pauses) => delegation.withdrawn_while_held(pauses),
+                None => delegation,
+            };
             // It doesn't keep this agent from restarting again while it waits (#1800).
             agent.keep_through_restart(sent.task_id);
             let report = retro.clone().reporting(step.to_owned(), progress.clone());
@@ -563,10 +569,11 @@ pub(super) async fn within<T>(
 /// the time the plan or the step is paused, nor the time its pull request is ready while
 /// `pauses` hold its merge (#2607, see [`StepClock`]); a step it cancels says how long it ran
 /// and had waited ([`TimedOut`]). When `stoppable`, pausing the step stops its work
-/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed, and so
-/// does pausing the plan, or having it wait, while the step is queued at its peer and never
-/// started (#5226). A step that waits for its peer to stop it, to start again there, goes on
-/// until its peer answers: neither its timeout nor a pause ends that wait (#4360).
+/// ([`StepStopped`]; dropping the work cancels its task) to start it again once resumed. Pausing
+/// the plan, or having it wait, doesn't: its peer takes the step back only if it never started
+/// there (#5226, see [`crate::agent::Delegation::withdrawn_while_held`]). A step that waits for
+/// its peer to stop it, to start again there, goes on until its peer answers: neither its
+/// timeout nor a pause ends that wait (#4360).
 pub(super) async fn within_pauses<T>(
     clock: StepClock,
     pauses: RunPauses,
@@ -575,26 +582,15 @@ pub(super) async fn within_pauses<T>(
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let stopped = async {
-        let (mut changes, mut unstarted) = (pauses.subscribe(), clock.unstarted());
-        if !stoppable {
-            return std::future::pending().await;
-        }
-        loop {
-            let queued = *unstarted.borrow_and_update();
-            let held = {
-                let paused = changes.borrow_and_update();
-                paused.steps.contains_key(&id) || (queued && paused.holds_plan())
-            };
-            if held && clock.may_be_cut_short() {
-                return;
-            }
-            let changed = tokio::select! {
-                changed = changes.changed() => changed,
-                changed = unstarted.changed() => changed,
-            };
-            if changed.is_err() {
-                return std::future::pending().await;
-            }
+        let mut changes = pauses.subscribe();
+        if !stoppable
+            || changes
+                .wait_for(|p| p.steps.contains_key(&id))
+                .await
+                .is_err()
+            || !clock.may_be_cut_short()
+        {
+            std::future::pending::<()>().await;
         }
     };
     let timed = async {
@@ -1207,6 +1203,7 @@ mod tests {
             None,
             None,
             &StepClock::at_member(None),
+            None,
         );
         let work = tokio::spawn(work);
         tokio::time::timeout(std::time::Duration::from_secs(60), async {

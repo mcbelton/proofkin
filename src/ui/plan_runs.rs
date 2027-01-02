@@ -1102,7 +1102,8 @@ pub(super) async fn plan_overlaps(
     );
     let mut found = crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable);
     if let Some((host, slug)) = &work {
-        for overlap in found.iter_mut().filter(|o| o.pull.is_some()) {
+        let named = |o: &&mut crate::plan::Overlap| o.pull.is_some() || !o.diffs.is_empty();
+        for overlap in found.iter_mut().filter(named) {
             overlap.repo = Some(crate::plan::waits::repo_key(host, slug));
         }
     }

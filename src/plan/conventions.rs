@@ -4398,6 +4398,8 @@ mod tests {
             pulls: Vec::new(),
             repo: None,
             diffs: Vec::new(),
+            over: Vec::new(),
+            waitable: false,
             message: "Shares 1 file with plan 7 (Speed up the parser)".into(),
             guesses: Vec::new(),
             wait: Some(Wait::Plan(7)),
@@ -5363,6 +5365,8 @@ mod tests {
             pulls: Vec::new(),
             repo: None,
             diffs: Vec::new(),
+            over: Vec::new(),
+            waitable: false,
             guesses: Vec::new(),
             wait: Some(Wait::Plan(plan)),
         }

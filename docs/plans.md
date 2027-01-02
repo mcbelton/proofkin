@@ -628,8 +628,10 @@ proofkin plan pause 12 --step review --profile boss  # one step
 proofkin plan resume 12 --profile boss               # or --step review
 ```
 
-- **A paused plan** starts no step that hasn't started. One queued at its peer that never
-  started is taken back, and sent again once the plan goes on. Steps already running finish
+- **A paused plan** starts no step that hasn't started. One queued at its peer is taken back
+  once the peer confirms that it never started, and sent again once the plan goes on; one that
+  had started by then finishes, as does one at a peer whose hello doesn't say
+  `"withdraws": true` (an older release). Steps already running finish
   (stop one with its own **Stop step**). A pull request step makes no review, conflict or CI
   round and doesn't merge: a round in progress stops at once, as for **Pause step** below. It
   still follows the pull request, and goes on with its rounds once resumed. So **Pause plan**
@@ -835,7 +837,9 @@ shares under it, those that both sides change for sure first
   closes, even while that plan still has a sign-off left
   ([#5226](https://github.com/mcbelton/proofkin/issues/5226)). One with a plan that still runs
   stays while another of its pull requests is open or still to come, or a step left names a
-  shared file, and then names only the files those change; it goes as that step ends. A pull
+  shared file, and then names only the files those change; a file only such a step names goes as
+  that step ends. While a pull request that plan opened after the overlap was found is open, the
+  overlap keeps its files. A pull
   request with the same number in another repository doesn't count. One that closed and was
   opened again stays until it closes again. When GitHub can't be asked about a pull request, its
   overlap stays. With no overlap left, the warning goes.
@@ -883,7 +887,9 @@ them) and `overlaps` (each with its `files`, the `plan`
 or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, the
 `pulls` the plan could wait for instead when the files come only from the running plan's
 open pull requests, `repo`: the repository of its pull requests, as
-`github.com/acme/app`, `diffs`: the `files` each open `pull` of the running plan changes, `sure`: for each file both sides or one side change for sure,
+`github.com/acme/app`, `diffs`: the `files` each open `pull` of the running plan changes, none for
+one that changes no shared file, `over`: the same for those that merged or closed since,
+`waitable`: whether the plan can wait for pull requests of that repository, `sure`: for each file both sides or one side change for sure,
 2 or 1, and `guesses`, as for a wait).
 
 Each step's task of a running plan also lists what the plan can be told to do now, in
@@ -901,8 +907,10 @@ isn't there, and changes nothing:
 | `priority` (**Priority**) | a step hasn't started, or may wait for room again |
 | `cancel` (**Cancel plan**) | always, while the plan runs |
 
-A step queued at its peer hasn't started, unless it worked before and queues again or
-reconnects. `not_overlap` still needs a wait that names files,
+A step sent to its peer or queued there hasn't started until the peer says that it works on it,
+unless it worked before and queues again, reconnects or is taken up again after a restart. A pull
+request step that the boss watches for merging only, as its peer is gone, doesn't wait for room
+again. `not_overlap` still needs a wait that names files,
 and a paused plan can always be resumed (**Resume plan**). The last step that hasn't ended moves
 with its own **Move…**. When the button that has the keyboard focus goes, the focus moves to the
 card's heading.

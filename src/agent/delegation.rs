@@ -192,6 +192,19 @@ impl CancelOnDrop {
         })
     }
 
+    /// Asks the peer to give the task back if it never started there (#5226), if it can.
+    fn ask_back(&self) {
+        let takes = {
+            let peers = self.inner.peers.lock().unwrap();
+            peers.get(&self.peer).is_some_and(|peer| peer.withdraws)
+        };
+        if takes {
+            self.send_to_peer(Message::TaskWithdraw {
+                task_id: self.task_id,
+            });
+        }
+    }
+
     /// Asks the peer to start this pull request step's CI again now (#1367).
     fn send_pull_run_ci(&self, offer: Option<u64>) -> bool {
         self.send_to_peer(Message::PullRunCi {
@@ -579,6 +592,8 @@ pub struct Delegation {
     /// Whether its caller keeps its attempts' activity logs (#2783), so it is given what its
     /// peer sends only to carry one too.
     logs: bool,
+    /// The pauses and waits of its plan (see [`Delegation::withdrawn_while_held`]).
+    held: Option<watch::Receiver<crate::plan::Paused>>,
 }
 
 /// The stops asked of a [`Delegation`], each with whether its task starts again on the same
@@ -592,6 +607,10 @@ type TimeLeft = Box<dyn Fn() -> Option<(Duration, Duration)> + Send + Sync>;
 /// How often a paused pull request step tells its peer again that it is paused (or, once
 /// resumed, that it isn't), for a peer that reconnected or restarted meanwhile.
 const PULL_PAUSE_RESEND: Duration = Duration::from_secs(10);
+
+/// How often a held plan's step that never started asks its peer again to give it back (#5226),
+/// for a peer that reconnected meanwhile.
+const GIVE_BACK_RESEND: Duration = Duration::from_secs(10);
 
 /// How often a pull request step with a timeout tells its peer what is left of it (#4664).
 pub(super) const PULL_TIME_EVERY: Duration = Duration::from_secs(10);
@@ -673,6 +692,16 @@ impl Delegation {
     #[must_use]
     pub(crate) fn timing_out(mut self, ran_out: Arc<AtomicBool>) -> Self {
         self.guard.timed_out = ran_out;
+        self
+    }
+
+    /// A plan's step that its peer is asked to give back while `pauses` hold the plan, unless the
+    /// peer said that it started (#5226). Only the peer knows whether it has: once it says that
+    /// it gave the step back unstarted, [`Delegation::finish`] ends with
+    /// [`crate::plan::StepStopped`]; until then the step is followed on.
+    #[must_use]
+    pub(crate) fn withdrawn_while_held(mut self, pauses: &crate::plan::RunPauses) -> Self {
+        self.held = Some(pauses.subscribe());
         self
     }
 
@@ -758,6 +787,9 @@ impl Delegation {
         let mut relay: Option<EventRelay> = None;
         let mut relay_again = tokio::time::interval(crate::protocol::PULL_EVENTS_EVERY);
         let mut received = false;
+        let mut held = self.held.take();
+        let mut ask_again = tokio::time::interval(GIVE_BACK_RESEND);
+        let mut given_back = false;
         let result = loop {
             tokio::select! {
                 result = &mut self.reply => {
@@ -765,6 +797,19 @@ impl Delegation {
                     break result;
                 }
                 Some(mut progress) = self.progress.recv() => {
+                    if progress.withdrawn {
+                        given_back = true;
+                        if stopping {
+                            continue;
+                        }
+                        break Ok(Err("given back before it started".to_owned()));
+                    }
+                    match progress.phase {
+                        // Asked before it joined its peer's queue, the peer ignored that.
+                        Phase::Queued => ask_again.reset_immediately(),
+                        Phase::Reconnecting | Phase::PeerPaused => {}
+                        _ => held = None,
+                    }
                     request.saw(&mut progress);
                     observe_ci(&progress);
                     watch = watch.or_else(|| keep(&progress));
@@ -839,6 +884,18 @@ impl Delegation {
                         self.guard.send_pull_pause(paused);
                     }
                 }
+                changed = async { held.as_mut().unwrap().changed().await }, if held.is_some() => {
+                    if changed.is_err() {
+                        held = None;
+                    } else {
+                        ask_again.reset_immediately();
+                    }
+                }
+                _ = ask_again.tick(), if held.is_some() && !stopping => {
+                    if held.as_ref().unwrap().borrow().holds_plan() {
+                        self.guard.ask_back();
+                    }
+                }
                 _ = tell_time.tick(), if time_left.is_some() && !stopping => {
                     if let Some(left) = &time_left {
                         self.guard.send_pull_time_left(left);
@@ -890,6 +947,10 @@ impl Delegation {
         // The reply and progress use separate channels. Deliver facts already queued
         // for this task even when the reply was selected first.
         while let Ok(mut progress) = self.progress.try_recv() {
+            if progress.withdrawn {
+                given_back = true;
+                continue;
+            }
             request.saw(&mut progress);
             observe_ci(&progress);
             watch = watch.or_else(|| keep(&progress));
@@ -914,6 +975,9 @@ impl Delegation {
         // A failed send or timed-out handover still needs CancelOnDrop to remove the
         // pending task so a reconnect cannot replay it.
         self.guard.armed = !received;
+        if given_back && !stopping {
+            return Err(crate::plan::StepStopped.into());
+        }
         let mut done = reply_result(result)?;
         if let Some(round) = &mut done.round
             && let Some(returned) = round.pending
@@ -1188,6 +1252,7 @@ impl Agent {
             time_left: None,
             hand_over: None,
             logs: false,
+            held: None,
         })
     }
 
@@ -1266,6 +1331,7 @@ impl Agent {
             time_left: None,
             hand_over: None,
             logs: false,
+            held: None,
         };
         let work = match self.admit_work(step_on_peer(origin.as_ref())) {
             Ok(work) => work,
@@ -1376,6 +1442,85 @@ mod tests {
             assert!(!asked.allows(first), "{first:?} ran");
             assert!(asked.allows(second), "{second:?} still waits");
         }
+    }
+
+    /// Issue #5226: a held plan asks for a step back while the last its peer said is that it is
+    /// queued, but only the peer's word that it never started ends it. One that started as its
+    /// report was under way, and one at a peer that can't give it back, go on to their result
+    /// and are never cancelled.
+    #[tokio::test]
+    async fn a_held_plans_queued_step_ends_only_once_its_peer_gives_it_back() {
+        use crate::agent::connections::tests::connected_peer;
+        use crate::plan::{RunPauses, StepStopped, Wait, WaitOn};
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Peer {
+            GivesBack,
+            Started,
+            CantGiveBack,
+        }
+        let (boss, _events) = Agent::bind(crate::agent::tests::local_peer("boss"))
+            .await
+            .unwrap();
+        for peer in [Peer::GivesBack, Peer::Started, Peer::CantGiveBack] {
+            let key = iroh::SecretKey::generate().public();
+            let mut sent = connected_peer(&boss, key, 1);
+            let withdraws = peer != Peer::CantGiveBack;
+            (boss.inner.peers.lock().unwrap().get_mut(&key).unwrap()).withdraws = withdraws;
+            let pauses = RunPauses::new(Default::default());
+            let task = LlmTask::new(crate::llm::Provider::Copilot, "fix");
+            let step = boss.send_task(key, task, None).unwrap();
+            let id = step.task_id();
+            let heard = std::cell::Cell::new(false);
+            let finish = step
+                .withdrawn_while_held(&pauses)
+                .finish(|progress| heard.set(heard.get() || progress.phase == Phase::Queued));
+            let (done, asked) = tokio::join!(finish, async {
+                let says = |phase| Progress::new(phase, "said");
+                boss.inner.progress_from(key, id, says(Phase::Queued));
+                while !heard.get() {
+                    tokio::task::yield_now().await;
+                }
+                pauses.wait_for(WaitOn::new(Wait::parse("#12").unwrap()));
+                let asked = tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(message) = sent.recv().await {
+                        if matches!(message, Message::TaskWithdraw { task_id } if task_id == id) {
+                            return;
+                        }
+                    }
+                });
+                let asked = if withdraws {
+                    asked.await.is_ok()
+                } else {
+                    drop(asked);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    false
+                };
+                if peer == Peer::GivesBack {
+                    boss.inner.progress_from(key, id, Progress::given_back());
+                } else {
+                    boss.inner.progress_from(key, id, says(Phase::Running));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let result = Ok(Delivered::default());
+                    boss.inner.complete_pending(&key, id, result);
+                }
+                asked
+            });
+            assert_eq!(asked, withdraws, "{peer:?}");
+            if peer == Peer::GivesBack {
+                assert!(done.unwrap_err().is::<StepStopped>());
+                continue;
+            }
+            assert!(done.is_ok(), "{peer:?}");
+            while let Ok(message) = sent.try_recv() {
+                let stops = matches!(
+                    message,
+                    Message::TaskCancel { .. } | Message::TaskWithdraw { .. }
+                );
+                assert!(!stops, "{peer:?}: {message:?}");
+            }
+        }
+        boss.shutdown().await;
     }
 
     /// Issue #3962: a peer took over a pull request with a round its owner asked for, and the

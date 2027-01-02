@@ -38,7 +38,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::awake::{Clocks, TICK, counted};
@@ -88,8 +87,6 @@ pub(super) struct StepClock {
     starts_again: Arc<AtomicBool>,
     /// Whether its timeout is up, which its member is told as the step's task is dropped (#4837).
     ran_out: Arc<AtomicBool>,
-    /// See [`StepClock::unstarted`].
-    unstarted: Arc<watch::Sender<bool>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,14 +330,7 @@ impl StepClock {
             })),
             starts_again: Arc::default(),
             ran_out: Arc::default(),
-            unstarted: Arc::default(),
         }
-    }
-
-    /// Whether its member says that the step waits there and it never started: taken back then,
-    /// it loses no work (#5226). Not while its member is away, as the step may start there.
-    pub(super) fn unstarted(&self) -> watch::Receiver<bool> {
-        self.unstarted.subscribe()
     }
 
     /// See [`crate::agent::Delegation::timing_out`].
@@ -406,7 +396,6 @@ impl StepClock {
             state: Arc::new(Mutex::new(clock)),
             starts_again: Arc::default(),
             ran_out: Arc::default(),
-            unstarted: Arc::default(),
         }
     }
 
@@ -513,7 +502,6 @@ impl StepClock {
         }
         if progress.phase == Phase::Reconnecting {
             clock.away = Some(Away::Gone);
-            self.unstarted.send_replace(false);
             return;
         }
         let again = clock.away == Some(Away::Gone);
@@ -558,8 +546,6 @@ impl StepClock {
                 clock.started = true;
             }
         }
-        let waits = matches!(progress.phase, Phase::Queued | Phase::PeerPaused);
-        self.unstarted.send_replace(waits && !clock.started);
     }
 
     /// `report`, with this clock taking in first what the member says (see
@@ -1014,50 +1000,6 @@ mod tests {
             clock.timed_out(3600).to_string(),
             "cancelled: it took longer than its timeout=1h: it ran 55 min and had waited 10 min"
         );
-    }
-
-    /// Issue #5226: a plan that is paused, or waits, takes a step back that its member says is
-    /// queued and that never started, whether it says so before or after. One that started goes
-    /// on, also once it queues again, and so does one whose member is away, until that says it
-    /// is still queued.
-    #[tokio::test(start_paused = true)]
-    async fn a_held_plan_takes_back_a_queued_step_but_not_one_that_started() {
-        use super::super::controls::StepStopped;
-        use super::super::{Wait, WaitOn};
-
-        let queued = || Progress::new(Phase::Queued, "waiting for a free slot on w1");
-        let works = || Progress::new(Phase::Running, "the model is working");
-        let holds: [fn(&RunPauses) -> bool; 2] = [
-            |pauses| pauses.pause_plan("you"),
-            |pauses| pauses.wait_for(WaitOn::new(Wait::Plan(6))),
-        ];
-        for hold in holds {
-            for (before, after, taken_back) in [
-                (vec![queued()], vec![], true),
-                (vec![], vec![queued()], true),
-                (vec![queued(), works()], vec![], false),
-                (vec![works(), queued()], vec![queued()], false),
-                (vec![queued(), gone()], vec![], false),
-                (vec![queued(), gone()], vec![works()], false),
-                (vec![queued(), gone()], vec![queued()], true),
-            ] {
-                let case = format!("{before:?} {after:?}");
-                let (clock, pauses) = (StepClock::at_member(None), RunPauses::default());
-                let run = on_peer(&clock, &pauses, Vec::new());
-                before.iter().for_each(|progress| clock.saw(progress));
-                tokio::time::sleep(OFF).await;
-                assert!(!run.is_finished(), "{case}");
-                assert!(hold(&pauses));
-                after.iter().for_each(|progress| clock.saw(progress));
-                tokio::time::sleep(OFF).await;
-                assert_eq!(run.is_finished(), taken_back, "{case}");
-                if taken_back {
-                    assert!(run.await.unwrap().unwrap_err().is::<StepStopped>());
-                } else {
-                    run.abort();
-                }
-            }
-        }
     }
 
     /// Issue #1629: a step's card says how much of its timeout it used once its task runs,

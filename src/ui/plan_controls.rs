@@ -145,6 +145,8 @@ fn plan_now(control: &PlanControl, paused: &crate::plan::Paused, tasks: &[TaskVi
     let pull_step_runs = left
         .iter()
         .any(|(_, t)| t.pull_request && t.status == "running");
+    let makes_rounds =
+        (left.iter()).any(|(_, t)| t.pull_request && t.status == "running" && !watched_alone(t));
     // Changes asked for at a sign-off run the steps before it again, and a failed step may be
     // tried again now.
     let runs_again = |(step, t): &(&Step, &TaskView)| {
@@ -157,7 +159,7 @@ fn plan_now(control: &PlanControl, paused: &crate::plan::Paused, tasks: &[TaskVi
         unstarted: left.iter().filter(|(_, t)| !has_started(t)).count(),
         unfinished: left.len(),
         pull_step_runs,
-        queues_again: pull_step_runs
+        queues_again: makes_rounds
             || left.iter().any(|(_, t)| queued_at_peer(t))
             || steps.iter().any(runs_again),
         waits: paused.waits.iter().any(|on| !paused.cleared(&on.wait)),
@@ -1179,14 +1181,20 @@ fn step_started(t: &TaskView) -> bool {
         })
 }
 
-/// Whether plan step task `t`, which hasn't ended, has started: on its peer (see
-/// [`step_started`]; one that worked there still has while it reconnects or queues again), as a
-/// sign-off that asks for its answer, or as a step this agent runs itself, which has no peer to
-/// say so.
+/// Whether plan step task `t`, which hasn't ended, has started: its peer said that it works on
+/// it (one that did still has while it reconnects, queues again or is taken up again after a
+/// restart), not only this agent that it sent it there; or it is a sign-off that asks for its
+/// answer, or a step this agent runs itself, which has no peer to say so.
 fn has_started(t: &TaskView) -> bool {
-    step_started(t)
-        || matches!(t.approval_wait, Some(ApprovalWait::Answer { .. }))
-        || (t.status == "running" && (t.card.ran || t.workiq || t.availability.is_some()))
+    matches!(t.approval_wait, Some(ApprovalWait::Answer { .. }))
+        || (t.status == "running"
+            && (t.card.ran || t.workiq || t.availability.is_some() || watched_alone(t)))
+}
+
+/// Whether this agent itself watches the pull request of plan step task `t`, for merging only,
+/// as its peer is gone: it makes no rounds, which would wait for room.
+fn watched_alone(t: &TaskView) -> bool {
+    t.pull_request && t.card.peer.as_deref() == Some("you")
 }
 
 /// Whether plan step task `t` waits in its peer's queue.
@@ -2373,6 +2381,7 @@ mod tests {
 
         s.update_task(50, |t| {
             t.status = "running";
+            t.card.ran = true;
             t.progress = Some(Progress::new(Phase::Running, "the model is working"));
         });
         let before = pauses.now();
@@ -2419,7 +2428,6 @@ mod tests {
             ),
         ] {
             s.update_task(50, |t| {
-                t.card.ran = true;
                 t.progress = Some(Progress::new(phase, "on its way"));
             });
             assert_eq!(actions(), offered);
@@ -2483,6 +2491,85 @@ mod tests {
             actions_now(&s, &control),
             [PlanAction::Priority, PlanAction::Cancel]
         );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a last step that this agent only said it sent, moved or took up again hasn't
+    /// started, until its peer says that it works on it; one that worked before a restart has.
+    #[tokio::test]
+    async fn a_step_only_said_to_be_sent_to_its_peer_can_still_wait() {
+        use crate::plan::StepState;
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        plan_here(&s, 5, "build @worker:app Build it", 1_000);
+        let control = running_plan_control(&s, 5).unwrap();
+        let shows = |progress| {
+            let peer = "worker".to_owned();
+            let state = StepState::Running { peer, progress };
+            s.update_task(50, |t| plan_start::apply_state(&s, t, &state));
+            actions_now(&s, &control)
+        };
+        let says = |text| Some(Progress::new(Phase::Running, text));
+        let unstarted = [
+            PlanAction::RunAfter,
+            PlanAction::Pause,
+            PlanAction::Priority,
+            PlanAction::Cancel,
+        ];
+        let resumed = "taken up again after this agent restarted";
+        for sent in [None, says("moved here: w2 is full"), says(resumed)] {
+            assert_eq!(shows(sent.clone()), unstarted, "{sent:?}");
+        }
+        let works = Progress {
+            since_ms: Some(1_000),
+            ..Progress::new(Phase::Running, "the model is working")
+        };
+        for after in [Some(works), says(resumed)] {
+            assert_eq!(shows(after.clone()), [PlanAction::Cancel], "{after:?}");
+        }
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a pull request step whose peer makes rounds may wait for room again. One this
+    /// agent watches for merging only, as that peer is gone, doesn't, but a pause still holds its
+    /// merge.
+    #[tokio::test]
+    async fn a_pull_request_watched_for_merging_only_has_no_priority_to_change() {
+        use crate::plan::StepState;
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        let text = "build @worker:app Build it\nship after build pr @worker:app";
+        plan_here(&s, 5, text, 1_000);
+        s.update_task(50, |t| t.status = "done");
+        s.update_task(51, |t| t.pull_request = true);
+        let control = running_plan_control(&s, 5).unwrap();
+        let rounds = vec![PlanAction::Pause, PlanAction::Priority, PlanAction::Cancel];
+        let merging_only = vec![PlanAction::Pause, PlanAction::Cancel];
+        for (peer, since_ms, offered) in [
+            ("worker", Some(1_000), rounds),
+            ("you", None, merging_only.clone()),
+            ("you", Some(1_000), merging_only),
+        ] {
+            let progress = Some(Progress {
+                since_ms,
+                ..Progress::new(Phase::PullRequest, "waiting for CI")
+            });
+            let peer = peer.to_owned();
+            let state = StepState::Running { peer, progress };
+            s.update_task(51, |t| {
+                t.card.ran = false;
+                plan_start::apply_state(&s, t, &state);
+            });
+            assert_eq!(actions_now(&s, &control), offered, "{state:?}");
+        }
         agent.shutdown().await;
         server.stopped().await.unwrap();
     }
