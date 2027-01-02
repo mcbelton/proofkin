@@ -142,8 +142,8 @@ pub(crate) use checking::{
 pub(crate) use controls::cancellation_text;
 pub use controls::{
     HandledReviews, HoldTold, MoveAfter, MoveAsk, Moves, OwnerMergeApproval, Pause, Paused,
-    RunCancellation, RunHolds, RunMoves, RunPauses, SettledWait, StepMoved, StepStopped,
-    control_reason, freeze_merges, move_refusal, parse_move_target,
+    PlanAction, PlanNow, RunCancellation, RunHolds, RunMoves, RunPauses, SettledWait, StepMoved,
+    StepStopped, control_reason, freeze_merges, move_refusal, parse_move_target, plan_actions,
 };
 pub(crate) use escalation::Escalations;
 pub use escalation::{Escalation, StepModel};

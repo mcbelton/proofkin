@@ -254,6 +254,17 @@ impl ReviewRecords {
         Ok(records)
     }
 
+    /// The reviews of the pull request at `pull` this agent posted for `requester`, oldest first.
+    pub(crate) fn given_to(
+        &self,
+        requester: Option<EndpointId>,
+        pull: &str,
+    ) -> Result<Vec<ReviewRecord>> {
+        let mut records = self.of_pull(Side::Given, pull)?;
+        records.retain(|record| Some(record.peer) == requester);
+        Ok(records)
+    }
+
     /// How the current head of the pull request at `pull` waits for a review.
     pub(crate) fn current_wait(&self, pull: &str) -> Result<Option<HeadWait>> {
         let mut waits = self.load()?.waits;
@@ -542,6 +553,66 @@ mod tests {
         records.landed(PULL).unwrap();
         assert!(records.of_pull(Side::Asked, PULL).unwrap().is_empty());
         assert_eq!(records.of_pull(Side::Asked, "other").unwrap().len(), 1);
+    }
+
+    /// Issue #5074: the records keep each finding's rating across a restart, with whether it
+    /// crosses a security boundary. Those of an earlier release, which have none, still load, and
+    /// so do those with a word of a later one: that finding alone is unrated.
+    #[test]
+    fn ratings_are_kept_and_records_of_other_releases_still_load() {
+        let finding = |severity: &str| {
+            serde_json::json!({ "path": "src/a.rs", "line": 3, "rating": {
+                "goes_wrong": "Anyone can read the key.",
+                "happens_when": "They ask for it by name.",
+                "severity": severity,
+                "likelihood": "only made on purpose",
+                "security": true,
+            }})
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let records = records(dir.path());
+        let mut rated = review(PULL, "b", 1);
+        rated.answer.rated = vec![serde_json::from_value(finding("serious")).unwrap()];
+        records.add(Side::Asked, review(PULL, "a", 1)).unwrap();
+        records.add(Side::Asked, rated.clone()).unwrap();
+
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&records.path).unwrap()).unwrap();
+        let old = &saved["asked"][0]["answer"];
+        assert!(old.get("rated").is_none(), "as an earlier release: {old}");
+        let mut later = saved["asked"][1].clone();
+        later["answer"]["rated"] = serde_json::json!([finding("dire"), finding("serious")]);
+        saved["asked"].as_array_mut().unwrap().push(later);
+        std::fs::write(&records.path, saved.to_string()).unwrap();
+
+        let kept = records.of_pull(Side::Asked, PULL).unwrap();
+        assert_eq!(kept[..2], [review(PULL, "a", 1), rated.clone()]);
+        let security = |at: usize| {
+            let rating = kept[2].answer.rated[at].rating.as_ref();
+            rating.map(|rating| rating.security)
+        };
+        assert_eq!((security(0), security(1)), (None, Some(true)));
+    }
+
+    /// Issue #5074: what a reviewer builds its next review on is of that pull request and for that
+    /// boss only, after a restart too, and a review that failed adds nothing to it.
+    #[test]
+    fn a_reviewers_history_is_of_one_pull_request_and_one_requester_without_failed_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = review(PULL, "first", 1);
+        let mut others = review(PULL, "second", 1);
+        others.peer = iroh::SecretKey::from_bytes(&[8; 32]).public();
+        let mut failed = review(PULL, "third", 0);
+        failed.answer.outcome = ReviewOutcome::Failed;
+        let elsewhere = review("https://github.com/acme/app/pull/8", "fourth", 1);
+        for record in [&first, &others, &failed, &elsewhere] {
+            let kept = records(dir.path()).add(Side::Given, record.clone());
+            kept.unwrap();
+        }
+        let history = |peer| records(dir.path()).given_to(peer, PULL).unwrap();
+        assert_eq!(history(Some(first.peer)), [first]);
+        assert_eq!(history(Some(others.peer)), [others]);
+        assert!(history(None).is_empty());
     }
 
     /// Issue #4770: a peer's review may open threads before the boss has its answer, or though it

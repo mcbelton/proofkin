@@ -854,3 +854,23 @@ async fn ui_offers_the_azure_data_explorer_preset_with_its_rules() {
             .contains_key("adx2")
     );
 }
+
+/// Issue #5269: the verdict on a progress event's draw, from given times and counts
+/// (tests/task-draw-budget.test.cjs): the same page passes on a runner half as fast, and one that
+/// draws twice the cards, or twice as slowly, fails at both speeds.
+#[test]
+fn a_progress_draws_limit_follows_the_runners_speed_not_the_pages() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(root.join("tests/task-draw-budget.test.cjs"))
+        .output()
+        .expect("node must be installed to run the draw budget's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 6"),
+        "all six cases must run and pass: {stdout}"
+    );
+}

@@ -537,6 +537,10 @@ pub(super) fn spawn_plan(
     {
         shared.starting.lock().unwrap().insert(progress.plan);
     }
+    let mut changed = crate::plan::waits::StepChanges::default();
+    for (step, state) in &progress.finished {
+        changed.take(step, state);
+    }
     let waiting = progress
         .paused
         .waits
@@ -554,15 +558,7 @@ pub(super) fn spawn_plan(
             resumes: progress.resumes.as_ref().map(|r| r.run.clone()),
             title: crate::plan::waits::plan_title(&plan),
             repo,
-            changed: Arc::new(Mutex::new(
-                progress
-                    .finished
-                    .iter()
-                    .filter_map(|(step, state)| {
-                        Some((step.clone(), crate::plan::waits::step_changed_files(state)?))
-                    })
-                    .collect(),
-            )),
+            changed: Arc::new(Mutex::new(changed)),
             written: Arc::new(plan.clone()),
             waits_for: plan_waits_for(waiting),
             wait_repo,
@@ -637,7 +633,7 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
     let mut running: Vec<_> = plans
         .into_iter()
         .map(|(plan, control)| {
-            let mut changed = control.changed.lock().unwrap().clone();
+            let mut changed = control.changed.lock().unwrap().files.clone();
             let left = plan_left(&control, &tasks);
             let mut pulls: Vec<u64> = Vec::new();
             let mut tracked: Vec<&crate::tracker::IssueRef> = Vec::new();
@@ -674,16 +670,20 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
                     card(step).is_some_and(|t| matches!(t.status, "waiting" | "running"))
                 })
                 .collect();
+            let mut to_change = crate::plan::waits::PlanFiles::default();
             for step in &control.written.steps {
+                let Some(task) = card(step).filter(|t| t.pull.is_none()) else {
+                    continue;
+                };
                 let again = unended.iter().any(|left| {
                     left.id == step.id
                         || crate::plan::waits::may_run_again(&control.written, left, step)
                 });
-                if again
-                    && changed.contains_key(&step.id)
-                    && card(step).is_some_and(|t| t.pull.is_none())
-                {
+                if again && changed.contains_key(&step.id) {
                     files.add_step(step);
+                }
+                if again || task.retry.as_ref().is_some_and(|retry| retry.now) {
+                    to_change.add_step(step);
                 }
             }
             crate::plan::waits::Running {
@@ -693,6 +693,7 @@ pub(super) fn running_plans(shared: &Shared) -> Vec<crate::plan::waits::Running>
                 title: control.title,
                 repo: control.repo,
                 files,
+                to_change,
                 pulls,
                 waits_for: control.waits_for,
                 issues,
@@ -1095,7 +1096,14 @@ pub(super) async fn plan_overlaps(
         (&work, tracker_repo),
         (Some((_, slug)), Some(repo)) if slug.eq_ignore_ascii_case(repo)
     );
-    crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable)
+    let mut found = crate::plan::waits::overlaps(&files, &plan.waits, &running, &pulls, waitable);
+    if let Some((host, slug)) = &work {
+        // Also one that names no pull request yet: its plan may open one later (#5226).
+        for overlap in &mut found {
+            overlap.repo = Some(crate::plan::waits::repo_key(host, slug));
+        }
+    }
+    found
 }
 
 /// The check at the start of plan `plan_id` (#1593), which it reaches before its first step is
@@ -1561,6 +1569,7 @@ async fn run_plan_here(
             }
             if let Some(shared) = weak.upgrade() {
                 show_pauses(&shared, &steps, paused);
+                plan_controls::show_actions(&shared, plan_id);
                 develop::follow::pauses_changed(&shared, &watched, plan_id, paused);
             }
             if let Some(notice) = &notice {
@@ -1569,6 +1578,10 @@ async fn run_plan_here(
             }
         };
         pauses.set_keep(keep);
+    }
+    // What ended while the agent was away holds no overlap its card still shows (#5226).
+    if restarted {
+        plan_overlaps::drop_ended_since_restart(&shared, plan_id);
     }
     // A run that goes on after a restart shows again what happens next to its failed steps.
     queued_resume::show_retries(&shared, &run_id);
@@ -1706,13 +1719,18 @@ async fn run_plan_here(
         let recheck = recheck.clone();
         tokio::spawn(async move {
             loop {
+                let before = plan_overlaps::PullsOver::now(&shared);
                 let found =
                     plan_overlaps(&shared, &plan, Some(plan_id), wait_repo.as_deref()).await;
                 pauses.set_overlaps(found);
+                plan_overlaps::drop_ended_meanwhile(&shared, plan_id, &before);
                 recheck.notified().await;
             }
         })
     });
+    // The open pull requests no step running here follows leave its card's overlaps once they merge or
+    // close (#5226).
+    let outside = plan_overlaps::follow_outside(&shared, plan_id, &plan, &pauses);
     let journal = {
         let (progress, dir) = (progress.clone(), dir.clone());
         crate::plan::Journal(Arc::new(move |step: &str, sent: &crate::plan::SentStep| {
@@ -1917,20 +1935,14 @@ async fn run_plan_here(
                 });
                 develop::follow::step_changed(&shared, &run_id, plan_id, step, state);
             }
+            plan_controls::show_actions(&shared, plan_id);
             if let Some(t) = &tracking {
                 t.update(step, state);
             }
-            if let (Some(changed), Some(files)) = (
-                &changed_files,
-                crate::plan::waits::step_changed_files(state),
-            ) {
-                let new = changed
-                    .lock()
-                    .unwrap()
-                    .insert(step.to_owned(), files.clone());
-                if new != Some(files) {
-                    recheck.notify_one();
-                }
+            if let Some(changed) = &changed_files
+                && changed.lock().unwrap().take(step, state)
+            {
+                recheck.notify_one();
             }
             {
                 let mut kept = progress.lock().unwrap();
@@ -1945,6 +1957,10 @@ async fn run_plan_here(
                 drop(kept);
                 // What happens next to its failed steps changes as each step ends (#2961).
                 queued_resume::show_retries(&shared, &run_id);
+                // Once what it changed and whether it may be tried again are known.
+                if review.is_none() {
+                    plan_overlaps::step_ended(&shared, id);
+                }
                 if resuming.is_some() {
                     shared.runs_changed();
                 }
@@ -1968,6 +1984,7 @@ async fn run_plan_here(
     if let Some(overlaps) = overlaps {
         overlaps.abort();
     }
+    outside.abort();
     pauses.set_keep(|_| {});
     moves.set_keep(|_| {});
     retries.set_keep(|_, _| {});
@@ -1986,6 +2003,7 @@ async fn run_plan_here(
     });
     // Ending until its record is saved, once its tracking has finished on GitHub (#1763).
     let ending = leave_running(&shared, plan_id);
+    plan_overlaps::plan_ended(&shared, plan_id);
     audit_pauses_at_end(&shared, &pauses);
     // Only once it isn't running: no check at another plan's start sees it as started then.
     shared.starting.lock().unwrap().remove(&plan_id);
@@ -1995,6 +2013,7 @@ async fn run_plan_here(
     for id in step_ids.values() {
         shared.update_task(*id, |t| {
             t.plan_run.ended_ms = Some(ended);
+            t.plan_run.actions.clear();
             // Once it has stopped, its resume is made or offered as its record says.
             t.retry = None;
         });
@@ -3087,6 +3106,7 @@ mod tests {
                 .changed
                 .lock()
                 .unwrap()
+                .files
                 .insert("fix".to_owned(), BTreeSet::from(["src/x.rs".to_owned()]));
             shared.update_task(10, |t| t.status = "done");
             shared.update_task(11, |t| {
@@ -3529,7 +3549,11 @@ mod tests {
         Overlapping::run(&s, 4, "fix @worker:data Change src/y.rs");
         let changed = s.plans.lock().unwrap()[&4].changed.clone();
         let commit = BTreeSet::from(["docs/z.md".to_owned()]);
-        changed.lock().unwrap().insert("fix".to_owned(), commit);
+        changed
+            .lock()
+            .unwrap()
+            .files
+            .insert("fix".to_owned(), commit);
         s.update_task(40, |t| t.status = "running");
         let (plan, pauses) = Overlapping::run(&s, 5, "edit @worker:data Change src/y.rs");
         s.starting.lock().unwrap().insert(5);
@@ -3562,7 +3586,11 @@ mod tests {
             Overlapping::run(&s, id, &text);
             let changed = s.plans.lock().unwrap()[&id].changed.clone();
             let commit = BTreeSet::from(["docs/z.md".to_owned()]);
-            changed.lock().unwrap().insert("fix".to_owned(), commit);
+            changed
+                .lock()
+                .unwrap()
+                .files
+                .insert("fix".to_owned(), commit);
             s.update_task(id * 10, |t| t.status = "done");
 
             let edit = format!("edit @worker:data Change {file}");

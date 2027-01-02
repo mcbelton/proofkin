@@ -2546,6 +2546,14 @@ function cancellationLine(output) {
   return el("p", { class: "task-meta task-why" }, ...parts);
 }
 
+/** What the owner can do now to the running plan of `steps` as a whole (#5226), as the boss says
+ * on each step's task (`plan_run.actions`): `run_after`, `start_without_waiting`, `not_overlap`,
+ * `pause`, `move`, `priority` and `cancel`. Its card offers these and leaves out the others; the
+ * boss refuses one that went meanwhile. Empty until the boss has worked them out. */
+function planActions(steps) {
+  return new Set(steps.find((s) => s.plan_run?.actions?.length)?.plan_run.actions);
+}
+
 /** A plan run (here, or a team run this agent leads for a peer): how far it is, its
  * steps in the order they can run, then each step. In a family (`plans`, see planFamilies)
  * the runs that resume it show inside its card, and the outer card sums up the newest run. */
@@ -2630,7 +2638,9 @@ function planNode(planId, steps, plans = null) {
   // Its owner paused it (#1035): every step's card carries who and when.
   const planPause = steps.find((s) => s.paused?.plan)?.paused.plan;
   const runId = steps.find((s) => s.run)?.run;
-  // Its priority beside its title, and Priority among its buttons, while it runs or waits (#1839).
+  const actions = planActions(steps);
+  // Its priority beside its title while it runs or waits (#1839), and Priority among its buttons
+  // while that changes something (#5226).
   const priority = typeof planPriorityParts === "function" ? planPriorityParts(planId, steps, Boolean(active && !lead)) : {};
   // A run that stopped is resumed from here; the runs it resumes and that resume it link.
   // In a family, only the newest run offers Resume…: an earlier one links to where it goes on.
@@ -2642,7 +2652,8 @@ function planNode(planId, steps, plans = null) {
     : planGoesOn(fam ?? { id: planId, steps, children: [] }, plans, resume, state.runSuperseded ?? []);
   const head = el("div", { class: "plan-head" },
     el("span", {
-      class: "task-title",
+      // Takes the focus of an action that went (planCardRefocus).
+      class: "task-title", tabindex: "-1", "data-focus": `plan-title:${planId}`,
       text: child ? planFamilyTitle(fam) : lead ? `Team run for ${lead}'s team step · plan ${planId}` : planTitle(planId, steps, unstarted),
     }),
     priority.badge ?? null,
@@ -2658,12 +2669,13 @@ function planNode(planId, steps, plans = null) {
         onclick: (e) => openPlanGraph(planId, e.currentTarget),
       }, "View graph"),
       ...resumeParts.actions,
-      active && !lead ? pauseButton(planId, null, planPause
+      // A paused plan can always go on.
+      active && !lead && (planPause || actions.has("pause")) ? pauseButton(planId, null, planPause
         ? { pause: false, label: "Resume plan", busy: "Resuming…", title: "Go on where the plan left off" }
         : { pause: true, label: "Pause plan", busy: "Pausing…", title: "No step that hasn't started starts until you resume the plan" }) : null,
-      priority.menu ?? null,
-      // All its steps that haven't ended move at once (#1309).
-      active && !lead && typeof stepMovable === "function" && steps.some(stepMovable)
+      actions.has("priority") ? priority.menu ?? null : null,
+      // All its steps that haven't ended move at once (#1309); the last one has its own Move….
+      active && !lead && actions.has("move") && typeof stepMovable === "function" && steps.some(stepMovable)
         ? movePlanButton(planId, steps) : null,
       active && !lead ? el("button", {
         type: "button", class: "btn small", "aria-label": `Cancel plan ${planId}`, "data-focus": `plan-cancel:${planId}`, onclick: (e) => cancelTask(active, e.currentTarget),
@@ -2826,10 +2838,12 @@ function planWaitLine(w) {
 /** What a running plan's `wait:` lines still hold it for (#1094), with Start without waiting;
  * a wait for an overlap with Not a real overlap, which stops that wait alone, and under it the
  * sentences that made it (#2346); why a wait for an overlap ended before the plan it was for did
- * (#4172); and one short line counting the running plans and open pull
+ * (#4172); and one short line on the running plans and open pull
  * requests that change the same files (#1171, #2739), whose View shared files lists each with its
- * files and Run after it when the plan can wait for it. */
+ * files and Run after it when the plan can wait for it. Each button shows only while the boss says
+ * it changes something (planActions, #5226). */
 function planWaitParts(planId, steps) {
+  const actions = planActions(steps);
   const paused = steps.find((s) => s.paused?.waits || s.paused?.overlaps)?.paused ?? {};
   const waits = paused.waits ?? [];
   const overlaps = paused.overlaps ?? [];
@@ -2839,14 +2853,14 @@ function planWaitParts(planId, steps) {
     ...planWaitLine(w),
     // A wait for an overlap names the files that make the plan wait; one of its own `wait:`
     // lines names none.
-    w.files?.length ? waitButton(planId, w.wait, {
+    w.files?.length && actions.has("not_overlap") ? waitButton(planId, w.wait, {
       label: "Not a real overlap", busy: "Clearing…", notOverlap: true,
       title: `Stop waiting for ${w.wait} alone: the two don't really change the same files`,
     }) : null,
-    i === waits.length - 1 && !offered ? startWithoutWaitingButton(planId) : null),
+    i === waits.length - 1 && !offered && actions.has("start_without_waiting") ? startWithoutWaitingButton(planId) : null),
   waitGuesses(planId, w)].filter(Boolean));
   parts.push(...planWaitsOver(steps));
-  if (overlaps.length) parts.push(planOverlaps(planId, overlaps));
+  if (overlaps.length) parts.push(planOverlaps(planId, overlaps, actions));
   return parts;
 }
 
@@ -2877,15 +2891,14 @@ function planUrgentOverlapWaits(steps) {
 
 /** An urgent plan's first line while it waits for overlapping work (#2577): what it waits
  * for, that the plan conventions added the wait when it started, with Start without waiting.
- * Null when it waits for no overlap, or isn't urgent. */
+ * Null when it waits for no overlap, isn't urgent, or can't start without waiting now. */
 function planUrgentWaitLine(planId, steps) {
   const waits = planUrgentOverlapWaits(steps);
-  if (!waits.length) return null;
+  if (!waits.length || !planActions(steps).has("start_without_waiting")) return null;
   const names = waits.map((w) => w.wait);
-  const listed = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
   return el("p", { class: "task-meta plan-waits plan-urgent-wait" },
     el("span", { class: "badge danger", text: "Urgent, waiting" }),
-    `This urgent plan waits for ${listed}, which change${names.length === 1 ? "s" : ""} the same files: `
+    `This urgent plan waits for ${namesAnd(names)}, which change${names.length === 1 ? "s" : ""} the same files: `
       + "the plan conventions add this wait when a plan starts (wait: overlapping), whatever its "
       + "priority. Start without waiting runs it now, and their pull requests may conflict.",
     startWithoutWaitingButton(planId));
@@ -2909,26 +2922,43 @@ function overlapWho(o) {
   return o.pull == null ? `plan ${o.plan}` : `plan ${o.plan}, #${o.pull}`;
 }
 
-/** The overlaps of plan `planId` (#1171): one short warning line that counts the plans and
- * pull requests it shares files with, naming no file (#2739); View shared files lists each of
- * them under its own line, with Run after it when the plan can wait for it, and the files it
- * shares as code, those both sides change for sure first. */
-function planOverlaps(planId, overlaps) {
+/** `names` in a sentence: "a", "a and b", "a, b and c". */
+function namesAnd(names) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/** What the line of a plan's overlaps says (#1171): while a step is left to start (`waitable`),
+ * how many plans and pull requests it shares files with; then, as none can wait any more, which
+ * ones its pull request may conflict with (#5226). It names no file (#2739). */
+function planOverlapsText(overlaps, waitable) {
+  if (!waitable) {
+    const names = [...new Set(overlaps.map((o) => (o.plan == null ? `#${o.pull}` : `plan ${o.plan}`)))];
+    return `Its pull request may conflict with ${namesAnd(names)}.`;
+  }
   const plans = overlaps.filter((o) => o.plan != null).length;
   const pulls = overlaps.length - plans;
   const count = (n, what) => n ? `${n} ${what}${n === 1 ? "" : "s"}` : null;
   const sharers = [count(plans, "plan"), count(pulls, "pull request")].filter(Boolean).join(" and ");
+  return `File overlap: ${sharers}. Non-blocking — their pull requests may conflict.`;
+}
+
+/** The overlaps of plan `planId` (#1171), whose owner can do `actions` now: one short warning line
+ * (planOverlapsText); View shared files lists each plan or pull request under its own line, with
+ * Run after it while this plan has a step to start and can wait for it, and the files it shares
+ * as code, those both sides change for sure first. */
+function planOverlaps(planId, overlaps, actions) {
+  const waitable = actions.has("run_after");
   const details = el("details", { class: "plan-overlaps-details", open: openOverlaps.has(planId) || undefined },
-    el("summary", { text: "View shared files" }),
-    el("p", {
+    el("summary", { text: "View shared files", "data-focus": `plan-overlaps:${planId}` }),
+    waitable && overlaps.some((o) => o.wait) ? el("p", {
       class: "muted small",
       text: "Run after it holds this plan's steps that haven't started until that plan or pull request has merged; steps already running finish.",
-    }),
+    }) : null,
     el("ul", { class: "plan-overlaps", "aria-label": "Plans and pull requests that change the same files" },
       ...overlaps.map((o) => el("li", { class: "task-meta" },
         el("div", { class: "plan-overlap-who" },
           `${o.message}.`,
-          o.wait ? waitButton(planId, o.wait, {
+          o.wait && waitable ? waitButton(planId, o.wait, {
             label: "Run after it", busy: "Adding…",
             title: `No step that hasn't started starts until ${o.wait} has merged`,
           }) : null),
@@ -2941,7 +2971,7 @@ function planOverlaps(planId, overlaps) {
   return el("div", { class: "plan-overlap" },
     el("p", { class: "task-meta" },
       el("span", { class: "badge warn", text: "Warning" }),
-      `File overlap: ${sharers}. Non-blocking — their pull requests may conflict.`),
+      planOverlapsText(overlaps, waitable)),
     details);
 }
 
@@ -3021,7 +3051,11 @@ async function setWait(planId, wait, busy, { startNow = false, notOverlap = fals
   } finally {
     waitRequests.delete(key);
     renderTasks();
-    refocus();
+    // Unless the focus went elsewhere meanwhile; the button gone, on its card's heading (#5226).
+    if (!startNow && focusGone()) {
+      refocus();
+      focusPlanTitle(planId);
+    }
   }
 }
 
@@ -3116,7 +3150,11 @@ async function setPause(planId, step, { pause, busy, stop, merge = false, round 
   } finally {
     pauseRequests.delete(key);
     renderTasks();
-    refocus();
+    // Unless the focus went elsewhere meanwhile; the plan's button gone, on its card's heading.
+    if (!keepFocus && focusGone()) {
+      refocus();
+      if (step == null) focusPlanTitle(planId);
+    }
   }
 }
 
@@ -3384,10 +3422,39 @@ function restartFocused(list) {
 /** Restart attempt goes as its step is active again or ends: the focus it had goes to its card
  * `id`, or, that hidden or gone, to the heading of Tasks. */
 function restartRefocus(id) {
-  const lost = () => focusLost() || !document.activeElement.isConnected;
-  if (!id || !lost()) return;
+  if (!id || !focusGone()) return;
   document.getElementById(id)?.focus({ preventScroll: true });
-  if (lost()) $("#tasks-h").focus({ preventScroll: true });
+  if (focusGone()) $("#tasks-h").focus({ preventScroll: true });
+}
+
+/** Whether nothing on the page has the focus: what had it went, or was drawn again. */
+function focusGone() {
+  return focusLost() || !document.activeElement.isConnected;
+}
+
+/** Gives the focus, if nothing has it, to the heading of plan `planId`'s card in Tasks. */
+function focusPlanTitle(planId) {
+  if (focusGone()) document.querySelector(`[data-focus="plan-title:${planId}"]`)?.focus({ preventScroll: true });
+}
+
+/** The control of a plan's own card in `list` that has the focus (not one of a step's card in it),
+ * as { plan, like }, `like` a selector of the same one drawn again; null when none has it. */
+function planActionFocused(list) {
+  const active = document.activeElement;
+  const card = active && list.contains(active) ? active.closest("[data-plan]") : null;
+  if (!card || active === card || active.closest("[data-task]")) return null;
+  const like = reconcileFocusSelector(active, card);
+  return like ? { plan: card.getAttribute("data-plan"), like } : null;
+}
+
+/** An action goes from its plan's card once it can't change anything (#5226): the focus it had,
+ * `was` (see planActionFocused), goes to the card's heading; one that is still there has it again,
+ * also where its card moved to another group. Never takes the focus from anything else. */
+function planCardRefocus(was) {
+  if (!was || !focusGone()) return;
+  const same = document.getElementById(`plan-${was.plan}`)?.querySelector(was.like);
+  if (same) same.focus({ preventScroll: true });
+  else focusPlanTitle(was.plan);
 }
 
 /** Whether the Move dialog's step runs on its peer: as the boss says how far it got (#1600),
@@ -3620,6 +3687,9 @@ function initMoveDialog() {
     const key = opener?.getAttribute("data-move") ?? "";
     const back = opener?.isConnected ? opener : document.querySelector(`[data-move="${CSS.escape(key)}"]`);
     back?.focus({ preventScroll: true });
+    // A plan's Move to… went while the dialog was open (#5226).
+    const plan = /^plan:(\d+)$/.exec(key)?.[1];
+    if (!back && plan) focusPlanTitle(plan);
   });
 }
 
@@ -3701,6 +3771,7 @@ function drawTaskListNow() {
   const focusedPick = taskClearFocused(list);
   const focusedGroup = typeof taskGroupsFocused === "function" ? taskGroupsFocused(list) : null;
   const focusedRestart = restartFocused(list);
+  const focusedAction = planActionFocused(list);
   if (!state.tasks.length) {
     list.replaceChildren(el("li", { class: "empty" }, "No tasks yet. Choose ", el("strong", { text: "Run task" }),
       " below to run a prompt on this agent or a peer."));
@@ -3751,6 +3822,7 @@ function drawTaskListNow() {
   // The checkbox that had the focus has it again, its card now on the page, wherever it moved.
   taskClearRefocus(list, focusedPick);
   restartRefocus(focusedRestart);
+  planCardRefocus(focusedAction);
   // Select failed and Clear finished act on the cards shown.
   renderTaskClearHead(state.tasks, grouped?.shown ?? null);
   renderTaskClearBar();

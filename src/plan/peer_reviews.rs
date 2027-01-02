@@ -1999,9 +1999,10 @@ mod tests {
         );
     }
 
-    /// Posts a review of each head it is asked for, and keeps those heads.
+    /// Posts a review of each head it is asked for, and keeps those heads, and the one each is to
+    /// build on.
     #[derive(Default)]
-    struct Reviews(Mutex<Vec<String>>);
+    struct Reviews(Mutex<Vec<String>>, Mutex<Vec<Option<String>>>);
 
     #[async_trait::async_trait]
     impl PeerReviewer for Reviews {
@@ -2011,6 +2012,7 @@ mod tests {
 
         async fn review(&self, _: &ResolvedOffer, ask: &ReviewAsk) -> ReviewAnswer {
             self.0.lock().unwrap().push(ask.head.clone().unwrap());
+            self.1.lock().unwrap().push(ask.since.clone());
             ReviewAnswer {
                 outcome: ReviewOutcome::Commented,
                 url: Some(format!("{}#pullrequestreview-1", ask.url)),
@@ -2214,6 +2216,44 @@ mod tests {
         let of_ada = (all.steps["ship"].lines.iter()).find(|line| line.peer == "ada");
         assert_eq!(of_ada.unwrap().state, PeerReviewState::Away);
         all.finish().await;
+        for agent in [ada, carol, boss] {
+            agent.shutdown().await;
+        }
+    }
+
+    /// Issue #5074: each reviewer builds on the last head it reviewed whole itself, not on one
+    /// another reviewed, nor on one where its review failed or read only a part of the diff.
+    #[tokio::test]
+    async fn each_reviewer_is_asked_for_the_change_since_the_last_head_it_reviewed_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(dir.path(), "boss").unwrap();
+        let (boss, [(ada, adas), (carol, carols)]) = reviewers(dir.path(), |_, _| ()).await;
+        connect(&boss, &[&ada, &carol]).await;
+        let mut reviews = picked([&ada, &carol], Vec::new());
+        let [of_ada, of_carol] =
+            [0, 1].map(|at| reviews.prepared.as_ref().unwrap().reviewers[at].clone());
+        let answer = |agent: &Agent, head: &str| reviewed(agent, "", head).answer;
+        let mut part = answer(&ada, "second");
+        part.unread = vec!["src/last.rs".into()];
+        let mut failed = answer(&ada, "third");
+        failed.outcome = ReviewOutcome::Failed;
+        for (chosen, answer) in [
+            (&of_ada, answer(&ada, "first")),
+            (&of_ada, part),
+            (&of_carol, answer(&carol, "second")),
+            (&of_ada, failed),
+        ] {
+            reviews.remember(&profile, chosen.clone(), answer);
+        }
+        let (mut jobs, owed) = (JoinSet::new(), checks("fourth"));
+        let only = Some(owed.as_slice());
+        ask_all(&mut jobs, &boss, &profile, "ship", &mut reviews, 1, only);
+        while let Some(job) = jobs.join_next().await {
+            assert!(matches!(job.unwrap(), Job::Answered { answer: Ok(_), .. }));
+        }
+        assert_eq!(*adas.0.lock().unwrap(), ["fourth"]);
+        assert_eq!(*adas.1.lock().unwrap(), [Some("first".to_owned())]);
+        assert_eq!(*carols.1.lock().unwrap(), [Some("second".to_owned())]);
         for agent in [ada, carol, boss] {
             agent.shutdown().await;
         }

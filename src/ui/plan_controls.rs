@@ -4,7 +4,7 @@ use crate::audit::{
     PlanWaitRecord, UiPage,
 };
 use crate::owner_keeps::Who;
-use crate::plan::Pause;
+use crate::plan::{Pause, PlanAction, PlanNow, Step};
 
 /// Who pauses or resumes a plan or a step, and where they asked (#4359).
 pub(super) struct PauseCaller {
@@ -122,10 +122,116 @@ pub(super) fn show_pauses(
     }
 }
 
+/// Where the steps and waits of the running plan of `control`, whose steps' cards are in `tasks`,
+/// are now (#5226); `paused` is what holds it.
+fn plan_now(control: &PlanControl, paused: &crate::plan::Paused, tasks: &[TaskView]) -> PlanNow {
+    let ids: HashSet<u64> = control.steps.values().copied().collect();
+    let cards: HashMap<u64, &TaskView> = (tasks.iter())
+        .filter(|t| ids.contains(&t.id))
+        .map(|t| (t.id, t))
+        .collect();
+    let steps: Vec<(&Step, &TaskView)> = control
+        .plan
+        .steps
+        .iter()
+        .filter_map(|step| {
+            let id = control.steps.get(&step.id)?;
+            Some((step, *cards.get(id)?))
+        })
+        .collect();
+    let left: Vec<(&Step, &TaskView)> = (steps.iter().copied())
+        .filter(|(_, t)| !t.finished())
+        .collect();
+    let pull_step_runs = left
+        .iter()
+        .any(|(_, t)| t.pull_request && t.status == "running");
+    let makes_rounds =
+        (left.iter()).any(|(_, t)| t.pull_request && t.status == "running" && !watched_alone(t));
+    // Changes asked for at a sign-off run the steps before it again, and a failed step may be
+    // tried again now.
+    let runs_again = |(step, t): &(&Step, &TaskView)| {
+        t.retry.as_ref().is_some_and(|retry| retry.now)
+            || left
+                .iter()
+                .any(|(signoff, _)| crate::plan::waits::may_run_again(&control.plan, signoff, step))
+    };
+    PlanNow {
+        unstarted: left.iter().filter(|(_, t)| !has_started(t)).count(),
+        unfinished: left.len(),
+        pull_step_runs,
+        queues_again: makes_rounds
+            || left.iter().any(|(_, t)| queued_at_peer(t))
+            || steps.iter().any(runs_again),
+        waits: paused.waits.iter().any(|on| !paused.cleared(&on.wait)),
+    }
+}
+
+/// What the owner can do now to running plan `plan` as a whole (see
+/// [`crate::plan::plan_actions`]).
+fn actions_now(shared: &Shared, control: &PlanControl) -> Vec<PlanAction> {
+    let paused = control.pauses.now();
+    let tasks = shared.tasks.lock().unwrap();
+    crate::plan::plan_actions(&plan_now(control, &paused, &tasks))
+}
+
+/// A 409 saying why, unless running plan `plan` takes `action` now: its card may have offered it
+/// before the plan went on (#5226).
+pub(super) fn allows(
+    shared: &Shared,
+    plan: u64,
+    control: &PlanControl,
+    action: PlanAction,
+) -> Result<(), ApiError> {
+    if actions_now(shared, control).contains(&action) {
+        return Ok(());
+    }
+    let error = json!({ "error": action.refusal(plan) });
+    Err((StatusCode::CONFLICT, Json(error)))
+}
+
+/// Shows what the owner can do now to plan `plan`, if it runs here, on its steps' cards (#5226).
+pub(super) fn show_actions(shared: &Shared, plan: u64) {
+    let control = shared.plans.lock().unwrap().get(&plan).cloned();
+    let Some(control) = control else {
+        return;
+    };
+    let ids: HashSet<u64> = control.steps.values().copied().collect();
+    // Worked out again after the cards are written: what was written meanwhile from a newer state
+    // isn't undone.
+    loop {
+        let paused = control.pauses.now();
+        let (actions, stale) = {
+            let tasks = shared.tasks.lock().unwrap();
+            let actions = crate::plan::plan_actions(&plan_now(&control, &paused, &tasks));
+            let stale: Vec<u64> = (tasks.iter())
+                .filter(|t| ids.contains(&t.id) && t.plan_run.actions != actions)
+                .map(|t| t.id)
+                .collect();
+            (actions, stale)
+        };
+        if stale.is_empty() {
+            return;
+        }
+        for id in stale {
+            shared.update_task(id, |t| t.plan_run.actions.clone_from(&actions));
+        }
+    }
+}
+
+/// [`show_actions`] of the plan that run `run` runs here.
+pub(super) fn show_actions_of_run(shared: &Shared, run: &str) {
+    let plan = (shared.plans.lock().unwrap().iter())
+        .find(|(_, control)| control.run == run)
+        .map(|(plan, _)| *plan);
+    if let Some(plan) = plan {
+        show_actions(shared, plan);
+    }
+}
+
 /// Pauses (or with `resume`, resumes) running plan `plan`, or its step `step` (#1035), for
 /// `caller`, audited and said in the activity with where it came from (#4359): what to tell its
 /// owner, or a 404 for a plan that isn't running here or an unknown step, and a 409 for one
-/// that already is so or a step that ended.
+/// that already is so, a step that ended or a plan with nothing to pause (#5226).
 pub(super) fn pause_plan(
     shared: &Shared,
     plan: u64,
@@ -174,6 +280,9 @@ pub(super) fn pause_plan(
                 Err(conflict(format!("plan {plan} isn't paused")))
             }
         } else {
+            if !pauses.plan_paused() {
+                allows(shared, plan, &control, PlanAction::Pause)?;
+            }
             let record = record("no step starts until you resume it");
             if pauses.pause_plan_as(caller.pause(), Some(&record)) {
                 report(&record);
@@ -1072,6 +1181,30 @@ fn step_started(t: &TaskView) -> bool {
         })
 }
 
+/// Whether plan step task `t`, which hasn't ended, has started: its peer said that it works on
+/// it (one that did still has while it reconnects, queues again or is taken up again after a
+/// restart), not only this agent that it sent it there; or it is a sign-off that asks for its
+/// answer, or a step this agent runs itself, which has no peer to say so.
+fn has_started(t: &TaskView) -> bool {
+    matches!(t.approval_wait, Some(ApprovalWait::Answer { .. }))
+        || (t.status == "running"
+            && (t.card.ran || t.workiq || t.availability.is_some() || watched_alone(t)))
+}
+
+/// Whether this agent itself watches the pull request of plan step task `t`, for merging only,
+/// as its peer is gone: it makes no rounds, which would wait for room.
+fn watched_alone(t: &TaskView) -> bool {
+    t.pull_request && t.card.peer.as_deref() == Some("you")
+}
+
+/// Whether plan step task `t` waits in its peer's queue.
+fn queued_at_peer(t: &TaskView) -> bool {
+    use crate::protocol::Phase;
+    t.status == "running"
+        && (t.progress.as_ref())
+            .is_some_and(|p| matches!(p.phase, Phase::Queued | Phase::PeerPaused))
+}
+
 /// When Move to… moves a running step (#1600): now, stopping it on its peer, or once the
 /// attempt its model is on, or a pull request step's round in progress, has ended. A step's
 /// last attempt ends the step, so such a step only moves now.
@@ -1672,7 +1805,8 @@ fn move_steps(
 }
 
 /// Moves every step of running plan `plan` that hasn't ended to `to` for `why` (#1309):
-/// see [`move_steps`]; a 404 for a plan that isn't running here.
+/// see [`move_steps`]; a 404 for a plan that isn't running here, and a 409 for one with a single
+/// step left, which moves from its own card (#5226).
 fn move_all_plan_steps(
     shared: &Shared,
     plan: u64,
@@ -1697,6 +1831,9 @@ fn move_all_plan_steps(
             .map(|step| (plan, control.clone(), step.id.clone()))
             .collect()
     };
+    if !steps.is_empty() {
+        allows(shared, plan, &control, PlanAction::Move)?;
+    }
     move_steps(
         shared,
         steps,
@@ -2036,12 +2173,11 @@ pub(super) async fn stop_waiting_route(
     {
         let mut starting = s.starting.lock().unwrap();
         let control = running_plan_control(&s, id)?;
+        allows(&s, id, &control, PlanAction::StartWithoutWaiting)?;
         let mut record = caller.record(id, &control, action);
         if !control.pauses.release_waits(None, Some(&mut record)) {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({ "error": format!("plan {id} doesn't wait") })),
-            ));
+            let error = PlanAction::StartWithoutWaiting.refusal(id);
+            return Err((StatusCode::CONFLICT, Json(json!({ "error": error }))));
         }
         starting.remove(&id);
         if let Some(control) = s.plans.lock().unwrap().get_mut(&id) {
@@ -2074,7 +2210,9 @@ pub(super) async fn not_overlap_route(
     let starting = s.starting.lock().unwrap();
     let control = running_plan_control(&s, id)?;
     let mut record = caller.record(id, &control, PlanWaitAction::NotOverlap);
-    if !control.pauses.release_waits(Some(&wait), Some(&mut record)) {
+    if allows(&s, id, &control, PlanAction::NotOverlap).is_err()
+        || !control.pauses.release_waits(Some(&wait), Some(&mut record))
+    {
         // A wait it still has names no files: one of its own `wait:` lines, not an overlap.
         let paused = control.pauses.now();
         let error = if paused.waits.iter().any(|on| on.wait == wait) && !paused.cleared(&wait) {
@@ -2125,7 +2263,8 @@ fn running_plan_control(shared: &Shared, id: u64) -> Result<PlanControl, ApiErro
 }
 
 /// Holds running plan `plan` until `text` (a `wait:` line's value) is done, as the plan
-/// check would check that line; a wait that would never end is refused.
+/// check would check that line; a wait that would never end is refused, and so is one of a plan
+/// with no step left to start, which would hold nothing (#5226).
 fn add_wait(
     shared: &Shared,
     plan: u64,
@@ -2173,6 +2312,7 @@ fn add_wait(
             )));
         }
     }
+    allows(shared, plan, &control, PlanAction::RunAfter)?;
     let mut record = caller.record(plan, &control, PlanWaitAction::RunAfter);
     record.waits.push(wait.clone());
     let on = WaitOn::new(wait.clone());
@@ -2197,8 +2337,242 @@ fn add_wait(
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan_priority::tests::{boss, plan_here};
     use super::super::tests::task;
     use super::*;
+
+    /// Issue #5226: what a plan's card offered before the plan went on is refused with why, and
+    /// changes nothing; each is taken again in the state the card offers it in.
+    #[tokio::test]
+    async fn a_stale_plan_action_is_refused_with_why_and_changes_nothing() {
+        use crate::plan::{Priority, Wait, WaitOn};
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        let (pauses, order, _) = plan_here(&s, 5, "build @worker:app Build it", 1_000);
+        plan_here(&s, 6, "other @worker:app Other work", 2_000);
+        let waiter = || WaitCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            start_now: false,
+        };
+        let pauser = PauseCaller {
+            by: "you".to_owned(),
+            from: PlanActionFrom::WebUi,
+            place: None,
+        };
+        let error = |(status, Json(error)): ApiError| (status.as_u16(), error["error"].clone());
+        let prioritize = || {
+            let body = serde_json::from_value(json!({ "priority": "high" })).unwrap();
+            plan_priority::change_priority_route(State(s.clone()), Path(5), Ok(Json(body)))
+        };
+        let clear = || {
+            let body = serde_json::from_value(json!({ "wait": "plan 6" })).unwrap();
+            not_overlap_route(State(s.clone()), Path(5), waiter(), Ok(Json(body)))
+        };
+        let actions = || {
+            show_actions(&s, 5);
+            let tasks = s.tasks.lock().unwrap();
+            let task = tasks.iter().find(|t| t.id == 50).unwrap();
+            task.plan_run.actions.clone()
+        };
+
+        s.update_task(50, |t| {
+            t.status = "running";
+            t.card.ran = true;
+            t.progress = Some(Progress::new(Phase::Running, "the model is working"));
+        });
+        let before = pauses.now();
+        assert_eq!(actions(), [PlanAction::Cancel]);
+        for (refused, why) in [
+            (
+                add_wait(&s, 5, "plan 6", waiter()).map(|_| ()),
+                "plan 5 has no step left to start, so it can't wait for anything",
+            ),
+            (
+                pause_plan(&s, 5, None, false, &pauser).map(|_| ()),
+                "plan 5 has nothing to pause: it has no step left to start, and no pull request \
+                 step runs",
+            ),
+            (
+                move_all_plan_steps(&s, 5, "@other", None).map(|_| ()),
+                "plan 5 has fewer than two steps that haven't ended: move the step itself",
+            ),
+            (
+                prioritize().await.map(|_| ()),
+                "plan 5 has no step left that waits for room, so its priority changes nothing",
+            ),
+            (
+                stop_waiting_route(State(s.clone()), Path(5), waiter())
+                    .await
+                    .map(|_| ()),
+                "plan 5 doesn't wait",
+            ),
+            (clear().await.map(|_| ()), "plan 5 doesn't wait for plan 6"),
+        ] {
+            assert_eq!(error(refused.unwrap_err()), (409, json!(why)));
+        }
+        assert_eq!(pauses.now(), before);
+        assert_eq!(order.priority(), Priority::Normal);
+        let log = AuditLog::read_records(&s.info.profile.audit_path(), usize::MAX);
+        assert!(log.unwrap_or_default().is_empty());
+
+        // One that worked still has started while it reconnects or queues again.
+        for (phase, offered) in [
+            (Phase::Reconnecting, vec![PlanAction::Cancel]),
+            (
+                Phase::Queued,
+                vec![PlanAction::Priority, PlanAction::Cancel],
+            ),
+        ] {
+            s.update_task(50, |t| {
+                t.progress = Some(Progress::new(phase, "on its way"));
+            });
+            assert_eq!(actions(), offered);
+        }
+
+        // A running pull request step makes rounds, which a pause holds and which wait for room.
+        s.update_task(50, |t| t.pull_request = true);
+        assert_eq!(
+            actions(),
+            [PlanAction::Pause, PlanAction::Priority, PlanAction::Cancel]
+        );
+        assert!(add_wait(&s, 5, "plan 6", waiter()).is_err());
+        assert!(pause_plan(&s, 5, None, false, &pauser).is_ok());
+        assert!(pause_plan(&s, 5, None, true, &pauser).is_ok());
+        assert!(prioritize().await.is_ok());
+
+        // One queued at its peer that never worked hasn't started.
+        s.update_task(50, |t| {
+            t.pull_request = false;
+            t.card.ran = false;
+            t.progress = Some(Progress::new(Phase::Queued, "waiting for a free slot"));
+        });
+        assert!(actions().contains(&PlanAction::RunAfter));
+        assert!(add_wait(&s, 5, "plan 6", waiter()).is_ok());
+        assert!(actions().contains(&PlanAction::StartWithoutWaiting));
+        let left = stop_waiting_route(State(s.clone()), Path(5), waiter()).await;
+        assert!(left.is_ok());
+        let on = WaitOn {
+            files: vec!["src/x.rs".to_owned()],
+            ..WaitOn::new(Wait::Plan(6))
+        };
+        assert!(pauses.wait_for(on));
+        assert!(clear().await.is_ok());
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a plan moves as a whole from two steps that haven't ended on, and a step a
+    /// sign-off may run again can wait for room again, though none is left to start.
+    #[tokio::test]
+    async fn a_plans_steps_left_say_whether_it_moves_and_queues_again() {
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        let text = "build @worker:app Build it\nok after build approve @me Fine?";
+        plan_here(&s, 5, text, 1_000);
+        let control = running_plan_control(&s, 5).unwrap();
+        s.update_task(50, |t| {
+            t.status = "running";
+            t.progress = Some(Progress::new(Phase::Running, "the model is working"));
+        });
+        assert!(actions_now(&s, &control).contains(&PlanAction::Move));
+        s.update_task(50, |t| t.status = "done");
+        s.update_task(51, |t| {
+            t.status = "running";
+            t.approval_wait = Some(ApprovalWait::Answer { owner: true });
+        });
+        assert_eq!(
+            actions_now(&s, &control),
+            [PlanAction::Priority, PlanAction::Cancel]
+        );
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a last step that this agent only said it sent, moved or took up again hasn't
+    /// started, until its peer says that it works on it; one that worked before a restart has.
+    #[tokio::test]
+    async fn a_step_only_said_to_be_sent_to_its_peer_can_still_wait() {
+        use crate::plan::StepState;
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        plan_here(&s, 5, "build @worker:app Build it", 1_000);
+        let control = running_plan_control(&s, 5).unwrap();
+        let shows = |progress| {
+            let peer = "worker".to_owned();
+            let state = StepState::Running { peer, progress };
+            s.update_task(50, |t| plan_start::apply_state(&s, t, &state));
+            actions_now(&s, &control)
+        };
+        let says = |text| Some(Progress::new(Phase::Running, text));
+        let unstarted = [
+            PlanAction::RunAfter,
+            PlanAction::Pause,
+            PlanAction::Priority,
+            PlanAction::Cancel,
+        ];
+        let resumed = "taken up again after this agent restarted";
+        for sent in [None, says("moved here: w2 is full"), says(resumed)] {
+            assert_eq!(shows(sent.clone()), unstarted, "{sent:?}");
+        }
+        let works = Progress {
+            since_ms: Some(1_000),
+            ..Progress::new(Phase::Running, "the model is working")
+        };
+        for after in [Some(works), says(resumed)] {
+            assert_eq!(shows(after.clone()), [PlanAction::Cancel], "{after:?}");
+        }
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
+
+    /// Issue #5226: a pull request step whose peer makes rounds may wait for room again. One this
+    /// agent watches for merging only, as that peer is gone, doesn't, but a pause still holds its
+    /// merge.
+    #[tokio::test]
+    async fn a_pull_request_watched_for_merging_only_has_no_priority_to_change() {
+        use crate::plan::StepState;
+        use crate::protocol::{Phase, Progress};
+
+        let root = tempfile::tempdir().unwrap();
+        let (agent, server) = boss(root.path()).await;
+        let s = server.shared.clone();
+        let text = "build @worker:app Build it\nship after build pr @worker:app";
+        plan_here(&s, 5, text, 1_000);
+        s.update_task(50, |t| t.status = "done");
+        s.update_task(51, |t| t.pull_request = true);
+        let control = running_plan_control(&s, 5).unwrap();
+        let rounds = vec![PlanAction::Pause, PlanAction::Priority, PlanAction::Cancel];
+        let merging_only = vec![PlanAction::Pause, PlanAction::Cancel];
+        for (peer, since_ms, offered) in [
+            ("worker", Some(1_000), rounds),
+            ("you", None, merging_only.clone()),
+            ("you", Some(1_000), merging_only),
+        ] {
+            let progress = Some(Progress {
+                since_ms,
+                ..Progress::new(Phase::PullRequest, "waiting for CI")
+            });
+            let peer = peer.to_owned();
+            let state = StepState::Running { peer, progress };
+            s.update_task(51, |t| {
+                t.card.ran = false;
+                plan_start::apply_state(&s, t, &state);
+            });
+            assert_eq!(actions_now(&s, &control), offered, "{state:?}");
+        }
+        agent.shutdown().await;
+        server.stopped().await.unwrap();
+    }
 
     /// Issue #1309: through the API, Move to… refuses a pull request step until its pull
     /// request is open, then moves it only to a place that can take it over; it refuses a

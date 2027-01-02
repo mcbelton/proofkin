@@ -3094,3 +3094,53 @@ async fn not_a_real_overlap_clears_only_that_wait_and_the_others_still_hold_the_
     .await;
     boss.agent.shutdown().await;
 }
+
+/// Issue #5226: Run after it on a plan whose only step runs says no step is left to start, and
+/// changes nothing; a plan with a step left takes it. Once the plan it overlaps with ends, the
+/// overlap leaves the card of the plan that still runs.
+#[tokio::test]
+async fn run_after_it_needs_a_step_left_to_start_and_an_ended_plans_overlap_goes() {
+    let rig = PauseRig::new(&["edit src/x.rs", "fix src/x.rs"]).await;
+    let boss = rig.boss().await;
+    let first = boss.plan("edit @worker edit src/x.rs").await;
+    rig.until_started("edit src/x.rs", 1).await;
+    let running = boss.plan("fix @worker fix src/x.rs").await;
+    rig.until_started("fix src/x.rs", 1).await;
+    let steps = boss
+        .until("the running plan's card offers what it can do", |steps| {
+            paused_of(steps, "fix").is_some_and(|p| p["overlaps"][0]["plan"] == first)
+                && step_of(steps, "fix")["plan_run"]["actions"] == json!(["cancel"])
+        })
+        .await;
+    let before = paused_of(&steps, "fix").unwrap().clone();
+    let wait = json!({ "wait": format!("plan {first}") });
+    let refused = boss
+        .send("POST", &format!("/api/plans/{running}/waits"), wait.clone())
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.json()["error"],
+        format!("plan {running} has no step left to start, so it can't wait for anything")
+    );
+    let steps = boss.until("its card is read again", |_| true).await;
+    assert_eq!(paused_of(&steps, "fix"), Some(&before));
+    let audit = boss.call("GET", "/api/audit?kind=plan_wait").await.json();
+    assert_eq!(audit["entries"], json!([]), "{audit}");
+
+    // The worker's two slots are taken, so this one's step hasn't started.
+    let later = boss.plan("tidy @worker tidy").await;
+    let added = boss
+        .send("POST", &format!("/api/plans/{later}/waits"), wait)
+        .await;
+    assert_eq!(added.status, 200, "{}", added.body);
+
+    rig.open("edit src/x.rs", 1);
+    let steps = boss
+        .until("the ended plan's overlap is gone", |steps| {
+            status_of(steps, "edit") == "done"
+                && paused_of(steps, "fix").is_none_or(|p| p["overlaps"].is_null())
+        })
+        .await;
+    assert_eq!(status_of(&steps, "fix"), "running");
+    boss.agent.shutdown().await;
+}

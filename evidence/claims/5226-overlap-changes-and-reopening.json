@@ -1,0 +1,69 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-HOLD-TAKEN-ON-STEP",
+      "area": "plans",
+      "claim": "A step that a held plan asks back after its peer took it on, but before it joined the peer's queue, is given back as it joins the queue, also when the peer has a slot free, and never starts.",
+      "tests": [
+        "lib::agent::connections::a_task_asked_back_before_it_joins_the_queue_never_starts"
+      ]
+    },
+    {
+      "id": "PLAN-HOLD-TEAM-STEP",
+      "area": "plans",
+      "claim": "A held plan takes back a team step whose lead waits for a slot for its model to write the team plan in, also after the lead said that it updated its folder. Once that model writes, the step goes on and isn't asked back.",
+      "tests": [
+        "lib::agent::delegation::a_held_plans_team_step_is_asked_back_until_its_lead_writes_the_team_plan",
+        "agents::a_held_plan_takes_back_a_team_step_before_its_lead_writes_the_team_plan"
+      ]
+    },
+    {
+      "id": "PLAN-HOLD-ASKS-PACED",
+      "area": "plans",
+      "claim": "A held plan whose peer keeps a queued step, and answers each ask for it with its place in the queue, doesn't ask again at once for each answer.",
+      "tests": [
+        "lib::agent::delegation::a_held_plan_doesnt_ask_again_at_once_for_a_step_its_peer_keeps"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-MERGED-STALE-READ",
+      "area": "plans",
+      "claim": "A read of GitHub from before a pull request merged doesn't bring back the overlap with it, also when the merge was known before the overlaps were looked for.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_stale_read_doesnt_bring_back_a_merged_pull_request"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-CHANGED-AGAIN",
+      "area": "plans",
+      "claim": "A file that a step commits again after the pull request that changed it closed keeps the overlap while the plan is still to ship that change, and leaves it once the pull request with it ends.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_file_changed_again_after_its_pull_request_closed_keeps_the_overlap"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-REOPENED",
+      "area": "plans",
+      "claim": "A pull request that closed while a step left kept the overlap, and that the step following it or GitHub says is open again, keeps the overlap after that step left ends, until it closes again.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_pull_request_opened_again_keeps_the_overlap_until_it_closes_again"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-OPENED-SINCE-GITHUB",
+      "area": "plans",
+      "claim": "An overlap names a pull request its plan opened after it was found, so that it goes once GitHub says that one closed, also when the step that followed it ended without saying so.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_pull_request_opened_since_goes_once_only_github_says_it_closed"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-FOLLOWED-LATER",
+      "area": "plans",
+      "claim": "An overlap found with an open pull request that no running plan followed yet goes as the step of a plan that follows it since ends with it merged or closed, without asking GitHub. One with the same number in another repository leaves it.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_pull_request_a_plan_followed_later_goes_as_its_step_ends"
+      ]
+    }
+  ]
+}

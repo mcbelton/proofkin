@@ -628,10 +628,17 @@ proofkin plan pause 12 --step review --profile boss  # one step
 proofkin plan resume 12 --profile boss               # or --step review
 ```
 
-- **A paused plan** starts no step that hasn't started. Steps already running finish (stop
-  one with its own **Stop step**). A pull request step makes no review, conflict or CI
-  round and doesn't merge: it still follows the pull request, and goes on with its rounds
-  once resumed. Its card says **Paused**, who paused it, where the pause came from if the
+- **A paused plan** starts no step that hasn't started. One queued at its peer is taken back
+  once the peer confirms that it never started, and sent again once the plan goes on; one that
+  had started by then finishes, as does one at a peer whose hello doesn't say
+  `"withdraws": true` (an older release). Steps already running finish
+  (stop one with its own **Stop step**). A pull request step makes no review, conflict or CI
+  round and doesn't merge: a round in progress stops at once, as for **Pause step** below. It
+  still follows the pull request, and goes on with its rounds once resumed. So **Pause plan**
+  stays on the card while a pull request step runs, even with no step left to start; with only
+  other steps running, it would hold nothing, and isn't there
+  ([#5226](https://github.com/mcbelton/proofkin/issues/5226)).
+  Its card says **Paused**, who paused it, where the pause came from if the
   agent recorded it, and when ("Paused by you, from the web UI · 10:52 PM"). It offers
   **Resume plan**, which goes on where the plan left off: the waiting steps start once
   their dependencies allow. A paused step's card says the same about its own pause.
@@ -666,7 +673,8 @@ proofkin plan resume 12 --profile boss               # or --step review
 - The web UI does it with `POST /api/plans/{id}/pause` and `POST /api/plans/{id}/resume`
   for the plan, and `POST /api/plans/{id}/steps/{step}/pause` and `.../resume` for a step
   (`id` is the plan's task number). Each answers `{"message": …}`, 404 for a plan not
-  running here or an unknown step, and 409 when it is already so or the step has ended.
+  running here or an unknown step, and 409 when it is already so, the step has ended, or the
+  plan has nothing to pause: no step left to start and no pull request step running.
   Each step's task (`GET /api/state`, `tasks`) shows `paused`: `plan` and `step`, each
   with who paused it (`by`), when (`at_ms`) and, in words, where that came from (`from`,
   such as `from the web UI, Tasks page` or `from the CLI`). A lead session's pause has no
@@ -819,11 +827,27 @@ shares under it, those that both sides change for sure first
   plans' tracker repository). **Wait for #1082**, offered only for pull requests of that
   repository, adds `wait: #1082`: the plan waits for that pull request to merge, not for
   the rest of plan 175.
-- On a running plan's card, it holds the plan the same way: steps already running
-  finish, and no other starts until that plan is done (`POST /api/plans/{id}/waits`
+- On a running plan's card, while a step hasn't started, it holds the plan the same way: steps
+  already running finish, and no other starts until that plan is done: one queued at its peer
+  is taken back, as for a paused plan (`POST /api/plans/{id}/waits`
   with `{"wait": "plan 175"}`; 400 for a plan that can't be waited for, such as itself
   or one that waits for this plan, 404 for a plan not running here, and 409 for a wait
-  it has already).
+  it has already, or when the plan has no step left to start, which the wait would hold).
+- An overlap leaves the card once the plan it is with ends, or its pull request merges or
+  closes, even while that plan still has a sign-off left
+  ([#5226](https://github.com/mcbelton/proofkin/issues/5226)). One with a plan that still runs
+  stays while another of its pull requests is open or still to come, or a step left names a
+  shared file, and then names only the files those change; a file only such a step names goes as
+  that step ends. A file that a step commits again after the pull request that changed it ended
+  stays while the plan is still to ship that commit. While a pull request that plan opened after
+  the overlap was found is open, the overlap keeps its files. A pull
+  request with the same number in another repository doesn't count. One that closed and was
+  opened again stays until it closes again, also where a step left kept the overlap meanwhile.
+  When GitHub can't be asked about a pull request, its
+  overlap stays. With no overlap left, the warning goes.
+- Once the plan has no step left to start, none can wait: **Run after it** goes, and the warning
+  is one line that names what is left, such as *Its pull request may conflict with #5144 and plan
+  6034*, with the files still behind **View shared files**.
 - In the plan check, **Run without waiting** sits beside **Run after it** on the overlap
   warning. It starts the plan without the overlap waits, whatever its priority. Without it,
   the conventions' `wait: overlapping` adds the waits when the plan starts, even when you
@@ -864,8 +888,37 @@ it is of when it is the plan waited for; a wait cleared as not a real overlap is
 them) and `overlaps` (each with its `files`, the `plan`
 or `pull` it shares them with, its `message`, the `wait` that **Run after it** adds, the
 `pulls` the plan could wait for instead when the files come only from the running plan's
-open pull requests, `sure`: for each file both sides or one side change for sure,
+open pull requests, `repo`: the repository of its pull requests, as
+`github.com/acme/app`, `diffs`: the `files` each open `pull` of the running plan changes, none for
+one that changes no shared file, `opened`: the pull requests the running plan opened since, which
+may change any of the files, `over`: each `pull` that merged or closed since, with its `files`,
+the `changes` it took along (the commits of the plan's steps), and `unknown` when which files it
+changed was never known,
+`waitable`: whether the plan can wait for pull requests of that repository, `sure`: for each file both sides or one side change for sure,
 2 or 1, and `guesses`, as for a wait).
+
+Each step's task of a running plan also lists what the plan can be told to do now, in
+`plan_run.actions` ([#5226](https://github.com/mcbelton/proofkin/issues/5226)). The plan's card in
+**Tasks** offers these and leaves out the others, rather than showing them disabled: a button is
+disabled only while its own request is being sent. The boss answers 409, with why, to one that
+isn't there, and changes nothing:
+
+| Action | When it is there |
+| --- | --- |
+| `run_after` (**Run after it**) | a step hasn't started |
+| `start_without_waiting` (**Start without waiting**), `not_overlap` (**Not a real overlap**) | the plan waits |
+| `pause` (**Pause plan**) | a step hasn't started, or a pull request step runs |
+| `move` (**Move to…** on the plan) | two or more steps haven't ended |
+| `priority` (**Priority**) | a step hasn't started, or may wait for room again |
+| `cancel` (**Cancel plan**) | always, while the plan runs |
+
+A step sent to its peer or queued there hasn't started until the peer says that it works on it,
+unless it worked before and queues again, reconnects or is taken up again after a restart. A pull
+request step that the boss watches for merging only, as its peer is gone, doesn't wait for room
+again. `not_overlap` still needs a wait that names files,
+and a paused plan can always be resumed (**Resume plan**). The last step that hasn't ended moves
+with its own **Move…**. When the button that has the keyboard focus goes, the focus moves to the
+card's heading.
 
 <a id="plan-priority"></a>
 
@@ -939,7 +992,8 @@ becomes.
   meanwhile): its steps that wait for room take their places at the new priority, at the
   boss and in their peers' queues, and its steps that run go on. The feed and the [audit
   log](commands.md#audit-log) record each change (*Plan 12's priority set to urgent (was normal) by
-  you*). A team run this agent leads for a peer has no **Priority**.
+  you*). A team run this agent leads for a peer has no **Priority**, nor has a plan's card in
+  **Tasks** once no step of it is left to start or may wait for room again.
 - **A waiting step's place** shows on its card in **Tasks**: *2nd in line for #devboxes*
   while it waits at the boss, *2nd in line on belton-devbox* in that peer's queue (other
   bosses' tasks counted; *2nd in line on carols-box, which ranks it as normal among other
@@ -975,7 +1029,8 @@ becomes.
   change its priority or order.
 - The web UI does it with `POST /api/plans/{id}/priority` and `{"priority": "high"}` (`id`
   is the plan's task number): it answers `{"message": …, "priority": …}`, 404 for a plan not
-  running here, 409 for the priority it has already, and 400 for another value.
+  running here, 409 for the priority it has already or when no step is left to start or to
+  wait for room again, and 400 for another value.
   `POST /api/plans/{id}/order` with `{"to": "up"}` (or `"down"`, `"top"`) moves a plan
   waiting to start, answering `{"message": …}`, and
   `POST /api/plans/{id}/steps/{step}/order` with the same moves a step, answering
@@ -1187,7 +1242,8 @@ with the request above, naming that peer (`{"to": "@w1"}`), now:
 **A plan's or a peer's steps move at once.** When a machine must go away or is
 overloaded, you needn't move its steps one by one:
 
-- **Move to…** on a plan's card moves all its steps that haven't ended. **Move its steps
+- **Move to…** on a plan's card moves all its steps that haven't ended, while there are two or
+  more; the last one has its own **Move…**. **Move its steps
   to…** on a peer's card (under **Details**) moves every step of the plans running here
   that is on that peer: running there, or waiting to go there. Both open the Move dialog:
   pick a peer or squad, add a reason under **Why** if you like, and **Move steps**.
@@ -1204,7 +1260,8 @@ overloaded, you needn't move its steps one by one:
   `"why"`. They answer `{"message": …, "moved": [{"plan", "step", "from", "message"}],
   "kept": [{"plan", "step", "error"}]}` (`from`: the peer a running step stops on). When
   no step moves, they answer 400 if none could run there and 409 otherwise, with why for
-  each step; 409 too when there is no step to move, 404 for a plan not running here, and
+  each step; 409 too when there is no step to move, or a plan has only one left (move that
+  step itself), 404 for a plan not running here, and
   400 for moving a peer's steps to that peer, a peer not on the allowlist or a reason too
   long.
 

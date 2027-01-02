@@ -259,7 +259,7 @@ of its own:
 | --- | --- | --- |
 | The chat memory's context build ([#2324](https://github.com/mcbelton/proofkin/issues/2324)) | a p95 of 150 ms or more | one, in `tests/chat_memory_latency.rs` |
 | The first view's load budget ([#3182](https://github.com/mcbelton/proofkin/issues/3182)) | more than 1.5 s for its GETs in all, or over its request, byte or Settings limits | two, in `tests/ui.rs` |
-| A Tasks progress event's draw ([#3184](https://github.com/mcbelton/proofkin/issues/3184)) | a median above 5 ms, or over 5,000 elements on the page | one, in `tests/ui.rs` |
+| A Tasks progress event's draw ([#3184](https://github.com/mcbelton/proofkin/issues/3184)) | a median above twice the time of the [runner's fixed work](web-ui.md#reading-only-what-is-on-screen) ([#5269](https://github.com/mcbelton/proofkin/issues/5269)), more than one card made or drawn, or over 5,000 elements on the page | one, in `tests/ui.rs` |
 
 **One release build.** Before, the first gate was a unit test and the others integration
 tests. Cargo builds the library in one way for its unit tests and in another for the tests
