@@ -21541,11 +21541,32 @@ async fn the_first_view_keeps_its_element_budget_at_todays_volume() {
 /// the page holds at most 5,000 elements, each Tasks group drawing a page of its cards with Show
 /// more for the rest, and a progress event of a running task draws its card again and only it:
 /// every other card and element of the list stays the same, with the focus and the scroll, in
-/// at most 5 ms (the median of 15 events; tests/task-rows.test.cjs) with [`STRICT_LOAD_BUDGET`]
-/// set, as CI's `latency` job runs it alone in a release build; 50 ms in the suite.
+/// at most twice the time of the runner's fixed work (#5269; the medians of 15;
+/// tests/task-rows.test.cjs) with [`STRICT_LOAD_BUDGET`] set, as CI's `latency` job runs it alone
+/// in a release build; 50 ms in the suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tasks_progress_event_redraws_only_its_card_at_ten_times_todays_volume() {
     task_rows_and_element_budget(10).await;
+}
+
+/// Issue #5269: the verdict on a progress event's draw, from given times and counts
+/// (tests/task-draw-budget.test.cjs): the same page passes on a runner half as fast, and one that
+/// draws twice the cards, or twice as slowly, fails at both speeds.
+#[test]
+fn a_progress_draws_limit_follows_the_runners_speed_not_the_pages() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .args(["--test", "--test-reporter=tap"])
+        .arg(root.join("tests/task-draw-budget.test.cjs"))
+        .output()
+        .expect("node must be installed to run the draw budget's tests");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|line| line.trim() == "# pass 6"),
+        "all six cases must run and pass: {stdout}"
+    );
 }
 
 async fn task_rows_and_element_budget(scale: u32) {

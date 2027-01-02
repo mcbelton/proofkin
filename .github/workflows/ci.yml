@@ -667,7 +667,8 @@ jobs:
   # fails only above 2 s. The web UI's first view keeps its strict load budget here too
   # (#3182): its GETs answered within 1.5 s in all, in a release build of those tests alone
   # (PROOFKIN_STRICT_LOAD_BUDGET); in the suite they fail only above 10 s. So does a Tasks
-  # progress event's draw (#3184): at most 5 ms here, 50 ms in the suite.
+  # progress event's draw (#3184): at most twice the runner's fixed work here (#5269), 50 ms in
+  # the suite.
   # One release build serves the three gates (#4185): all are integration tests, so they use
   # the same build of the library. Each gate then runs in a step of its own, with nothing else
   # running, and the job's summary says how long the build and each gate took.

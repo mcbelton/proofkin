@@ -3891,6 +3891,40 @@ The Chromium performance check also counts the first view at both volumes with
 `document.getElementsByTagName("*").length`. The 5,000 limit for that view is strict,
 separate from the report's peak across screens.
 
+At ten times the volume, `tests/task-rows.test.cjs` also sends a running task 15 progress events
+and checks each one's draw in Tasks:
+
+- **Exact in every run:** an event makes one card and puts one new card in the list. Every other
+  card stays the same element. Twice the cards fails, however fast they are drawn.
+- **Time, with `PROOFKIN_STRICT_LOAD_BUDGET` set**, as in CI's `latency` job: the median of the
+  15 draws is at most **twice the runner's own time**
+  ([#5269](https://github.com/mcbelton/proofkin/issues/5269)). That is the median of 15 rounds of
+  fixed work, timed in the same process just before the draws: making, filling and searching
+  2,000 rows of the test's stand-in elements, which never go on the page and call none of its
+  code, so a slower page doesn't raise its own limit.
+- **Time, without it:** the median is at most 50 ms, whatever the runner's time.
+
+The limit was a fixed 5 ms, which the same page missed in about one CI run in ten, by the
+runner's speed. In 15 runs of one page on a 16-core Windows machine (Node 26), five each idle,
+with every core busy and held to two cores, the spread was:
+
+| Measure | Lowest | Highest | Standard deviation / mean |
+| --- | ---: | ---: | ---: |
+| Median draw | 3.38 ms | 14.77 ms | 0.53 |
+| Third fastest draw | 2.82 ms | 11.35 ms | 0.52 |
+| Median draw / runner's time | 0.86 | 1.45 | 0.14 |
+
+So the limit goes by the runner's time, not by the third fastest draw. Twice leaves room over the
+highest ratio, and a draw that takes twice as long as the usual 1.14 or so still fails. Work on
+400 rows, under 1 ms, was too short to tell the speed.
+
+The test prints the median draw, the runner's time, the limit and all 15 draws, fastest first,
+also when the time fails. If both times are high, the runner was slow. If only the draw is, look
+at the page. A few slow draws at the end of the list are pauses, which the median leaves out. To
+look at the limit again, compare the two medians over several CI runs of the same page.
+`tests/task-draw-budget.test.cjs` checks the calculation (`tests/task-draw-budget.cjs`) with
+given times.
+
 After measuring the first view, `tests/load-budget.test.cjs` opens the relevant tabs and simulates scrolling
 each card into view by notifying the page's observers. The first reads of Tasks, Needs you
 and the Lead session list already counted in the first view count toward their own limits
