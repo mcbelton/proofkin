@@ -403,8 +403,8 @@ examples:
     #[command(subcommand)]
     Profile(ProfileCommand),
     /// Install the Claude/Codex bridge (Node packages) into ~/.proofkin/bridge. On Windows,
-    /// first download PowerShell 7 and Node.js for models' shells if this machine has none that
-    /// will do. Copilot-only agents don't need the bridge. `proofkin setup work-drive
+    /// first download PowerShell 7, Node.js and Python for models' shells if this machine has none
+    /// that will do. Copilot-only agents don't need the bridge. `proofkin setup work-drive
     /// --profile P` puts a profile's work folders where its builds run fast.
     #[command(args_conflicts_with_subcommands = true)]
     Setup {
@@ -413,7 +413,7 @@ examples:
         /// npm registry/mirror to install from (default: your npm config, usually registry.npmjs.org).
         #[arg(long)]
         registry: Option<String>,
-        /// Don't download PowerShell 7 or Node.js: only say which this machine lacks.
+        /// Don't download PowerShell 7, Node.js or Python: only say which this machine lacks.
         #[arg(long)]
         no_tools: bool,
     },

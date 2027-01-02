@@ -1,0 +1,64 @@
+{
+  "claims": [
+    {
+      "id": "PYTHON-PATH-GRANTS-4894",
+      "area": "sandbox",
+      "claim": "A Copilot CLI that started while its models' sandbox could not be granted the machine's Python counts as one without `python`, whatever may be granted by now, and the next run gets another CLI, once, though the Python is the same (issue #4894).",
+      "tests": [
+        "lib::llm::copilot::renewal::a_run_after_the_same_python_came_to_be_granted_gets_another_cli_once"
+      ]
+    },
+    {
+      "id": "PYTHON-COPY-KEPT-4894",
+      "area": "security",
+      "claim": "Where Proofkin's copy of a tool has a home folder's credential store at the top of its folder, neither its machine nor its peers are told to remove that folder, also when the program is gone: only a folder without both is to be removed (issue #4894).",
+      "tests": [
+        "lib::brought_tools::missing::a_copy_with_a_credential_store_in_it_is_never_to_be_removed",
+        "lib::brought_tools::missing::a_copy_whose_program_is_gone_is_a_failure_that_says_so"
+      ]
+    },
+    {
+      "id": "PYTHON-SERVERS-UNICODE-4894",
+      "area": "sandbox",
+      "claim": "Where the PATH or PYTHONHOME that MCP servers are to keep isn't valid Unicode, making their environment fails with an error that names the variable, rather than leaving them the shell's Python without a word (issue #4894).",
+      "tests": [
+        "lib::llm::copilot::cli::a_path_or_pythonhome_mcp_servers_cant_be_given_is_an_error_that_names_it"
+      ]
+    },
+    {
+      "id": "PYTHON-LATE-CREDENTIALS-4894",
+      "area": "security",
+      "claim": "A Python, or the folder of its python3, that gets a home folder's credential store at its top after it was found is no longer granted to a model's sandbox, also when the store comes while the Copilot CLI of a tool check starts (issue #4894).",
+      "tests": [
+        "lib::llm::policy::tools::a_python_found_before_a_credential_store_came_is_granted_no_more",
+        "lib::llm::copilot::step_shell::a_python_isnt_granted_when_a_credential_store_came_as_its_cli_started"
+      ]
+    },
+    {
+      "id": "PYTHON-LAUNCHER-OWN-4894",
+      "area": "security",
+      "claim": "The python3 of a model's shell is made from the venv launcher only where that is in the Python's own folder with links followed; else it is Proofkin's scripts (issue #4894).",
+      "tests": [
+        "lib::llm::policy::tools::a_venv_launcher_that_a_link_has_elsewhere_is_never_the_python3"
+      ]
+    },
+    {
+      "id": "PYTHON-OLDER-COPY-4894",
+      "area": "sandbox",
+      "claim": "An older copy of Python that Proofkin brought isn't removed while the machine's own Python, which would be used in its place, hasn't started in the sandbox, and goes once it did (issue #4894).",
+      "tests": [
+        "lib::brought_tools::missing::an_older_python_stays_until_the_machines_own_started_in_the_sandbox"
+      ]
+    },
+    {
+      "id": "PYTHON-NAMES-4894",
+      "area": "sandbox",
+      "claim": "A Python that starts by its full path but that python or python3 isn't shown to run, by the same version and a stated installation, is MISS with something its owner can do, and doesn't take the place of one that works (issue #4894).",
+      "tests": [
+        "lib::tool_check::python_is_ok_only_when_python3_runs_it_too",
+        "lib::tool_check::what_helps_a_python_that_its_names_dont_run_is_something_to_do",
+        "lib::tool_check::a_python_that_its_names_dont_run_doesnt_take_the_place_of_one_that_works"
+      ]
+    }
+  ]
+}

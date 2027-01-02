@@ -1,5 +1,5 @@
 //! Another Copilot CLI once the token of the one that runs go on is no longer GitHub's (#4634),
-//! or once this machine has another PowerShell 7 or Node.js for its models' shells (#4895).
+//! or once this machine has another PowerShell 7, Node.js or Python for its models' shells (#4895).
 //!
 //! A CLI keeps the token it started with until it ends. The GitHub CLI says nothing of a
 //! token's expiry, but renews one that has expired or soon will before it gives it: so a token
@@ -393,6 +393,7 @@ mod tests {
     use crate::gh_auth::GhCli;
     use crate::gh_auth::expiring_gh::ExpiringGh;
     use crate::llm::copilot::fake_cli::{FAILS_AT_LENGTH, FakeCli, GitHub, HOLDS, SEES, SEES_TOO};
+    use crate::llm::copilot::granted_folders;
     use crate::llm::policy::tools::FoundTool;
     use crate::llm::policy::{PRIVATE_OUTPUTS, temp_folder};
     use crate::llm::sandbox_notice::FIRST_WORDS;
@@ -417,8 +418,11 @@ mod tests {
         /// Whether none starts any more.
         broken: AtomicBool,
         /// The folders of the tools its machine has for its models' shells now, the PowerShell 7
-        /// first: none, as off Windows, unless the agent [`Agent::on_windows`] is told of some.
+        /// first, then a Node.js, a Python and its `python3`: none, as off Windows, unless the
+        /// agent [`Agent::on_windows`] is told of some.
         tools: Arc<Mutex<Vec<PathBuf>>>,
+        /// The one of them that the sandbox may not be granted while a CLI starts.
+        refused: Mutex<Option<PathBuf>>,
         windows: AtomicBool,
     }
 
@@ -464,6 +468,12 @@ mod tests {
             };
             backend.tools.powershell = next();
             backend.tools.node = next();
+            backend.tools.python = next();
+            backend.tools.python3 = next().map(|found| found.folder);
+            let refused = self.refused.lock().unwrap().clone();
+            let mut granted = granted_folders(&backend.tools);
+            granted.retain(|folder| Some(folder) != refused.as_ref());
+            backend.on_path = backend.tools.first_on_path(&granted);
             let powershell = backend.tools.powershell.as_ref();
             backend.powershell = powershell.map(|found| found.folder.join("pwsh.exe"));
             backend.needs_powershell = self.windows.load(Ordering::SeqCst);
@@ -500,6 +510,7 @@ mod tests {
                 started: Mutex::default(),
                 broken: AtomicBool::default(),
                 tools: Arc::default(),
+                refused: Mutex::default(),
                 windows: AtomicBool::default(),
             });
             let executor = SdkExecutor::with_source(source.clone()).await;
@@ -618,6 +629,47 @@ mod tests {
         agent.has_tools(&["Program Files/PowerShell/7"]);
         agent.run("sweep the yard").await.unwrap();
         assert_eq!(agent.started().len(), 3);
+    }
+
+    /// Issue #4894: where no `python3` could be made when a CLI started, its `PATH` has none.
+    #[tokio::test]
+    async fn a_run_after_the_python3_of_the_same_python_came_gets_another_cli_once() {
+        let agent = Agent::on_windows().await;
+        let mut tools = vec!["PowerShell/7", "nodejs", "Python313"];
+        for (python3, started) in [(None, 2), (Some("tools/python3/1"), 3)] {
+            tools.extend(python3);
+            agent.has_tools(&tools);
+            for prompt in ["mend the roof", "paint the door"] {
+                agent.run(prompt).await.unwrap();
+                assert_eq!(agent.started().len(), started, "{python3:?}");
+            }
+        }
+    }
+
+    /// Issue #4894: the `PATH` of a CLI that started while the sandbox couldn't be granted Python's
+    /// folder stays without it, whatever may be granted by now.
+    #[tokio::test]
+    async fn a_run_after_the_same_python_came_to_be_granted_gets_another_cli_once() {
+        let agent = Agent::on_windows().await;
+        agent.has_tools(&["PowerShell/7", "nodejs", "Python313", "tools/python3/1"]);
+        let python = agent.dir.path().join("Python313");
+        std::fs::write(python.join("python.exe"), "").unwrap();
+        let runs_python = || {
+            let copilot = agent.executor.copilot.as_ref().unwrap();
+            copilot.get().runs_python()
+        };
+
+        *agent.source.refused.lock().unwrap() = Some(python);
+        agent.run("mend the roof").await.unwrap();
+        assert_eq!(agent.started().len(), 2);
+        assert!(!runs_python(), "it isn't on its PATH");
+
+        *agent.source.refused.lock().unwrap() = None;
+        for prompt in ["paint the door", "sweep the yard"] {
+            agent.run(prompt).await.unwrap();
+            assert_eq!(agent.started().len(), 3);
+            assert!(runs_python());
+        }
     }
 
     /// #4895: a Copilot CLI without a `pwsh` on its `PATH` starts Windows PowerShell 5.1. No run
