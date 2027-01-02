@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "WORK-DRIVE-RUST-LAUNCH-5056",
+      "area": "setup",
+      "claim": "While the work drive with RUSTUP_HOME isn't mounted, proofkin doctor leaves out the Rust checks of a profile's folders only when rustc isn't on PATH or rustup starts and says it has no toolchain. A rustc on PATH that can't start, or that fails otherwise, keeps them (issue #5056).",
+      "tests": [
+        "lib::setup::doctor_checks_rust_when_rustc_cant_start_though_the_work_drive_is_missing"
+      ]
+    }
+  ]
+}

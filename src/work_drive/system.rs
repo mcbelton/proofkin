@@ -10,7 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::copy::Pace;
-use super::{AccountPath, Elevated, Machine, OsCommand};
+use super::mount_task::{Trial, definition};
+use super::{AccountPath, Drive, Elevated, Machine, OsCommand, file_folder};
 use crate::setup::ToolError;
 use crate::work_folders::{OsFacts, SystemFacts};
 
@@ -58,10 +59,6 @@ impl Machine for SystemMachine {
 
     fn free_space(&self, path: &Path) -> Option<u64> {
         crate::resources::free_space(path)
-    }
-
-    fn windows_folder(&self) -> Option<PathBuf> {
-        windows_folder()
     }
 
     fn account_path(&self) -> Result<Option<AccountPath>, String> {
@@ -141,6 +138,14 @@ pub(crate) fn run(command: &OsCommand) -> Result<String, ToolError> {
     }))
 }
 
+/// [`run`], with why it failed as text.
+pub(crate) fn run_said(command: &OsCommand) -> Result<String, String> {
+    run(command).map_err(|error| match error {
+        ToolError::Missing => format!("{} isn't on this machine", command.program),
+        ToolError::Failed(said) => said,
+    })
+}
+
 /// Where `program` is: on Windows the system's own (System32, as Windows itself says, not the
 /// environment, which the account may change), so no other program of its name runs in its
 /// place, elevated least of all; on macOS /usr/bin's. A program named by its absolute path is
@@ -180,26 +185,95 @@ pub(crate) fn windows_folder() -> Option<PathBuf> {
     None
 }
 
-/// Runs diskpart on `script` from a new file in `folder`, which only SYSTEM and administrators
-/// may change (see [`super::Elevated::Diskpart`]): what it said, or why it failed. The file
-/// goes once diskpart is done.
-pub(crate) fn diskpart(folder: &Path, script: &str) -> Result<String, String> {
-    let file = folder.join(format!("diskpart-{}.txt", uuid::Uuid::new_v4()));
-    std::fs::OpenOptions::new()
+/// Runs the command `on` makes of a new file's path, with `bytes` in the file, in `folder`,
+/// which only SYSTEM and administrators may change: what it said, or why it failed. The file
+/// goes once the command is done.
+fn run_on_file(
+    folder: &Path,
+    extension: &str,
+    bytes: &[u8],
+    on: impl Fn(&str) -> OsCommand,
+) -> Result<String, String> {
+    let file = folder.join(format!("setup-{}.{extension}", uuid::Uuid::new_v4()));
+    let said = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&file)
-        .and_then(|mut written| written.write_all(script.as_bytes()))
-        .map_err(|error| format!("writing {}: {error}", file.display()))?;
-    let said = run(&OsCommand::new(
-        "diskpart",
-        &["/s", &file.to_string_lossy()],
-    ));
+        .and_then(|mut written| written.write_all(bytes))
+        .map_err(|error| format!("writing {}: {error}", file.display()))
+        .and_then(|()| run_said(&on(&file.to_string_lossy())));
     let _ = std::fs::remove_file(&file);
-    said.map_err(|error| match error {
-        ToolError::Missing => "diskpart isn't on this machine".to_owned(),
-        ToolError::Failed(said) => said,
+    said
+}
+
+/// Runs diskpart on `script` from a file in `folder` (see [`super::Elevated::Diskpart`]).
+pub(crate) fn diskpart(folder: &Path, script: &str) -> Result<String, String> {
+    run_on_file(folder, "txt", script.as_bytes(), |file| {
+        OsCommand::new("diskpart", &["/s", file])
     })
+}
+
+/// Makes `drive`'s scheduled task, or makes it again, from its definition (see
+/// [`super::Elevated::MakeTask`]), in UTF-16 as schtasks reads it, with the PowerShell in
+/// `windows`, the Windows folder.
+pub(crate) fn make_task(windows: &Path, drive: &Drive) -> Result<String, String> {
+    let folder = file_folder(drive).map_err(|error| error.to_string())?;
+    let xml: Vec<u8> = format!("\u{FEFF}{}", definition(drive, &powershell_path(windows)))
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    run_on_file(&folder, "xml", &xml, |file| {
+        let args = ["/Create", "/TN", &drive.task, "/XML", file, "/F"];
+        OsCommand::new("schtasks", &args)
+    })
+}
+
+/// Windows' own PowerShell, in `windows`, the Windows folder.
+pub(super) fn powershell_path(windows: &Path) -> PathBuf {
+    let parts = ["System32", "WindowsPowerShell", "v1.0", "powershell.exe"];
+    super::under(super::Os::Windows, windows, &parts)
+}
+
+/// The machine, elevated, as the setup tries its start-up task, with the Windows folder.
+pub(crate) struct SystemTrial<'a>(pub(crate) &'a Path);
+
+impl Trial for SystemTrial<'_> {
+    fn run(&self, command: &OsCommand) -> Result<String, String> {
+        let mut command = command.clone();
+        if command.program == "powershell" {
+            command.program = powershell_path(self.0).to_string_lossy().into_owned();
+        }
+        run_said(&command)
+    }
+
+    fn hold(&self, letter: char) -> Option<Box<dyn std::any::Any>> {
+        // What looks at a new volume for a moment, such as an indexer, lets go of it.
+        for _ in 0..10 {
+            if let Some(volume) = lock_volume(letter) {
+                return Some(Box::new(volume));
+            }
+            self.wait(Duration::from_millis(500));
+        }
+        None
+    }
+
+    fn log(&self, path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap_or_default()
+    }
+
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+#[cfg(windows)]
+fn lock_volume(letter: char) -> Option<std::fs::File> {
+    windows::lock_volume(letter)
+}
+
+#[cfg(not(windows))]
+fn lock_volume(_letter: char) -> Option<std::fs::File> {
+    None
 }
 
 /// Checks, before format formats drive `letter`, that it is a partition of the disk image
@@ -210,15 +284,7 @@ pub(crate) fn check_drive(windows: &Path, vhdx: &Path, letter: char) -> Result<S
         vhdx: vhdx.to_path_buf(),
         letter,
     };
-    let powershell = windows.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let command = OsCommand {
-        program: powershell.to_string_lossy().into_owned(),
-        ..check.command().ok_or("the check runs no program")?
-    };
-    let said = run(&command).map_err(|error| match error {
-        ToolError::Missing => format!("{} isn't there", powershell.display()),
-        ToolError::Failed(said) => said,
-    })?;
+    let said = SystemTrial(windows).run(&check.command().ok_or("the check runs no program")?)?;
     let root = PathBuf::from(format!("{letter}:\\"));
     match SystemFacts
         .volume(&root)
@@ -448,6 +514,16 @@ mod windows {
         fn GetCurrentThread() -> *mut c_void;
         fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
         fn GetLogicalDrives() -> u32;
+        fn DeviceIoControl(
+            device: *mut c_void,
+            code: u32,
+            input: *const c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
         fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
         fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     }
@@ -483,6 +559,8 @@ mod windows {
     const INFINITE: u32 = u32::MAX;
     const WAIT_FAILED: u32 = u32::MAX;
     const ERROR_CANCELLED: i32 = 1223;
+    const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+    const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
     const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
 
     fn wide(text: &OsStr) -> Vec<u16> {
@@ -546,6 +624,37 @@ mod windows {
     pub(super) fn background() -> bool {
         // SAFETY: plain numbers and this thread's pseudo handle.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 }
+    }
+
+    /// The volume of drive `letter`, locked and dismounted, until the file is dropped: none
+    /// when anything has a file or folder on it open, as Windows says, so what it holds may be
+    /// detached without taking it from under a program.
+    pub(super) fn lock_volume(letter: char) -> Option<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        let volume = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(format!(r"\\.\{letter}:"))
+            .ok()?;
+        let control = |code: u32| {
+            let mut returned = 0u32;
+            // SAFETY: the handle is open; these codes take and give no data.
+            unsafe {
+                DeviceIoControl(
+                    volume.as_raw_handle(),
+                    code,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                ) != 0
+            }
+        };
+        (control(FSCTL_LOCK_VOLUME) && control(FSCTL_DISMOUNT_VOLUME)).then_some(volume)
     }
 
     /// The drive letters in use, a bit each from A.
@@ -1208,6 +1317,59 @@ mod windows {
             );
         }
 
+        /// Gives the folder back to the account as it goes, so it can be removed: its owner,
+        /// the account unless it runs elevated, may always change its DACL.
+        struct GiveBack<'a>(&'a Path, String);
+        impl Drop for GiveBack<'_> {
+            fn drop(&mut self) {
+                let _ = set_dacl(self.0, &format!("D:P(A;OICI;FA;;;{})", self.1));
+            }
+        }
+
+        /// #5056: the log the mount task's own script makes, with Windows' icacls, in a folder
+        /// only SYSTEM and administrators may use, lets every user read it and no more: doctor,
+        /// unelevated, reads it by its path, and can't write it or list its folder.
+        #[test]
+        fn an_unelevated_doctor_reads_the_mount_log_and_cant_write_it() {
+            let root = tempfile::tempdir().unwrap();
+            let account = account_sid().unwrap();
+            let folder = root.path().join("private");
+            fs::create_dir(&folder).unwrap();
+            // The account stands in for SYSTEM while the script runs.
+            let writer = format!("{ADMINISTRATORS_ONLY}(A;OICI;FA;;;{account})");
+            set_dacl(&folder, &writer).unwrap();
+            let drive = crate::work_drive::tests::made_drive(&folder.join("w.vhdx"));
+            let script = crate::work_drive::mount_task::script_lines(&drive).join(" ");
+            let stand_ins = "function Get-DiskImage { throw 'locked' }; function Start-Sleep { };";
+            let ran = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("{stand_ins} {script}"))
+                .output()
+                .unwrap();
+            assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+
+            let log = folder.join("mount.log");
+            let (_, aces) = parts(&dacl_of(&log).unwrap());
+            let users: Vec<&String> = aces.iter().filter(|ace| ace.ends_with(";BU")).collect();
+            assert_eq!(users, ["A;;FR;;;BU"], "{aces:?}");
+
+            // As SYSTEM leaves them: nothing is the account's own.
+            let _log_back = GiveBack(&log, account.clone());
+            let _folder_back = GiveBack(&folder, account);
+            set_dacl(&log, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)").unwrap();
+            set_dacl(&folder, ADMINISTRATORS_ONLY).unwrap();
+            let read = fs::read_to_string(&log).unwrap();
+            assert!(read.contains("try 20 of 20: locked"), "{read}");
+            // An elevated run, as CI's may be, is an administrator's.
+            if fs::read_dir(&folder).is_err() {
+                let written = fs::OpenOptions::new().append(true).open(&log);
+                assert_eq!(
+                    written.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            }
+        }
+
         /// #2268: the setup makes the work folder on the Dev Drive, and those above it that
         /// aren't there, so that only the account, SYSTEM and the administrators may use them,
         /// whatever the drive's root lets every account do, as the account's own folders are.
@@ -1216,15 +1378,6 @@ mod windows {
         /// the administrators alone; one there already must be theirs, and no link.
         #[test]
         fn the_setup_makes_its_folders_for_their_owners_alone() {
-            /// Gives the folder back to the account as it goes, so it can be removed: its owner,
-            /// the account unless it runs elevated, may always change its DACL.
-            struct GiveBack<'a>(&'a Path, String);
-            impl Drop for GiveBack<'_> {
-                fn drop(&mut self) {
-                    let _ = set_dacl(self.0, &format!("D:P(A;OICI;FA;;;{})", self.1));
-                }
-            }
-
             let root = tempfile::tempdir().unwrap();
             let account = account_sid().unwrap();
             let theirs = format!("{ADMINISTRATORS_ONLY}(A;OICI;FA;;;{account})");
