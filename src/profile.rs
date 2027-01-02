@@ -723,7 +723,7 @@ pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub install_ci_rust: bool,
     /// Whether this agent brings the tools its models' shells need and its Windows machine
-    /// lacks, PowerShell 7 and Node.js, when it starts (#4895). None: it does.
+    /// lacks, PowerShell 7, Node.js and Python, when it starts (#4895). None: it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bring_tools: Option<bool>,
     /// Whether this machine is company-managed, as its owner set it (`proofkin agent device
