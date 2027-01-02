@@ -1075,8 +1075,10 @@ nothing: approving happens on the pull request's host, and nothing here changes 
   is sent only to an address the owner confirmed for that person, in the organization of the
   Work IQ account: an address is never guessed from a login, or taken from a commit, `CODEOWNERS`
   or the pull request. The organization's directory must have it as a member's, not a guest's or
-  another organization's account, when the owner confirms it and again just before each mail: while
-  the directory can't be read, no mail goes out. Never to the author, a bot or whoever the step or
+  another organization's account, when the owner confirms it and again just before each mail. One
+  lookup serves all the mails of a send, and what the directory said counts for about an hour, so a
+  change in membership within that hour may not show yet. When the lookup is due and the directory
+  can't be read, no mail goes out. Never to the author, a bot or whoever the step or
   the host says pushed last, by any login the owner confirmed for them, and to no one while the
   last pusher isn't known. Never to someone who already approved this head. A team or group isn't expanded into mail to its
   members: the channel serves that. Someone without a confirmed address is left out, and the

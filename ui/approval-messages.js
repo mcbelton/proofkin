@@ -338,6 +338,11 @@ function approvalCardReminders(card) {
   return approvalCardParts(card).map((part) => part.reminder).filter(Boolean);
 }
 
+/// Whether `reminder` can still go out: it waits until it is due, or until what stops it is over.
+function approvalReminderWaits(reminder) {
+  return reminder.state === "waiting" || (reminder.state === "cant-send" && reminder.pending === true);
+}
+
 /// What the button of `kind` on a card stops for its pull request: `not-this` its message while
 /// it waits, `dont-remind` its reminder. `waits(card)` is whether there is still something to
 /// stop, and `said(card)` what became of it.
@@ -346,7 +351,7 @@ function approvalStop(kind, { repo, number }) {
     return {
       path: "dont-remind", label: "Don't remind", busy: "Stopping it…",
       hint: "Asks first: no reminder follows for this pull request's approval",
-      waits: (card) => approvalCardReminders(card).some((reminder) => reminder.state === "waiting"),
+      waits: (card) => approvalCardReminders(card).some(approvalReminderWaits),
       said: approvalCardReminders,
       title: `Send no reminder for pull request #${number}?`,
       body: `The code owners of ${repo} get no reminder for it, in the channel or by mail, and this can't be undone. `
@@ -493,7 +498,7 @@ function drawApprovalCard(entry) {
   };
   // One Not this one leaves it out of both, and one Don't remind stops both reminders.
   const first = parts.find((part) => part.state === "waiting");
-  const firstReminder = approvalCardReminders(card).find((reminder) => reminder.state === "waiting");
+  const firstReminder = approvalCardReminders(card).find(approvalReminderWaits);
   for (const [i, part] of parts.entries()) {
     const tone = tones[part.state] ?? "";
     let text = part.text;

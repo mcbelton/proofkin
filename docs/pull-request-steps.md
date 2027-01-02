@@ -2488,7 +2488,8 @@ it.
 - **What cancels it.** An approval, a merge or a close, turning reminders off, choosing another
   channel, **Not this one**,
   and **Don't remind** on the step's card, which stops the reminders of one pull request, in the
-  channel and by mail, while messages still ask for its approval. Don't remind asks first, can't be
+  channel and by mail, while messages still ask for its approval, also one that can't be sent now
+  and would be tried again. Don't remind asks first, can't be
   undone, and only the owner at this machine may do it (API:
   `POST /api/approval-messages/dont-remind`).
 

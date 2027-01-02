@@ -550,13 +550,16 @@ async fn look(
     let warning = warning.flatten();
     let mut post = (to.as_ref().zip(rendered.as_ref())).map(|(to, rendered)| Ready {
         to: to.clone(),
-        heads,
+        heads: heads.clone(),
         rendered: rendered.clone(),
     });
-    // After one of them failed, asking again is for that one alone.
-    if let (Some(posts), Some(mails)) = (&post, &mail) {
-        let posted = desk.outbox.ended(repo, &posts.heads)?;
-        match (posted, desk.mails.ended(repo, &mails.heads)?) {
+    // After one of them failed, asking again is for that one alone, also while that one can't be
+    // sent: the other went already.
+    let both_ways = chosen.mail && (chosen.channel.is_some() || chosen.no_post.is_some());
+    if both_ways && !heads.is_empty() {
+        let posted = desk.outbox.ended(repo, &heads)?;
+        let mails = mail.as_ref().map_or(&heads, |mail| &mail.heads);
+        match (posted, desk.mails.ended(repo, mails)?) {
             (Ended::Went, Ended::Failed) => {
                 post = None;
                 no_post = Some("it was posted there already, and only its mail wasn't sent".into());

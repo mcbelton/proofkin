@@ -277,6 +277,7 @@ impl ApprovalNeeded {
                 .map(|person| message::Person {
                     name: person.label().to_owned(),
                     user_id: None,
+                    login: None,
                 })
                 .collect(),
             fixes: self

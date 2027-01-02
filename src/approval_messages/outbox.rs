@@ -1133,13 +1133,16 @@ impl Outbox {
     }
 
     /// How the last messages ended that asked for the pull requests of `repo` in `heads`, by
-    /// their number, at that head.
+    /// their number, at that head. How their reminders ended changes nothing of that.
     pub(super) fn ended(&self, repo: &RepoRef, heads: &[(u64, String)]) -> Result<Ended> {
         let log = self.log()?;
         let mut all = Ended::Went;
         for (number, head) in heads {
-            let last = log.of(repo, *number).last();
-            match last.filter(|(_, pull)| pull.over.is_none() && pull.head == *head) {
+            let first = log.of(repo, *number).filter(|(asked, _)| !asked.reminder);
+            match first
+                .last()
+                .filter(|(_, pull)| pull.over.is_none() && pull.head == *head)
+            {
                 Some((asked, _)) if asked.may_be_posted() => {}
                 Some(_) => return Ok(Ended::Failed),
                 None => all = Ended::New,
@@ -3152,6 +3155,7 @@ mod tests {
         asked_for.pull.people.push(Person {
             name: "Dee Park".into(),
             user_id: Some("id-of-dee".into()),
+            login: None,
         });
         let (title, description) = (
             asked_for.pull.title.clone(),

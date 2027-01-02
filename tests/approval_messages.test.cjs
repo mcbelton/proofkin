@@ -1039,6 +1039,19 @@ async function cardCases({ mailed = false, reminded = false } = {}) {
     await told(message({ state: "cant-send", text: "Can't send the reminder: it was refused." }));
     assert.equal(document.getElementById("undo-status").textContent, "Pull request #7: Can't send the reminder: it was refused.");
     assert.match(page.querySelector("[data-reminder]").className, /warns/);
+    // A refused one is over, and nothing is left to stop. One that waits for what stops it does.
+    assert.equal(dont(), null);
+    const blocked = { state: "cant-send", text: "Can't send the reminder by mail: who they are couldn't be checked.", pending: true };
+    await told(message(went, { mail: mailed(blocked) }));
+    assert.match(lines()[3], /couldn't be checked\. Don't remind$/);
+    answers.set(DONT, message(went, { mail: mailed({ state: "off", text: "No reminder follows: you stopped it." }) }));
+    requests.length = 0;
+    fire(dont(), "click");
+    await confirmed(true);
+    await tick();
+    assert.deepEqual(sent(DONT).map((r) => r.body), [{ repo: WEB, number: 7 }]);
+    assert.equal(lines()[3], "No reminder follows: you stopped it.");
+    assert.equal(dont(), null);
 
     // While the message itself still waits, Not this one is all there is.
     await told({ ...waiting });

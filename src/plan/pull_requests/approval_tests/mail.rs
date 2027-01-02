@@ -2,7 +2,7 @@
 
 use super::ask::link;
 use super::*;
-use crate::approval_messages::ask::{confirm, preview};
+use crate::approval_messages::ask::{Preview, confirm, preview};
 use crate::approval_messages::people::People;
 
 const ANA: &str = "a11a0000-0000-4000-8000-000000000001";
@@ -56,6 +56,39 @@ impl Boss {
         self.wait(5);
         tokio::time::sleep(PACE * 20).await;
     }
+
+    /// Adds a message for pull request `number` to the log `file`, with `more` set too, that
+    /// ended as `result`.
+    fn logs(&self, file: &str, number: u64, more: &Value, result: &str) {
+        let path = self.profile.dir.join(file);
+        let mut log = std::fs::read_to_string(&path).unwrap_or_default();
+        let id = format!("m{}", log.lines().count());
+        let pull = json!({
+            "number": number, "url": link(number), "head": format!("{number:040}"), "people": [],
+        });
+        let mut sending = json!({
+            "event": "sending", "id": id, "at_ms": self.clock.now().timestamp_millis(),
+            "to": "Payments/General", "pulls": [pull],
+            "repo": { "host": "github.com", "slug": "acme/web" },
+        });
+        for (name, value) in more.as_object().unwrap() {
+            sending[name] = value.clone();
+        }
+        let outcome = match result {
+            "not_sent" => json!({ "result": result, "why": "busy", "fix": "wait" }),
+            _ => json!({ "result": result }),
+        };
+        let ended = json!({ "event": "ended", "id": id, "outcome": outcome });
+        log += &format!("{sending}\n{ended}\n");
+        std::fs::write(path, log).unwrap();
+    }
+}
+
+/// Whether `shown` offers the post, and whether it offers the mail.
+fn offers(shown: &Preview) -> (bool, bool) {
+    let mail = shown.mail.as_ref();
+    let mailed = mail.is_some_and(|mail| mail.subject.is_some());
+    (shown.html.is_some(), mailed)
 }
 
 fn to(mail: &Value) -> Vec<&str> {
@@ -498,4 +531,163 @@ async fn asking_shows_the_mail_first_and_asking_again_sends_only_the_one_that_fa
     let ended = confirm(&boss.profile, Vec::new(), id).await.unwrap();
     assert_eq!(ended.to_json()["state"], "sent", "{ended:?}");
     assert_eq!((boss.mails().len(), boss.posted_in_channel()), (2, 1));
+}
+
+/// #4783: after one of the message and its mail failed, asking again never offers the one that
+/// went, also while the one that failed can't go, as with all of today's used up.
+#[tokio::test]
+async fn while_the_one_that_failed_cant_go_asking_again_never_offers_the_one_that_went() {
+    for (went, failed, left) in [
+        (outbox::FILE, outbox::MAILS_FILE, (false, true)),
+        (outbox::MAILS_FILE, outbox::FILE, (true, false)),
+    ] {
+        let boss = Boss::on(&json!({ "on": false, "mail": true }));
+        boss.knows(&[ana("alice")]);
+        let mut news = ApprovalNews::default();
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        boss.logs(went, 1, &json!({}), "sent");
+        boss.logs(failed, 1, &json!({}), "not_sent");
+        let links = [link(1)];
+        let shown = preview(&boss.profile, Vec::new(), &links).await.unwrap();
+        assert_eq!(offers(&shown), left, "{failed}: {shown:?}");
+
+        for number in (100..).take(outbox::MAX_A_DAY) {
+            boss.logs(failed, number, &json!({}), "sent");
+        }
+        let shown = preview(&boss.profile, Vec::new(), &links).await.unwrap();
+        assert_eq!(offers(&shown), (false, false), "{failed}: {shown:?}");
+        assert_eq!(shown.id, None, "{failed}: {shown:?}");
+    }
+}
+
+/// #4783: a reminder that failed doesn't make the message it reminds of one that failed: asking
+/// again is for the mail alone, which never went.
+#[tokio::test]
+async fn a_failed_reminder_doesnt_make_asking_again_post_what_was_posted() {
+    let boss = Boss::on(&json!({ "on": false, "mail": true }));
+    boss.knows(&[ana("alice")]);
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    boss.logs(outbox::FILE, 1, &json!({}), "sent");
+    boss.logs(outbox::FILE, 1, &json!({ "reminder": true }), "not_sent");
+    boss.logs(outbox::MAILS_FILE, 1, &json!({}), "not_sent");
+    let shown = preview(&boss.profile, Vec::new(), &[link(1)])
+        .await
+        .unwrap();
+    assert_eq!(offers(&shown), (false, true), "{shown:?}");
+}
+
+/// #4783: someone the owner removes, or whose login they give to someone else, while Work IQ
+/// starts isn't mentioned by the post on its way. It goes an hour later, as they are then.
+#[tokio::test]
+async fn a_person_changed_while_work_iq_starts_isnt_mentioned_by_the_post_on_its_way() {
+    for (now, named) in [
+        (vec![], "alice"),
+        // Ana is still confirmed, by another login.
+        (vec![ana("ana"), ben("alice")], "Ben Okafor"),
+    ] {
+        let boss = Boss::on(&json!({}));
+        boss.knows(&[ana("alice")]);
+        boss.mark("hang-start");
+        let mut news = ApprovalNews::default();
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        boss.shows(1, "waiting").await;
+        boss.wait(5);
+        boss.shows(1, "sending").await;
+        boss.knows(&now);
+        boss.unmark("hang-start");
+        boss.says(1, "who Ana Silva is was changed before the post")
+            .await;
+        assert!(boss.posts().is_empty(), "{:?}", boss.posts());
+
+        boss.wait(60);
+        tokio::time::sleep(PACE * 10).await;
+        boss.wait(5);
+        boss.shows(1, "sent").await;
+        let posts = boss.posts();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        let html = posts[0]["jsonBody"]["body"]["content"].as_str().unwrap();
+        assert!(
+            html.contains(named) && !html.contains("Ana Silva"),
+            "{html}"
+        );
+    }
+}
+
+/// #4783: so it is for the message the owner asks for: it isn't posted, and they are told to ask
+/// again.
+#[tokio::test]
+async fn a_person_removed_while_the_owners_message_is_on_its_way_stops_it() {
+    let boss = Boss::on(&json!({ "on": false }));
+    boss.knows(&[ana("alice")]);
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    let shown = preview(&boss.profile, Vec::new(), &[link(1)])
+        .await
+        .unwrap();
+    let starts = || {
+        let log = std::fs::read_to_string(boss.dir.path().join("log.txt")).unwrap();
+        log.lines().filter(|line| *line == "start").count()
+    };
+    let before = starts();
+    boss.mark("hang-start");
+    let removing = async {
+        for _ in 0..3_000 {
+            if starts() > before {
+                break;
+            }
+            tokio::time::sleep(PACE).await;
+        }
+        assert!(starts() > before, "Work IQ isn't started");
+        boss.knows(&[]);
+        boss.unmark("hang-start");
+    };
+    let id = shown.id.as_deref().unwrap();
+    let (ended, ()) = tokio::join!(confirm(&boss.profile, Vec::new(), id), removing);
+    let ended = ended.unwrap().to_json();
+    assert_eq!(ended["state"], "cant-send", "{ended}");
+    let text = ended["text"].as_str().unwrap();
+    assert!(
+        text.contains("who Ana Silva is was changed before the post"),
+        "{ended}"
+    );
+    assert!(ended.to_string().contains("ask again"), "{ended}");
+    assert!(boss.posts().is_empty(), "{:?}", boss.posts());
+}
+
+/// #4783: a reminder that waits for its people to be looked up is still to come, as its card says
+/// with `pending`: Don't remind stops it, and it doesn't go once they can be.
+#[tokio::test]
+async fn dont_remind_stops_a_reminder_that_waits_for_a_failed_lookup() {
+    let boss = Boss::on(&json!({ "mail": true, "channel": null, "remind": "2h" }));
+    boss.knows(&[ana("alice")]);
+    let mut news = ApprovalNews::default();
+    boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+    boss.shows(1, "waiting").await;
+    boss.wait(5);
+    let reminder = async |state: &str| {
+        let is = |card: &Value| card["reminder"]["state"] == state;
+        let what = format!("with its reminder {state}");
+        boss.card_with(1, &what, is).await["reminder"].clone()
+    };
+    reminder("waiting").await;
+
+    let broken = if cfg!(windows) {
+        "@exit /b 1\r\n"
+    } else {
+        "#!/bin/sh\nexit 1\n"
+    };
+    std::fs::write(fake_cli(boss.dir.path()), broken).unwrap();
+    // 11:05, and what the directory said at 8:05 doesn't count any more.
+    boss.wait(3 * 60);
+    let stopped = reminder("cant-send").await;
+    assert_eq!(stopped["pending"], true, "{stopped}");
+
+    boss.desk.dont_remind(&web(), 1).unwrap();
+    reminder("off").await;
+    fake_cli(boss.dir.path());
+    boss.wait(2 * 60);
+    boss.goes_on().await;
+    reminder("off").await;
+    assert_eq!(boss.mails().len(), 1);
 }

@@ -1492,7 +1492,7 @@ The page uses these requests:
 | `PUT /api/approval-messages` | Changes one repository's values, and answers it as the list does, with `warnings` and what stays `unknown`. A change with which messages reach more than now is answered 409, changing nothing, until it comes with exactly what you agreed to (below). |
 | `POST /api/approval-messages/preview` | Shows a made-up message (`html` and `text`) with these values, and the `subject` it would have by mail while mail is on, without saving or sending anything. |
 | `POST /api/approval-messages/test` | Mails the made-up message to you only, with these values, without saving them. |
-| `GET /api/approval-messages/pull?repo=HOST/SLUG&number=N` | Says what became of the message for one pull request: its `state` (`none`, `waiting`, `sending`, `sent`, `cant-send`, `may-have-been-sent`, `left-out` or `unreported`, when its worker's release doesn't report it) and that in words (`text`), and what is known of `at_ms`, `to`, `people`, `link`, `why` and `fix`. Once sent, `reminder` has the same of its reminder, whose `state` can also be `off`. `mail` has all of this for the mail, with `left_out` (each `name` and `why`), where it says something else; without anything to say of the channel, the answer is the mail's. |
+| `GET /api/approval-messages/pull?repo=HOST/SLUG&number=N` | Says what became of the message for one pull request: its `state` (`none`, `waiting`, `sending`, `sent`, `cant-send`, `may-have-been-sent`, `left-out` or `unreported`, when its worker's release doesn't report it) and that in words (`text`), and what is known of `at_ms`, `to`, `people`, `link`, `why` and `fix`. Once sent, `reminder` has the same of its reminder, whose `state` can also be `off`, and which is `pending` when it can't be sent now but goes once it can. `mail` has all of this for the mail, with `left_out` (each `name` and `why`), where it says something else; without anything to say of the channel, the answer is the mail's. |
 | `POST /api/approval-messages/leave-out` | Leaves the pull request `{"repo", "number"}` out of every later message, and answers its new state. Only the owner at this machine may. |
 | `POST /api/approval-messages/dont-remind` | Stops the reminders of the pull request `{"repo", "number"}` only, in the channel and by mail, and answers its new state. Only the owner at this machine may. |
 | `GET /api/approval-messages/people?repo=HOST/SLUG` | Lists the `people` you confirmed: `host`, `login`, `name`, `address`, and whether Teams mentions them (`mentioned`), else `why_not`. With `repo`, `owners` says how far those its `CODEOWNERS` names are confirmed. |
@@ -1560,8 +1560,8 @@ went. With mail on, the same message also goes out [by mail](#by-mail-to-who-can
   too many requests, or needs a new sign-in, consent or billing, nothing was posted: the card
   says why and what to do, and the boss tries again an hour later.
 - **Your settings hold until the post.** They are read again just before it: turning messages off,
-  turning mail off, changing the channel or the reminder stops a message or mail on its way, and
-  the card says so.
+  turning mail off, changing the channel or the reminder, or changing or removing a person it names
+  stops a message or mail on its way, and the card says so.
 - **No answer isn't a failure to send.** When Work IQ gives no answer, or one that doesn't say the
   message was posted or mailed, it may have been: the card says so, and to look in the channel or
   in your Sent Items before asking again, and the boss doesn't send it again by itself.
@@ -1671,7 +1671,7 @@ that, once. If anything in it changed by then, nothing is sent: the dialog shows
 as it is now, and you press **Send the message** again. When it *may* have been sent, as no answer
 came or how it ended couldn't be saved, look in the channel, or in your Sent Items for a mail,
 first: the dialog doesn't offer to send it again. When only the message or only the mail failed,
-asking again sends just that one.
+asking again sends just that one, and nothing while that one can't be sent.
 
 `proofkin repo notify ask` does the same on the command line:
 

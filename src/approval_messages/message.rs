@@ -182,6 +182,21 @@ pub struct Person {
     /// Their Microsoft Entra object ID, once the owner confirmed who they are with an address
     /// (see [`super::people`]): they are mentioned. Anyone else is shown as a plain name.
     pub user_id: Option<String>,
+    /// The login the owner confirmed them for, which no message shows.
+    pub login: Option<String>,
+}
+
+impl Person {
+    /// All that a message shows of them: two logins confirmed for one person show the same.
+    fn shown(&self) -> (&str, Option<&str>) {
+        (&self.name, self.user_id.as_deref())
+    }
+}
+
+/// A person's `name` as messages show it.
+pub(super) fn shown_name(name: &str) -> String {
+    let name = plain(name, MAX_NAME_CHARS);
+    name.trim_start_matches('＠').to_owned()
 }
 
 /// An issue a pull request fixes.
@@ -320,6 +335,8 @@ pub struct Rendered {
     pub text: String,
     /// The pull requests it asks for, in its order.
     pub pulls: Vec<AskedFor>,
+    /// Those it names as the owner confirmed them, each with their login.
+    pub confirmed: Vec<Person>,
     /// See [`Message::reminder`].
     pub reminder: bool,
 }
@@ -411,7 +428,10 @@ fn render_in(message: &Message, room: &Room) -> Result<Rendered, Refused> {
         ]));
     }
     // What is the same for every pull request is said once, at the end.
-    let same_people = pulls.iter().all(|pull| pull.people == pulls[0].people);
+    let same_people = pulls.iter().all(|pull| {
+        let first = pulls[0].people.iter().map(Person::shown);
+        pull.people.iter().map(Person::shown).eq(first)
+    });
     let after = |pull: &Checked| pull.facts.after_approval;
     let same_after = pulls.iter().all(|pull| after(pull) == after(&pulls[0]));
     let merges = |after: AfterApproval, what: &str| {
@@ -464,6 +484,11 @@ fn render_in(message: &Message, room: &Room) -> Result<Rendered, Refused> {
         mentions: mentions.entries,
         text: text(&blocks),
         reminder: message.reminder,
+        confirmed: (pulls.iter())
+            .flat_map(|pull| named(&pull.people, room))
+            .filter(|person| person.login.is_some())
+            .cloned()
+            .collect(),
         pulls: pulls
             .iter()
             .map(|pull| AskedFor {
@@ -484,6 +509,7 @@ pub fn sample() -> Message {
     let person = |name: &str| Person {
         name: name.to_owned(),
         user_id: None,
+        login: None,
     };
     let first = PullRequest {
         number: 101,
@@ -615,12 +641,13 @@ impl<'a> Checked<'a> {
             .ok_or_else(|| missing(Detail::Folders))?;
         let mut people: Vec<Person> = Vec::new();
         for person in &facts.people {
-            let name = plain(&person.name, MAX_NAME_CHARS);
             let person = Person {
-                name: name.trim_start_matches('＠').to_owned(),
+                name: shown_name(&person.name),
                 user_id: person.user_id.clone().filter(|id| !id.trim().is_empty()),
+                login: person.login.clone(),
             };
-            if !person.name.is_empty() && !people.contains(&person) {
+            let listed = people.iter().any(|known| known.shown() == person.shown());
+            if !person.name.is_empty() && !listed {
                 people.push(person);
             }
         }
@@ -1214,6 +1241,7 @@ mod tests {
         Person {
             name: name.to_owned(),
             user_id: Some(format!("id-of-{name}")),
+            login: None,
         }
     }
 
@@ -1380,6 +1408,7 @@ mod tests {
                         .map(|n| Person {
                             name: format!("{number} {n} {long}"),
                             user_id: Some(format!("00000000-0000-0000-0000-{number:06}{n:06}")),
+                            login: None,
                         })
                         .collect(),
                     ..numbered(number, None)
@@ -1525,6 +1554,7 @@ mod tests {
         let plain = |name: &str| Person {
             name: name.to_owned(),
             user_id: None,
+            login: None,
         };
         message.pulls[0].people = vec![
             plain("@acme/web"),

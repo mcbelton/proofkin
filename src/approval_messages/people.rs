@@ -18,7 +18,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::message::PullRequest;
+use super::message::{PullRequest, Rendered, shown_name};
 use super::settings::owners_only;
 use crate::inbox::repos::Invalid;
 use crate::plan::boss_hub::{BossAccount, boss_account};
@@ -195,9 +195,31 @@ impl People {
             if let Some(person) = self.find(&repo.host, &known.name) {
                 named.name = person.name.clone();
                 named.user_id = person.mention(organization).ok().map(str::to_owned);
+                named.login = Some(person.login.clone());
             }
         }
     }
+}
+
+/// The name of someone whom `message`, of `repo`, names as the owner confirmed them, and who
+/// isn't confirmed like that in `profile` any more.
+pub(super) fn changed_since(
+    profile: &Profile,
+    repo: &RepoRef,
+    message: &Rendered,
+) -> Result<Option<String>> {
+    if message.confirmed.is_empty() {
+        return Ok(None);
+    }
+    let (known, organization) = (People::load(profile)?, organization(profile));
+    let changed = message.confirmed.iter().find(|person| {
+        let login = person.login.as_deref().unwrap_or_default();
+        !known.find(&repo.host, login).is_some_and(|now| {
+            shown_name(&now.name) == person.name
+                && now.mention(organization.as_deref()).ok() == person.user_id.as_deref()
+        })
+    });
+    Ok(changed.map(|person| person.name.clone()))
 }
 
 /// The facts of `needed`, of `repo`, for the message that asks for it, with whom the owner of

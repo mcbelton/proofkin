@@ -400,7 +400,8 @@ impl Desk {
     /// What the card of a pull request that a message asked for says of its reminder, which goes
     /// by `route` as the message did: `state`
     /// (`waiting`, `off`, `sending`, `sent`, `cant-send` or `may-have-been-sent`), the same in
-    /// words as `text`, and when as `at_ms`. None when there is nothing to say.
+    /// words as `text`, and when as `at_ms`. One that can't be sent now, and goes once it can, is
+    /// `pending`. None when there is nothing to say.
     fn reminder_card(&self, route: Route, repo: &RepoRef, number: u64) -> Result<Option<Value>> {
         let by = match route {
             Route::Channel => "",
@@ -426,7 +427,11 @@ impl Desk {
                 "text": format!("Reminds them{by} once, unless the approval comes first."),
                 "at_ms": at_ms,
             }),
-            ReminderState::Stopped { why } => cant(&why),
+            ReminderState::Stopped { why } => {
+                let mut card = cant(&why);
+                card["pending"] = json!(true);
+                card
+            }
             ReminderState::Off => {
                 let (settings, _) = self.setup()?.of(repo);
                 if !settings.on() || settings.remind() == Remind::Off {
@@ -1108,7 +1113,7 @@ impl Desk {
     }
 
     /// Posts `message`, of `repo`, in the channel `to`, in one call that is never made again,
-    /// unless the account or the settings changed since it was made.
+    /// unless the account, the settings or who someone it names is changed since it was made.
     pub(super) async fn post(
         &self,
         repo: &RepoRef,
@@ -1147,14 +1152,21 @@ impl Desk {
                     };
                     let same = connected.is_used(&setup, shown);
                     let same = same.map_err(|error| said_of(&error))?;
-                    Ok((channel, kept, setup.of(repo).0.mention_channel(), same))
+                    let other = people::changed_since(&setup.profile, repo, message);
+                    let other = other.map_err(|error| said_of(&error))?;
+                    let mentions = setup.of(repo).0.mention_channel();
+                    Ok((channel, kept, mentions, other, same))
                 });
             let (why, fix) = match now {
                 Ok((.., false)) => (
                     "the Work IQ account was changed before the post".to_owned(),
                     "wait for the next try, which posts with the account used then",
                 ),
-                Ok((_, true, mentions, true)) => {
+                Ok((_, true, _, Some(name), true)) => (
+                    format!("who {name} is was changed before the post"),
+                    "wait for the next try, which names people as they are confirmed then",
+                ),
+                Ok((_, true, mentions, None, true)) => {
                     if mentions == message.mentions_channel() {
                         return Ok(());
                     }
@@ -1164,7 +1176,7 @@ impl Desk {
                         "wait for the next try, which goes by the setting then",
                     )
                 }
-                Ok((now, false, _, true)) => (
+                Ok((now, false, .., true)) => (
                     format!(
                         "the channel was changed to {} before the post",
                         now.describe()
