@@ -1,0 +1,79 @@
+{
+  "claims": [
+    {
+      "id": "SHELL-POLICY-MADE-FOLDERS-4926",
+      "area": "security",
+      "claim": "In a POSIX shell's command, a variable set from an argument of the shell's counts as one with a value only in what a mkdir at the command's top is given, not where another command reads it, where mkdir may be a command of its own, or where a later command takes its last argument (issue #4926).",
+      "tests": [
+        "lib::llm::policy::patterns::only_a_mkdirs_own_arguments_are_folders_it_makes",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-VARIABLE-CHAINS-4926",
+      "area": "security",
+      "claim": "A worker's shell command in which 3,000 variables each take their value from the one before is judged without a stack overflow, in the Rust check and in the Claude bridge: the last may have no value, so a path after it that leads outside is refused. The bridge denies a tool call whose check throws, and says that the check failed (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_places::a_long_chain_of_variables_may_leave_the_last_without_a_value",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-BACKGROUND-LISTS-4926",
+      "area": "security",
+      "claim": "A cd in a list that a single & puts in the background is not followed, also where the list has a group, an ||, a compound command or a command's output before the &, in the Rust check and in the Claude bridge. One in a list that the shell waits for still is (issue #4926).",
+      "tests": [
+        "lib::llm::policy::patterns::a_command_surely_ran_only_where_its_list_and_shell_say_so",
+        "lib::llm::policy::shell_commands_whose_words_lead_nowhere_outside_run",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::claude_tool_policy_confines_paths_and_tools",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-UNSURE-FOLDERS-4926",
+      "area": "security",
+      "claim": "A worker's shell command isn't judged from the folder of a cd alone after one of cargo's builds or tests, which may have moved it, nor from that of a cd in a POSIX shell's list that an & puts in the background after an argument that ends in =. A variable set after cd x && surely has a value only in that list, as the cd may fail though the folder is there (issue #4926).",
+      "tests": [
+        "lib::llm::policy::a_cd_in_a_list_or_after_a_build_is_followed",
+        "lib::llm::policy::patterns::a_command_surely_ran_only_where_its_list_and_shell_say_so",
+        "lib::llm::policy::shell_places::a_variable_has_a_value_where_every_branch_gives_it_one",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::claude_tool_policy_confines_paths_and_tools",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-EMPTY-VALUES-4926",
+      "area": "security",
+      "claim": "In a worker's shell command, a variable may have no value after PowerShell's switch on what may be an empty list, where a branch or a test sets it from a command's output other than mktemp's or pwd's, and in a PowerShell command that clears or removes a variable, so a path after it that leads outside is refused, in the Rust check and in the Claude bridge. A .. after a variable that a test sets only where it has no value is judged without that text (issue #4926).",
+      "tests": [
+        "lib::llm::policy::shell_places::a_variable_has_a_value_where_every_branch_gives_it_one",
+        "lib::llm::policy::shell_places::an_argument_or_the_temp_folder_is_no_empty_value",
+        "lib::llm::policy::a_dotdot_after_a_variable_counts_from_the_text_it_was_given",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::claude_tool_policy_confines_paths_and_tools",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-PRINTED-TO-FILES-4926",
+      "area": "security",
+      "claim": "Slashes that echo prints to a file which a later command may read count as a path, also where the file's name is a number (> 1) or exec opened it, in the Rust check and in the Claude bridge. Those it prints to another stream (2>&1) don't (issue #4926).",
+      "tests": [
+        "lib::llm::policy::patterns::a_quoted_word_is_only_printed_where_no_other_command_takes_it",
+        "lib::llm::policy::shell_commands_whose_words_lead_outside_are_refused",
+        "bridge::claude_tool_policy_confines_paths_and_tools",
+        "bridge::the_bridge_judges_every_row_of_the_shell_command_tables_as_the_policy_does"
+      ]
+    },
+    {
+      "id": "SHELL-POLICY-OUTPUTS-IN-WORKSPACE-4926",
+      "area": "security",
+      "claim": "A session whose workspace holds the folders for long outputs reads its own in a shell command by a path without quotes, and no other session's (issue #4926).",
+      "tests": [
+        "lib::llm::policy::a_private_folder_is_read_by_its_own_session_only"
+      ]
+    }
+  ]
+}
