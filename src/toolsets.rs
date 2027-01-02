@@ -163,18 +163,26 @@ impl Ask {
         let Said::Version(wanted) = &self.said else {
             return None;
         };
-        self.numbered(wanted).allows(self.number(have))
+        self.numbered(wanted).allows(&self.number(have))
     }
 
-    /// The `version` of its tool by the number that compares: Java 8 calls itself 1.8 too.
-    fn number<'v>(&self, version: &'v str) -> &'v str {
-        let old = version.strip_prefix("1.");
-        old.filter(|_| self.tool == Tool::Java).unwrap_or(version)
+    /// The `version` of its tool by the numbers that compare: Java 8 calls itself 1.8 too, and its
+    /// update 392 `1.8.0_392`, of which `-b08` is only the build.
+    fn number(&self, version: &str) -> String {
+        if self.tool != Tool::Java {
+            return version.to_owned();
+        }
+        let version = version.strip_prefix("1.").unwrap_or(version);
+        let build = version.find("-b").filter(|at| {
+            let after = &version[at + 2..];
+            after.starts_with(|c: char| c.is_ascii_digit())
+        });
+        version[..build.unwrap_or(version.len())].replace('_', ".")
     }
 
     fn numbered(&self, wanted: &Wanted) -> Wanted {
         Wanted {
-            version: self.number(&wanted.version).to_owned(),
+            version: self.number(&wanted.version),
             ..wanted.clone()
         }
     }
@@ -605,8 +613,8 @@ impl Reading<'_> {
         let listed = listed.map(str::to_owned).filter(|v| is_version(v));
         self.ask(tool, ".tool-versions", ".tool-versions", listed);
         let set = names.iter().find_map(|name| {
-            mise.get(&["tools", name])
-                .or_else(|| mise.get(&["tools", name, "version"]))
+            mise.first(&["tools", name])
+                .or_else(|| mise.first(&["tools", name, "version"]))
         });
         let set = set.filter(|v| is_version(v));
         self.ask(tool, "mise.toml", "mise.toml", set);
@@ -932,35 +940,60 @@ fn ignore_pattern(rule: &str) -> Option<String> {
     Some(pattern)
 }
 
-/// Adds the characters `rest` starts with in brackets (`[Dd]`, `[!a-z]`) to `pattern`, and
-/// gives the length of them. None when they have no end.
+/// The classes git knows in brackets (`[[:digit:]]`).
+const CLASSES: [&str; 12] = [
+    "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
+    "upper", "xdigit",
+];
+
+/// Adds the characters `rest` starts with in brackets (`[Dd]`, `[!a-z]`, `[[:digit:]]`) to
+/// `pattern`, never `/`, and gives the length of them. None when they have no end, or name a
+/// class git doesn't know.
 fn class(rest: &str, pattern: &mut String) -> Option<usize> {
     let inner = &rest[1..];
     let not = inner.starts_with(['!', '^']);
     let inner = &inner[usize::from(not)..];
+    // A character, which a backslash may come before.
+    let next = |chars: &mut std::str::Chars| match chars.next()? {
+        '\\' => chars.next(),
+        c => Some(c),
+    };
+    let mut set = String::new();
+    let mut left = inner;
     // A bracket that comes first is one of them.
-    let first = inner.chars().next()?.len_utf8();
-    let end = first + inner[first..].find(']')?;
-    let chars: Vec<char> = inner[..end].chars().filter(|c| *c != '\\').collect();
-    pattern.push_str(if not { "[^/" } else { "[" });
-    let mut at = 0;
-    while at < chars.len() {
-        let (to, step) = match chars.get(at + 1..at + 3) {
-            Some(['-', to]) => (*to, 3),
-            _ => (chars[at], 1),
-        };
-        // One that is the wrong way around has no character.
-        if chars[at] <= to {
-            let escape = |c: char| format!("\\x{{{:x}}}", c as u32);
-            pattern.push_str(&format!("{}-{}", escape(chars[at]), escape(to)));
+    while left.len() == inner.len() || !left.starts_with(']') {
+        let named = left.strip_prefix("[:").and_then(|l| l.split_once(']'));
+        if let Some((name, after)) = named
+            && let Some(name) = name.strip_suffix(':')
+        {
+            if !CLASSES.contains(&name) {
+                return None;
+            }
+            set.push_str(&format!("[:{name}:]"));
+            left = after;
+            continue;
         }
-        at += step;
+        let mut chars = left.chars();
+        let from = next(&mut chars)?;
+        let mut to = from;
+        if let Some(end) = chars.as_str().strip_prefix('-')
+            && !end.starts_with(']')
+        {
+            chars = end.chars();
+            to = next(&mut chars)?;
+        }
+        // A range that is the wrong way around has no character.
+        if from <= to {
+            set.push_str(&format!("\\x{{{:x}}}-\\x{{{:x}}}", from as u32, to as u32));
+        }
+        left = chars.as_str();
     }
-    if pattern.ends_with('[') {
-        return None;
+    match (not, set.is_empty()) {
+        (true, _) => pattern.push_str(&format!("[^/{set}]")),
+        (false, true) => return None,
+        (false, false) => pattern.push_str(&format!("[{set}&&[^/]]")),
     }
-    pattern.push(']');
-    Some(rest.len() - inner.len() + end + 1)
+    Some(rest.len() - left.len() + 1)
 }
 
 #[cfg(test)]

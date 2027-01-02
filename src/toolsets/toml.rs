@@ -67,10 +67,19 @@ impl Table {
         Some(root)
     }
 
-    /// The string at `key`: in a list, the first one.
+    /// The string at `key`. None when something else is there, a list too.
     pub(super) fn get(&self, key: &[&str]) -> Option<String> {
+        self.find(key, false)
+    }
+
+    /// The string at `key`, or the first one of a list there.
+    pub(super) fn first(&self, key: &[&str]) -> Option<String> {
+        self.find(key, true)
+    }
+
+    fn find(&self, key: &[&str], lists: bool) -> Option<String> {
         let (name, rest) = key.split_first()?;
-        self.nodes.get(*name)?.get(rest)
+        self.nodes.get(*name)?.find(rest, lists)
     }
 
     fn made(made: Made) -> Self {
@@ -125,13 +134,13 @@ impl Table {
 }
 
 impl Node {
-    fn get(&self, key: &[&str]) -> Option<String> {
+    fn find(&self, key: &[&str], lists: bool) -> Option<String> {
         match self {
             Self::Text(text) => key.is_empty().then(|| text.clone()),
-            Self::Other => None,
-            Self::List(nodes) => nodes.iter().find_map(|node| node.get(key)),
-            Self::Tables(tables) => tables.iter().find_map(|table| table.get(key)),
-            Self::Table(table) => table.get(key),
+            Self::Table(table) => table.find(key, lists),
+            Self::List(nodes) if lists => nodes.iter().find_map(|node| node.find(key, lists)),
+            Self::Tables(tables) if lists => tables.iter().find_map(|t| t.find(key, lists)),
+            Self::Other | Self::List(_) | Self::Tables(_) => None,
         }
     }
 }

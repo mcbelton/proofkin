@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "TOOLSETS-DRIVE-5035",
+      "area": "checks",
+      "claim": "While the work drive isn't mounted, doctor doesn't call a project folder's version a misfit for a tool the drive explains the absence of: it says what the folder asks for and that the tool's drive isn't mounted, and still reports the other missing tools (issue #5035).",
+      "tests": [
+        "lib::setup::doctor_calls_no_version_a_misfit_while_its_tools_drive_is_missing"
+      ]
+    },
+    {
+      "id": "TOOLSETS-COMPARE-5035",
+      "area": "checks",
+      "claim": "Proofkin compares Python prereleases in Python's own order, and one that a requires-python names or excludes as just that one; it doesn't say that two files disagree where a prerelease meets both, and tells Java 8's updates apart (issue #5035).",
+      "tests": [
+        "lib::check_tools::a_prerelease_is_not_its_release",
+        "lib::toolsets::files_of_one_folder_that_disagree_are_noted_with_both_names",
+        "lib::toolsets::java_8_and_1_8_are_the_same_version"
+      ]
+    },
+    {
+      "id": "TOOLSETS-READ-5035",
+      "area": "checks",
+      "claim": "Proofkin takes a version from a list only in a mise.toml, reads the named character classes of a .gitignore as git does, and asks a tool its version with the folders its own PATH leads to, an empty one too (issue #5035).",
+      "tests": [
+        "lib::toolsets::a_list_gives_a_version_only_in_a_mise_file",
+        "lib::toolsets::folders_of_packages_and_what_git_ignores_are_passed_over",
+        "lib::check_tools::a_tool_on_a_relative_path_says_its_version"
+      ]
+    }
+  ]
+}

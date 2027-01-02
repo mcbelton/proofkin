@@ -307,6 +307,9 @@ fn files_of_one_folder_that_disagree_are_noted_with_both_names() {
         ("22.0.0", ">22.0.0-rc.1"),
         ("22", ">22.0.0-rc.1 <22.0.0-rc.3"),
         ("22.0.0-rc.1", ">=22"),
+        // Only a prerelease meets both.
+        ("22", "<22.0.0"),
+        ("22", "<22.0.0-beta.1"),
     ] {
         assert_eq!(node(nvmrc, range), [""; 0], "{nvmrc} and {range}");
     }
@@ -314,8 +317,32 @@ fn files_of_one_folder_that_disagree_are_noted_with_both_names() {
         ("22.0.0-rc.3", ">=22.0.0-rc.1 <22.0.0-rc.3"),
         ("22.0.0", "<=22.0.0-rc.3"),
         ("22.0.0-rc.1", ">=22.0.0"),
+        ("22.0.0", "<22.0.0"),
+        ("22", "<21.0.0"),
     ] {
         assert_eq!(node(nvmrc, range).len(), 1, "{nvmrc} and {range}");
+    }
+    for (listed, range, disagree) in [
+        ("22", "<22.0.0", 0),
+        ("22.0.0", "<22.0.0", 1),
+        ("22.0.0-rc.1", "<22.0.0", 0),
+    ] {
+        let listed = format!("nodejs {listed}\n");
+        let package = format!(r#"{{"engines": {{"node": "{range}"}}}}"#);
+        let files = [(".tool-versions", &*listed), ("package.json", &package)];
+        let said = notes(&files, Tool::Node);
+        assert_eq!(said.len(), disagree, "{listed} and {range}");
+    }
+    for (file, range, disagree) in [
+        ("3.13", "<3.13.0rc1", 0),
+        ("3.13.0rc2", ">=3.13.0rc1,!=3.13.0rc3", 0),
+        ("3.13.0rc3", ">=3.13.0rc1,!=3.13.0rc3", 1),
+        ("3.13.0rc10", "<3.13.0rc2", 1),
+    ] {
+        let project = format!("[project]\nrequires-python = \"{range}\"\n");
+        let files = [(".python-version", file), ("pyproject.toml", &project)];
+        let said = notes(&files, Tool::Python);
+        assert_eq!(said.len(), disagree, "{file} and {range}");
     }
     let pins = [(".nvmrc", "22.0.0-rc.1"), (".node-version", "22.0.0-rc.2")];
     assert_eq!(
@@ -401,7 +428,7 @@ fn a_credential_in_a_package_managers_url_reaches_no_report() {
     ] {
         let found = resolve(checkout(&[("package.json", package)]).path());
         let path = tempfile::tempdir().unwrap();
-        let mut machine = crate::check_tools::Machine::new(path.path().as_os_str());
+        let mut machine = crate::check_tools::Machine::new(path.path().as_os_str(), None);
         let lines = crate::check_tools::project_lines("app", &found, &mut machine);
         assert_eq!(lines.len(), 1, "{package}: it is reported");
         let report = format!("{found:?} {lines:?}");
@@ -543,6 +570,19 @@ fn java_8_and_1_8_are_the_same_version() {
         [".java-version says 1.8, .tool-versions says 17; the first counts"],
         "as the file says it"
     );
+    for (file, have, fits) in [
+        ("1.8.0_392", "1.8.0_392", true),
+        ("1.8.0_392", "1.8.0_402", false),
+        ("1.8.0_392-b08", "1.8.0_392", true),
+        ("8.0.392", "1.8.0_392", true),
+    ] {
+        let java = java(file, "8");
+        assert_eq!(java.ask.fits(have), Some(fits), "{file} and {have}");
+    }
+    assert_eq!(
+        java("1.8.0_392", "1.8.0_402").notes(""),
+        [".java-version says 1.8.0_392, .tool-versions says 1.8.0_402; the first counts"]
+    );
 }
 
 #[test]
@@ -606,6 +646,42 @@ fn a_toml_file_its_own_tool_would_refuse_gives_no_version() {
         assert_eq!(passed(&found), [""; 0], "{more}");
         let said = "pyproject.toml (requires-python) says >=3.11";
         assert_eq!(asked(&found, "", Tool::Python).unwrap(), said, "{more}");
+    }
+}
+
+#[test]
+fn a_list_gives_a_version_only_in_a_mise_file() {
+    for (file, text, tool) in [
+        (
+            "pyproject.toml",
+            "[project]\nrequires-python = ['>=3.11']\n",
+            Tool::Python,
+        ),
+        (
+            "pyproject.toml",
+            "[[project]]\nrequires-python = '>=3.11'\n",
+            Tool::Python,
+        ),
+        (
+            "rust-toolchain.toml",
+            "[toolchain]\nchannel = ['1.90']\n",
+            Tool::Rust,
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nrust-version = ['1.85']\n",
+            Tool::Rust,
+        ),
+    ] {
+        assert_eq!(top(&[(file, text)], tool), None, "{text}");
+    }
+    for text in [
+        "[tools]\nnode = ['20', '18']\n",
+        "[tools]\nnode = [{version = '20'}, {version = '18'}]\n",
+        "[[tools.node]]\nversion = '20'\n",
+    ] {
+        let said = top(&[("mise.toml", text)], Tool::Node);
+        assert_eq!(said.as_deref(), Some("mise.toml says 20"), "{text}");
     }
 }
 
@@ -793,6 +869,17 @@ fn folders_of_packages_and_what_git_ignores_are_passed_over() {
         ("a[z-a]c", "abc", false),
         ("a[]]c", "a]c", true),
         ("a[b", "a[b", false),
+        ("build[[:digit:]]", "x/build1", true),
+        ("build[[:digit:]]", "buildx", false),
+        ("a[![:digit:]_]c", "abc", true),
+        ("a[![:digit:]_]c", "a1c", false),
+        ("a[[:upper:]b-d]c", "acc", true),
+        ("a[[:digit:]-z]c", "a-c", true),
+        ("a[[:digit:]-z]c", "abc", false),
+        ("a[[:]c", "a:c", true),
+        ("a[[:punct:]]c", "a/c", false),
+        ("a[[:word:]]c", "abc", false),
+        ("a[\\]]c", "a]c", true),
         ("a.c", "abc", false),
         ("a/*", "a/b", true),
         ("a/*", "a/b/c", false),

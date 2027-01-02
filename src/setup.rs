@@ -1473,10 +1473,15 @@ fn check_tools_ready(
 
 /// Doctor's lines on the versions each project folder of `profile`'s shared folders asks for,
 /// and whether the machine's own, as `path` (a PATH) finds them, fit (see [`crate::toolsets`],
-/// issue #5035). They don't make the machine unready: no check may need them.
-fn project_version_lines(profile: &Profile, path: &std::ffi::OsStr) -> Result<Vec<String>> {
+/// issue #5035). They don't make the machine unready: no check may need them. A tool that isn't
+/// on PATH is no misfit while `missing`, a work drive that isn't mounted, explains it.
+fn project_version_lines(
+    profile: &Profile,
+    path: &std::ffi::OsStr,
+    missing: Option<&MissingDrive>,
+) -> Result<Vec<String>> {
     use crate::check_tools::{Machine, project_lines};
-    let mut machine = Machine::new(path);
+    let mut machine = Machine::new(path, missing);
     let mut lines = Vec::new();
     for share in &profile.shares()?.shares {
         // As with the checks' tools: a folder that isn't there has nothing to say.
@@ -2114,7 +2119,7 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
              own fit:",
             profile.name
         );
-        for line in project_version_lines(profile, &path)? {
+        for line in project_version_lines(profile, &path, missing)? {
             println!("{line}");
         }
         println!(
@@ -3331,6 +3336,49 @@ mod tests {
         assert_eq!(took, [true, false, false]);
     }
 
+    /// A project folder's tool that the missing work drive has is no misfit, and its line still
+    /// says what the folder asks for; one that the drive doesn't explain is.
+    #[test]
+    fn doctor_calls_no_version_a_misfit_while_its_tools_drive_is_missing() {
+        use crate::work_drive::missing::tests::missing_w;
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&home.path().join("profiles"), "p").unwrap();
+        profile.save().unwrap();
+        let app = home.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        for (file, text) in [
+            (".nvmrc", "20\n"),
+            ("go.mod", "module a\ngo 1.22\n"),
+            ("rust-toolchain", "1.91\n"),
+        ] {
+            std::fs::write(app.join(file), text).unwrap();
+        }
+        profile
+            .update_shares(|store| {
+                store.shares.push(share(&app, &[], false));
+                Ok(())
+            })
+            .unwrap();
+        let lines = |missing: Option<MissingDrive>| {
+            let empty = std::ffi::OsStr::new("");
+            project_version_lines(&profile, empty, missing.as_ref()).unwrap()
+        };
+        let go = "  MISS go app                 go.mod says 1.22; this machine has no Go on PATH";
+        assert_eq!(
+            lines(Some(missing_w(true))),
+            [
+                "       node app               .nvmrc says 20; this machine's Node is on a drive \
+                 that isn't mounted",
+                go,
+                "       rustc app              rust-toolchain says 1.91; this machine's Rust is \
+                 on a drive that isn't mounted",
+            ]
+        );
+        let found = lines(None);
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|l| l.starts_with("  MISS ")), "{found:?}");
+    }
+
     /// #5056: while Node.js is gone with the missing work drive, doctor leaves out only what its
     /// absence causes of the built-in MCP servers, never a server's own error.
     #[tokio::test]
@@ -3789,7 +3837,7 @@ rustfmt-x86_64-unknown-linux-gnu
             )
         );
         assert_eq!(
-            project_version_lines(&profile, path).unwrap(),
+            project_version_lines(&profile, path, None).unwrap(),
             ["  versions p             no shared folder has a file that asks for one"]
         );
 
@@ -3827,7 +3875,7 @@ rustfmt-x86_64-unknown-linux-gnu
             ]
         );
         assert_eq!(
-            project_version_lines(&profile, path).unwrap(),
+            project_version_lines(&profile, path, None).unwrap(),
             [
                 "  MISS node app/site          site/package.json (engines.node) says >=24 <25; \
                  this machine's Node 20.11.1 doesn't fit",

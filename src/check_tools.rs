@@ -11,7 +11,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -19,6 +19,7 @@ use std::time::Duration;
 use crate::protocol::ShareTool;
 use crate::shares::Share;
 use crate::toolsets::{Said, Toolsets};
+use crate::work_drive::MissingDrive;
 
 /// A tool a check needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -449,26 +450,26 @@ impl Wanted {
     /// Whether `have`, with these `numbers`, meets all of `limits`. Its prerelease is compared
     /// with that of each limit's own version, where that has the same numbers.
     fn meets(&self, limits: &[Limit], have: &str, numbers: [u64; 3]) -> bool {
-        let from = self.from.as_str();
-        let global = from == "global.json";
-        let semver = global
-            || matches!(from, "packageManager" | ".nvmrc" | ".node-version")
-            || from.starts_with("engines.")
-            || from.starts_with("devEngines.");
+        let global = self.from == "global.json";
+        let semver = self.semver();
         let pinned = [Bound::AtLeast(numbers), Bound::AtMost(numbers)]
             .iter()
             .all(|only| limits.iter().any(|limit| limit.bound == *only));
         limits.iter().all(|limit| {
             let version = limit.version;
+            let named = prerelease(version, semver);
             let order = if parts(version) == Some(numbers) {
-                by_prerelease(prerelease(have, semver), prerelease(version, semver))
+                by_prerelease(prerelease(have, semver), named, semver)
             } else {
                 Ordering::Equal
             };
             // Whether a prerelease is too old for a range that starts at its release. Where it
-            // isn't, `rustc 1.92.0-nightly` builds a crate whose minimum is 1.92.
+            // isn't, `rustc 1.92.0-nightly` builds a crate whose minimum is 1.92. A limit that
+            // names a prerelease itself, or excludes one version, always means just that one.
             let strict = pinned
                 || global
+                || named.is_some()
+                || matches!(limit.bound, Bound::Not(_))
                 || (semver && given_parts(version).is_some_and(|given| given.len() == 3));
             let order = if strict {
                 order
@@ -477,6 +478,16 @@ impl Wanted {
             };
             limit.bound.allows(&numbers, order)
         })
+    }
+
+    /// Whether its versions are written and ordered as semver has it.
+    fn semver(&self) -> bool {
+        let from = self.from.as_str();
+        matches!(
+            from,
+            "global.json" | "packageManager" | ".nvmrc" | ".node-version"
+        ) || from.starts_with("engines.")
+            || from.starts_with("devEngines.")
     }
 
     /// Whether some version meets both it and `other`. None: it can't tell.
@@ -500,7 +511,8 @@ impl Wanted {
     }
 
     /// Whether some version meets both its `mine` and `other`'s `theirs`: the first release
-    /// their numbers allow, a version they name, or the one right after a prerelease they name.
+    /// their numbers allow, a version they name, the one right after a prerelease they name, or
+    /// an early prerelease of a version they name (`22` and `<22.0.0` both allow one).
     fn overlaps(&self, mine: &[Limit], other: &Self, theirs: &[Limit]) -> bool {
         let both = |have: &str| {
             parts(have).is_some_and(|numbers| {
@@ -509,10 +521,17 @@ impl Wanted {
         };
         let limits = [mine, theirs].concat();
         let release = first_release(&limits).map(|[a, b, c]| format!("{a}.{b}.{c}"));
+        // Only semver takes `-0`, its first prerelease, for one.
+        let semver = self.semver() && other.semver();
+        let early: &[&str] = if semver { &["0"] } else { &["a.0", "dev.0"] };
         release.is_some_and(|release| both(&release))
             || limits.iter().any(|limit| {
                 let named = limit.version.split('+').next().unwrap_or_default();
-                both(named) || both(&format!("{named}.0"))
+                both(named)
+                    || both(&format!("{named}.0"))
+                    || parts(named).is_some_and(|[a, b, c]| {
+                        early.iter().any(|pre| both(&format!("{a}.{b}.{c}-{pre}")))
+                    })
             })
     }
 
@@ -735,12 +754,15 @@ fn prerelease(version: &str, semver: bool) -> Option<&str> {
     known.then_some(suffix)
 }
 
-/// The order of two versions with the same numbers, as semver has it: a prerelease comes before
-/// its release, and `rc.2` before `rc.10`.
-fn by_prerelease(mine: Option<&str>, theirs: Option<&str>) -> Ordering {
+/// The order of two versions with the same numbers: a prerelease comes before its release, and
+/// `rc.2` before `rc.10`. Those that aren't `semver` go by [`stages`].
+fn by_prerelease(mine: Option<&str>, theirs: Option<&str>, semver: bool) -> Ordering {
     let (Some(mine), Some(theirs)) = (mine, theirs) else {
         return mine.is_none().cmp(&theirs.is_none());
     };
+    if !semver {
+        return stages(mine).cmp(&stages(theirs));
+    }
     // A number comes before a word, and a longer number after a shorter one.
     let key = |part: &str| {
         let number = part.bytes().all(|b| b.is_ascii_digit());
@@ -748,6 +770,45 @@ fn by_prerelease(mine: Option<&str>, theirs: Option<&str>) -> Ordering {
         (!number, digits, part.to_owned())
     };
     mine.split('.').map(key).cmp(theirs.split('.').map(key))
+}
+
+/// What orders a prerelease as Python has it (PEP 440), each word with its number: `a1.dev2`
+/// before `a1`, `a1` before `b1`, `rc2` before `rc10`, and `c1` as `rc1`. It stops at a word that
+/// says no stage, such as a machine's name.
+fn stages(prerelease: &str) -> Vec<(u8, u64)> {
+    const END: (u8, u64) = (1, 0);
+    let mut stages = Vec::new();
+    let mut rest = prerelease;
+    loop {
+        rest = rest.trim_start_matches(['.', '-', '_']);
+        let (word, after) = rest.split_at(
+            rest.find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len()),
+        );
+        let after = after.trim_start_matches(['.', '-', '_']);
+        let digits = after
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after.len());
+        let (number, after) = after.split_at(digits);
+        let stage = match word.to_ascii_lowercase().as_str() {
+            "dev" | "nightly" => 0,
+            "" if !number.is_empty() => 2,
+            "a" | "alpha" => 3,
+            "b" | "beta" | "ea" => 4,
+            "c" | "pre" | "preview" | "rc" => 5,
+            "post" => 6,
+            _ => break,
+        };
+        // One without a number is the first, and one too long to count comes last.
+        let number = match number {
+            "" => 0,
+            number => number.parse().unwrap_or(u64::MAX),
+        };
+        stages.push((stage, number));
+        rest = after;
+    }
+    stages.push(END);
+    stages
 }
 
 fn pad(given: &[u64]) -> [u64; 3] {
@@ -995,15 +1056,25 @@ fn runnable(file: &Path) -> bool {
     file.is_file()
 }
 
+/// `path` (a PATH) with each folder's full path, so that it leads to the same ones from any
+/// folder. An empty one is the current folder on Unix, and none on Windows.
+fn absolute_path(path: &OsStr) -> Result<OsString, String> {
+    let absolute = |dir: PathBuf| match dir.as_os_str().is_empty() {
+        true if cfg!(windows) => Ok(dir),
+        true => std::env::current_dir(),
+        false => std::path::absolute(dir),
+    };
+    let dirs: std::io::Result<Vec<_>> = std::env::split_paths(path).map(absolute).collect();
+    let dirs = dirs.map_err(|e| format!("a folder on PATH has no full path: {e}"))?;
+    std::env::join_paths(dirs).map_err(|e| format!("PATH can't have its folders' full paths: {e}"))
+}
+
 /// Runs `program args` in `dir` with `path` as PATH; what it said (on standard output, else
 /// on standard error, where `java -version` answers), or why it failed. It downloads,
 /// installs and prompts for nothing.
 fn run(program: &Path, args: &[&str], dir: &Path, path: &OsStr) -> Result<String, String> {
-    // In `dir` a relative path would lead elsewhere.
-    let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
-    let program = absolute(program.to_owned());
-    let path = std::env::join_paths(std::env::split_paths(path).map(absolute))
-        .unwrap_or_else(|_| path.to_owned());
+    let program = std::path::absolute(program).map_err(|e| e.to_string())?;
+    let path = absolute_path(path)?;
     let mut tries = 0;
     let out = loop {
         let started = Command::new(&program)
@@ -1329,11 +1400,15 @@ fn check_sdks(check: &mut ToolCheck, listed: &str) {
 /// for that folder (rustup, Corepack) or run what is in it (Yarn's `yarnPath`).
 pub(crate) struct Machine<'a> {
     path: &'a OsStr,
+    /// The work drive that isn't mounted, which may have some of them.
+    drive: Option<&'a MissingDrive>,
     asked: BTreeMap<Tool, Own>,
 }
 
 enum Own {
     Missing,
+    /// It isn't on PATH, which the drive that isn't mounted explains.
+    Unmounted,
     /// It is there, but its version can't be told; why.
     Unknown(String),
     /// More than one only of the .NET SDK.
@@ -1341,13 +1416,13 @@ enum Own {
 }
 
 impl<'a> Machine<'a> {
-    pub(crate) fn new(path: &'a OsStr) -> Self {
+    pub(crate) fn new(path: &'a OsStr, drive: Option<&'a MissingDrive>) -> Self {
         let asked = BTreeMap::new();
-        Self { path, asked }
+        Self { path, drive, asked }
     }
 
     fn own(&mut self, tool: Tool) -> &Own {
-        let path = self.path;
+        let (path, drive) = (self.path, self.drive);
         self.asked.entry(tool).or_insert_with(|| {
             let names = match tool {
                 Tool::Python => vec!["python3", "python"],
@@ -1376,7 +1451,14 @@ impl<'a> Machine<'a> {
                     None => Own::Unknown("it answers without a version".to_owned()),
                 };
             }
-            own
+            let explains = |drive: &MissingDrive| match tool {
+                Tool::Rust => drive.explains(crate::llm::policy::tools::RUST.name),
+                _ => drive.explains_program(tool.program()),
+            };
+            match own {
+                Own::Missing if drive.is_some_and(explains) => Own::Unmounted,
+                own => own,
+            }
         })
     }
 }
@@ -1415,6 +1497,10 @@ pub(crate) fn project_lines(
                     let fits = needed.then_some(false);
                     (fits, format!("this machine has no {name} on PATH"))
                 }
+                Own::Unmounted => (
+                    None,
+                    format!("this machine's {name} is on a drive that isn't mounted"),
+                ),
                 Own::Unknown(why) => (
                     None,
                     format!("this machine's {name} doesn't say its version: {why}"),
@@ -1868,6 +1954,7 @@ pub(crate) mod tests {
         let between = ">=22.0.0-rc.1 <22.0.0-rc.3";
         let before = ">=22.0.0-rc.1 <22.0.0";
         let either = "22.0.0-rc.1 || 22.0.0-rc.3 || 22.0.0";
+        let but_rc3 = ">=3.13.0rc1,!=3.13.0rc3";
         for (from, version, have, fits) in [
             ("packageManager", "10.0.0-rc.1", "10.0.0", false),
             ("packageManager", "10.0.0-rc.1", "10.0.0-rc.1", true),
@@ -1888,6 +1975,19 @@ pub(crate) mod tests {
             ("engines.node", either, "22.0.0-rc.2", false),
             ("engines.node", either, "22.0.0", true),
             (".python-version", "3.13.0", "3.13.0rc1", false),
+            ("requires-python", but_rc3, "3.13.0rc2", true),
+            ("requires-python", but_rc3, "3.13.0rc3", false),
+            ("requires-python", but_rc3, "3.13.0", true),
+            ("requires-python", "!=3.13.0", "3.13.0rc1", true),
+            ("requires-python", ">=3.13.0rc2", "3.13.0rc1", false),
+            ("requires-python", ">=3.13.0rc2", "3.13.0rc10", true),
+            ("requires-python", "<3.13.0rc3", "3.13.0rc2", true),
+            ("requires-python", "<3.13.0rc3", "3.13.0", false),
+            ("requires-python", "<3.13.0", "3.13.0rc1", false),
+            ("requires-python", ">=3.13.0a1", "3.13.0a1.dev1", false),
+            ("requires-python", ">=3.13.0b1", "3.13.0a2", false),
+            ("requires-python", "==3.13.0c1", "3.13.0rc1", true),
+            ("requires-python", ">=3.13", "3.13.0rc1", true),
             // What follows these numbers is no prerelease, and a minimum takes one.
             (".java-version", "21.0.2-tem", "21.0.2", true),
             ("rust-version", "1.92", "1.92.0-nightly", true),
@@ -1916,9 +2016,19 @@ pub(crate) mod tests {
         std::fs::write(bin.join(node), calls).unwrap();
         let path = std::env::join_paths([bin, more]).unwrap();
         let app = repo(&[(".nvmrc", "20\n")]);
-        let lines = project_lines("app", &resolve(app.path()), &mut Machine::new(&path));
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].fits, Some(true), "{lines:?}");
+        // An empty folder at the end is this one on Unix, and has to stay it in another folder.
+        let mut ends_empty = path.clone();
+        ends_empty.push(if cfg!(windows) { ";" } else { ":" });
+        for path in [&path, &ends_empty] {
+            let machine = &mut Machine::new(path, None);
+            let lines = project_lines("app", &resolve(app.path()), machine);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].fits, Some(true), "{lines:?}");
+        }
+        let last = absolute_path(&ends_empty).unwrap();
+        let last = std::env::split_paths(&last).last().unwrap();
+        let empty = if cfg!(windows) { PathBuf::new() } else { here };
+        assert_eq!(last, empty);
     }
 
     #[test]
@@ -1926,7 +2036,8 @@ pub(crate) mod tests {
         let path = fake_path(&[]);
         let fits = |file: &str, text: &str| {
             let found = resolve(repo(&[(file, text)]).path());
-            let lines = project_lines("app", &found, &mut Machine::new(path.path().as_os_str()));
+            let machine = &mut Machine::new(path.path().as_os_str(), None);
+            let lines = project_lines("app", &found, machine);
             assert_eq!(lines.len(), 1, "{file}: {lines:?}");
             let missing = lines[0].detail.contains("this machine has no ");
             assert!(missing, "{lines:?}");
@@ -1973,7 +2084,8 @@ pub(crate) mod tests {
             path: "z".into(),
             why: Why::TooManyFolders,
         });
-        let lines = project_lines("app", &found, &mut Machine::new(path.path().as_os_str()));
+        let machine = &mut Machine::new(path.path().as_os_str(), None);
+        let lines = project_lines("app", &found, machine);
         let said = |fits: Option<bool>, what: &str, detail: &str| ProjectLine {
             fits,
             what: what.to_owned(),
@@ -2044,7 +2156,8 @@ pub(crate) mod tests {
         ] {
             let text = format!("<TargetFrameworks>{target}</TargetFrameworks>");
             let found = resolve(repo(&[("A.csproj", &text)]).path());
-            let lines = project_lines("app", &found, &mut Machine::new(none.path().as_os_str()));
+            let machine = &mut Machine::new(none.path().as_os_str(), None);
+            let lines = project_lines("app", &found, machine);
             assert_eq!(lines.len(), 1);
             assert_eq!(lines[0].fits, fits, "{target}");
         }
