@@ -1347,7 +1347,10 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   a command that names the machine's temp folder by its full path is refused (issue #1507).
   The model sees each command with this setting in front, as if it had written it, so a
   full-access task's instructions tell it that the folder is Proofkin's: not to set the
-  variables itself, not to delete the folder, and not to report it as its change (issue #1533). A command that deletes it anyway doesn't
+  variables itself, not to delete the folder, and not to report it as its change (issue #1533).
+  They also say that the model's Copilot session folder, where the Copilot CLI tells it to
+  keep files, can't be reached from its shell or file tools, and to keep them in
+  `.proofkin-tmp` instead (issue #5151). A command that deletes the temp folder anyway doesn't
   break the next one, which makes it again before the model's own part runs. A task's
   [images](web-ui.md#attachments-in-a-message) are written there too, owner-only, and go with its run.
 - **Long outputs of Copilot's tools** (issue #4836): when a tool's output is longer than
@@ -1543,6 +1546,15 @@ On Windows the tables' rows for a POSIX shell are checked in the bridge as Git B
 
 A refusal says what to do instead: name files in the workspace, use `.proofkin-tmp` as the
 temp folder, and remember the network is off.
+
+A Copilot task's own session folder (`copilot/session-state/<session>` in the profile) is
+refused like the rest of the profile, to the shell and to the file tools. If that folder, or a
+path in it, is all a request is refused for, the reason is just ``your session folder isn't
+reachable here: keep files in `.proofkin-tmp` `` (issue #5151). The reason for any other place
+stays as it is: another session's folder, the rest of the profile, or a request that names
+such a place too, has a `..` in a text that names the folder, may make another path of it
+(`"$d-2/plan.md"`, `Split-Path $d`), or names the folder through a variable of its environment
+or `~`.
 
 ### Leftover processes after a task
 

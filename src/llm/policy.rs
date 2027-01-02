@@ -11,8 +11,10 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub(super) use shell_places::sets_temp;
+use serde_json::Value;
+
 use shell_places::{Places, Wildcards};
+pub(super) use shell_places::{SESSION_REFUSAL, sets_temp};
 use tools::{FoundTool, NODE, POWERSHELL, Search};
 
 /// Why a shell command that names the home folder is refused, and one that names a URL.
@@ -1264,6 +1266,28 @@ impl WriteRefusal {
     }
 }
 
+/// `asked` with each of its texts as [`shell_places::with_temp_for`] gives it, names of fields
+/// too: the Copilot CLI lists some paths as those. `None` if it gives none for one.
+fn with_temp_for(folder: &Path, asked: &Value) -> Option<Value> {
+    Some(match asked {
+        Value::String(text) => Value::String(shell_places::with_temp_for(folder, text)?),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| with_temp_for(folder, item))
+            .collect::<Option<_>>()?,
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| {
+                    let name = shell_places::with_temp_for(folder, name)?;
+                    Some((name, with_temp_for(folder, value)?))
+                })
+                .collect::<Option<_>>()?,
+        ),
+        other => other.clone(),
+    })
+}
+
 /// A task's workspace, canonicalized once so symlinks and `..` can't escape it.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -1286,6 +1310,8 @@ pub struct Workspace {
     /// Whether the sandbox its shell commands run in surely denies paths and the network
     /// ([`Self::with_sandbox`]).
     sandboxed: bool,
+    /// The folder that holds its Copilot sessions' own folders ([`Self::with_sessions`]).
+    sessions: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -1296,7 +1322,7 @@ impl Workspace {
 
     /// The workspace `dir`, where nothing in the folders `profile` (absolute paths) is read or
     /// written, wherever a path leads ([`Self::in_profile`]).
-    fn with_profile(dir: &Path, profile: &[PathBuf]) -> std::io::Result<Self> {
+    pub(super) fn with_profile(dir: &Path, profile: &[PathBuf]) -> std::io::Result<Self> {
         let root = std::fs::canonicalize(dir)?;
         let profile = profile
             .iter()
@@ -1311,7 +1337,52 @@ impl Workspace {
             changes: Vec::new(),
             refusals: None,
             sandboxed: false,
+            sessions: None,
         })
+    }
+
+    /// This workspace, whose Copilot CLI has its home in `home`. It allows nothing more: a
+    /// refusal only says it when it is for a session's own folder there ([`Self::refused_in`]).
+    pub(crate) fn with_sessions(mut self, home: Option<&Path>) -> Self {
+        self.sessions = home.map(|home| home.join(crate::housekeeping::SESSION_STATE));
+        self
+    }
+
+    /// What the model of the Copilot session `id` is told of what it `asked`, which `judge`
+    /// refused for `reason`: [`SESSION_REFUSAL`] if that session's own folder is all it is
+    /// refused for, so that `judge` would take it with the workspace's temp folder in its place,
+    /// else `reason`. It stays refused either way (#5151).
+    pub(crate) fn refused_in(
+        &self,
+        id: &str,
+        asked: &Value,
+        reason: String,
+        judge: &dyn Fn(&Self, &Value) -> Option<String>,
+    ) -> String {
+        let one_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        let Some(sessions) = &self.sessions else {
+            return reason;
+        };
+        if id.is_empty() || !id.chars().all(one_name) {
+            return reason;
+        }
+        let Some(instead) = with_temp_for(&sessions.join(id), asked) else {
+            return reason;
+        };
+        let command = instead["fullCommandText"].as_str();
+        if command.is_some_and(shell_places::may_leave_temp) {
+            return reason;
+        }
+        // What it would be refused for then is no refusal of the model's own request.
+        let unrecorded = Self {
+            refusals: None,
+            ..self.clone()
+        };
+        if instead != *asked && judge(&unrecorded, &instead).is_none() {
+            SESSION_REFUSAL.to_owned()
+        } else {
+            reason
+        }
     }
 
     /// This workspace, whose shell commands run in a sandbox that denies paths and the network

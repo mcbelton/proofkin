@@ -94,6 +94,10 @@ const MOST_VARIABLES: usize = 50;
 const TOO_MANY: &str = "this command names too many places for Proofkin to look each one up: \
      write a long text with your file tools, or split the command";
 
+/// What a model is told of a request that is refused only for its own session's folder (#5151).
+pub(crate) const SESSION_REFUSAL: &str =
+    "your session folder isn't reachable here: keep files in `.proofkin-tmp`";
+
 /// The variables that a shell sets itself, or lets no command set, in lowercase.
 const AUTOMATIC: &[&str] = &[
     "_",
@@ -127,6 +131,101 @@ const AUTOMATIC: &[&str] = &[
     "uid",
     "euid",
 ];
+
+/// `text` with [`TEMP_DIR`] in place of each path of `folder`, an absolute one, with either slash:
+/// as it is if it names none. `None` if it may lead elsewhere from there: to a folder whose name
+/// only starts with the same text, or by a `..`. Only to choose what a refusal says, never to
+/// allow anything.
+pub(super) fn with_temp_for(folder: &Path, text: &str) -> Option<String> {
+    let folder = plain(folder);
+    let folder = folder.to_str()?;
+    let names: Vec<String> = folder
+        .split(slash)
+        .filter(|name| !name.is_empty())
+        .map(regex::escape)
+        .collect();
+    let case = if cfg!(windows) { "(?i)" } else { "" };
+    let root = if folder.starts_with(slash) {
+        r"[\\/]+"
+    } else {
+        ""
+    };
+    let path = Regex::new(&format!("{case}{root}{}", names.join(r"[\\/]+"))).ok()?;
+    let (mut renamed, mut from) = (String::new(), 0);
+    for found in path.find_iter(text) {
+        let before = text[..found.start()].chars().next_back();
+        let after = text[found.end()..].chars().next();
+        let starts = before.is_none_or(|c| !c.is_alphanumeric() && !r"_-.~$%}/\:".contains(c));
+        let ends = after.is_none_or(|c| c.is_whitespace() || r#"/\'"`;,|&<>(){}"#.contains(c));
+        if !starts || !ends {
+            return None;
+        }
+        renamed += &text[from..found.start()];
+        renamed += TEMP_DIR;
+        from = found.end();
+    }
+    let splits = |c: char| c.is_whitespace() || r#"/\'"`;,|&<>(){}="#.contains(c);
+    if from > 0 && text.split(splits).any(|name| name == "..") {
+        return None;
+    }
+    Some(renamed + &text[from..])
+}
+
+/// What makes another path of one in a command: text added to it, its parent or another name.
+static COMPUTES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)\+=|[\w'")}][ \t]*\+[ \t]*['"$(]|\b(?:split-path|dirname|getdirectoryname)\b"#,
+        r"|[.-](?:ps)?parent\b|[.-][ci]?replace\b|\.(?:substring|insert|remove)\b",
+        r#"|['")][ \t]*-f\s|\s-[ci]?(?:join|split)\b"#,
+    ))
+    .expect("valid regex")
+});
+
+/// A variable of a shell, with the character before it in the first group.
+static ANY_VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)(^|.)(?:\$\{(?:env:)?\w+\}?|\$(?:env:)?\w+)").expect("valid regex")
+});
+
+/// Whether the shell command `text`, in which [`with_temp_for`] put [`TEMP_DIR`] for a folder, may
+/// make a path beside that folder of it: `"$d-2/x"`, `.proofkin-tmp/.$d/x`, `Split-Path $d`. It
+/// reads any variable as one that may hold the folder. Like that, only for what a refusal says.
+pub(super) fn may_leave_temp(text: &str) -> bool {
+    COMPUTES.is_match(text)
+        || text
+            .match_indices(TEMP_DIR)
+            .any(|(at, _)| !ends_plainly(&text[at + TEMP_DIR.len()..]))
+        || ANY_VARIABLE.captures_iter(text).any(|found| {
+            let joined = found[1].starts_with(|c: char| c.is_alphanumeric() || "_-.".contains(c));
+            let end = found.get(0).map_or(0, |whole| whole.end());
+            // The value an assignment gives it is a word of its own.
+            let given = text[end..].starts_with('=');
+            joined || !(given || ends_plainly(&text[end..]))
+        })
+}
+
+/// Whether `rest`, what follows a folder in a command, is only names in it up to the end of the
+/// word: no variable, no text in quotes put after it, and no name that may be `.` or `..`.
+fn ends_plainly(rest: &str) -> bool {
+    let delimiter = |c: char| c.is_whitespace() || "'\"`;,|&<>(){}".contains(c);
+    let (names, after) = rest.split_at(rest.find(delimiter).unwrap_or(rest.len()));
+    let steps = |name: &str| {
+        name == "."
+            || name.ends_with("..")
+            || (name.starts_with('.') && name.contains(['*', '?', '[']))
+    };
+    // A property of the variable: `$file.Name`.
+    let property = |text: &str| {
+        text.strip_prefix('.')
+            .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+    };
+    let after = after.trim_start_matches(['\'', '"', ')', '}']);
+    (names.is_empty() || names.starts_with(slash) || property(names))
+        && !names.contains(['$', '%'])
+        && !names.split(slash).any(steps)
+        && (after.is_empty()
+            || after.starts_with(|c: char| c.is_whitespace() || ";,|&<>".contains(c))
+            || property(after))
+}
 
 /// What uses a path in PowerShell's own process, whose folder `cd` doesn't change: a type's method
 /// (`[IO.File]::ReadAllText`, `$file::Exists`) or a new object. The name of a plain type is in the
