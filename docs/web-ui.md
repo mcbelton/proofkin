@@ -1952,7 +1952,8 @@ answers that setting's history, or `409` with why it was refused (`404` for a ch
 history no longer keeps). A restore with which messages to code owners reach more is first
 answered `409` with `agree`, what it does in sentences, and is made only with exactly those as
 `agreed` ([as a change is](work-iq.md#messages-to-code-owners)). Both answer only the owner's web
-UI session.
+UI session, and the changes to who code owners are, which have their addresses, only in a page
+open at this machine.
 
 In **Settings**, the two chat memory cards, each Inbox handler's card, the stand-in's card, each
 repository's messages to code owners and each allowlisted peer

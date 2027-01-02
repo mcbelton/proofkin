@@ -29,17 +29,25 @@ pub(super) struct HistoryQuery {
 }
 
 /// `GET /api/settings/history[?setting=KEY]`: each setting's changes, newest first, with
-/// whether each can be restored now and why not (see [`History::to_json`]).
+/// whether each can be restored now and why not (see [`History::to_json`]). Who code owners are
+/// comes with their addresses, so only the owner at this machine gets those changes.
 pub(super) async fn list(
     State(s): State<AppState>,
     Query(query): Query<HistoryQuery>,
+    req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let profile = s.profile_now();
-    listed(&profile, query.setting.as_deref()).map(Json)
+    let local = is_local_request(&s, &req);
+    listed(&s, local, query.setting.as_deref()).map(Json)
 }
 
-fn listed(profile: &Profile, only: Option<&str>) -> Result<Value, ApiError> {
-    let history = History::load(&History::path(&profile.dir)).map_err(failed)?;
+/// The history as a page at this machine gets it, or another one (not `local`).
+fn listed(s: &AppState, local: bool, only: Option<&str>) -> Result<Value, ApiError> {
+    let profile = &s.profile_now();
+    let mut history = History::load(&History::path(&profile.dir)).map_err(failed)?;
+    if super::approval_messages::owner_here(s, local).is_err() {
+        let settings = &mut history.settings;
+        settings.retain(|setting, _| !setting.starts_with(people::HISTORY_KEY));
+    }
     let standin = StandIn::load(&profile.standin_path()).map_err(failed)?;
     let trust = profile.trust().map_err(failed)?;
     let mut current = crate::standin::history::values(&standin);
@@ -201,7 +209,7 @@ pub(super) async fn restored(
             Json(json!({ "error": format!("the settings history has no setting {setting:?}") })),
         ));
     }
-    listed(&s.profile_now(), Some(&setting)).map(Json)
+    listed(&s, local, Some(&setting)).map(Json)
 }
 
 async fn restore_chat(

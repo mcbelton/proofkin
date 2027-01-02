@@ -123,6 +123,8 @@ pub struct Desk {
     pub(super) outbox: Outbox,
     /// What goes by mail.
     pub(super) mails: Outbox,
+    /// Whom the directory lately had as members, of those a mail goes to.
+    pub(super) checked: mail::Checked,
     /// What the owner was shown of messages they may send.
     pub(super) previews: Previews,
     pace: Duration,
@@ -148,6 +150,7 @@ impl Desk {
         Arc::new(Self {
             outbox: Outbox::new(&profile.dir, clock.clone()),
             mails: Outbox::mails(&profile.dir, clock),
+            checked: mail::Checked::default(),
             previews: Previews::default(),
             profile: profile.clone(),
             pace,
@@ -881,7 +884,8 @@ impl Sender for Mailer<'_> {
                 To::Mail(whom) => Some(whom),
                 To::Channel(_) => None,
             });
-        mail::still_members(&self.0.profile, whoms.collect()).await
+        let (desk, whoms) = (self.0, whoms.collect());
+        mail::still_members(&desk.profile, &desk.checked, desk.mails.now_ms(), whoms).await
     }
 
     async fn send(&self, repo: &RepoRef, to: &To, message: &Rendered) -> Answer {
@@ -1017,14 +1021,33 @@ impl Connected {
 const ASK_AGAIN: &str = "ask again, which shows the message as it would be sent then";
 
 impl Desk {
-    /// Whether a reminder of `repo` may still go by `setup`, just before the `send`: reaching
-    /// Work IQ can take it past the end of the working hours.
-    fn may_remind(&self, setup: &Setup, repo: &RepoRef, send: &str) -> Result<(), String> {
+    /// Whether the reminder `message` of `repo` may still go by `route` and `setup`, just before
+    /// it does: while Work IQ starts, the owner can choose a longer delay, and the working hours
+    /// can end.
+    fn may_remind(
+        &self,
+        setup: &Setup,
+        repo: &RepoRef,
+        message: &Rendered,
+        route: Route,
+    ) -> Result<(), String> {
+        let send = match route {
+            Route::Channel => "post",
+            Route::Mail => "mail",
+        };
         let reminder = setup.of(repo).0.reminder();
         let Some(reminder) = reminder.map_err(|error| said_of(&error))? else {
             return Err(format!("reminders were turned off before the {send}"));
         };
-        let now_ms = self.outbox.now_ms();
+        let outbox = self.outbox_of(route);
+        let numbers = message.pulls.iter().map(|pull| pull.number);
+        let over = outbox.delay_is_over(repo, numbers, &reminder);
+        if !over.map_err(|error| said_of(&error))? {
+            return Err(format!(
+                "when to remind was changed to later before the {send}"
+            ));
+        }
+        let now_ms = outbox.now_ms();
         if reminder.within_ms(now_ms) != Some(now_ms) {
             return Err(format!("the working hours ended before the {send}"));
         }
@@ -1049,7 +1072,7 @@ impl Desk {
             let setup = self.setup().map_err(|error| said_of(&error))?;
             setup.mail(repo, shown.is_some())?;
             if message.reminder {
-                self.may_remind(&setup, repo, "mail")?;
+                self.may_remind(&setup, repo, message, Route::Mail)?;
             }
             let used = connected.is_used(&setup, shown);
             if !used.map_err(|error| said_of(&error))? {
@@ -1109,7 +1132,7 @@ impl Desk {
                         By::Queue => {
                             let now = setup.channel(repo)?;
                             if message.reminder {
-                                self.may_remind(&setup, repo, "post")?;
+                                self.may_remind(&setup, repo, message, Route::Channel)?;
                             }
                             let ids = (&now.team_id, &now.channel_id);
                             let kept = ids == (&to.team_id, &to.channel_id);

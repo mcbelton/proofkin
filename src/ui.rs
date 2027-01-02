@@ -2542,6 +2542,10 @@ async fn start_inner(
         let refusals_file = crate::workiq::channel_refusals::path(&pump.info.profile);
         let sent_file = (pump.info.profile.dir).join(crate::approval_messages::outbox::FILE);
         let mails_file = (pump.info.profile.dir).join(crate::approval_messages::outbox::MAILS_FILE);
+        let unreminded_file =
+            (pump.info.profile.dir).join(crate::approval_messages::outbox::UNREMINDED_FILE);
+        let unreminded_mails_file =
+            (pump.info.profile.dir).join(crate::approval_messages::outbox::UNREMINDED_MAILS_FILE);
         let people_file = crate::approval_messages::people::People::path(&pump.info.profile);
         let stamps = move || {
             (
@@ -2550,6 +2554,8 @@ async fn start_inner(
                 standin_versions::stamp(&refusals_file),
                 standin_versions::stamp(&sent_file),
                 standin_versions::stamp(&mails_file),
+                standin_versions::stamp(&unreminded_file),
+                standin_versions::stamp(&unreminded_mails_file),
             )
         };
         let mut approval_seen = stamps();

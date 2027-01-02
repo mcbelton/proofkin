@@ -92,6 +92,10 @@ pub struct ApprovalNeeded {
     /// Who would be among `people`, were they not its author or its last pusher.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own: Vec<ApprovalPerson>,
+    /// Who approved its head already. Also someone no owners file names, as with
+    /// `other_pushers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_by: Vec<String>,
     /// The base branch requires checks, and they passed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_required: bool,
@@ -153,6 +157,8 @@ pub struct ApprovalNeed {
     pub people: Vec<ApprovalPerson>,
     /// Whose approval doesn't count, or is there already.
     pub not: Vec<String>,
+    /// Who of those approved already.
+    pub approved_by: Vec<String>,
     /// Who pushed the head, when known.
     pub pusher: Option<String>,
     /// Who opened the pull request, when known.
@@ -225,6 +231,9 @@ impl ApprovalNeeded {
             author: self.author.map(name),
             people: people(self.people),
             own: people(self.own),
+            approved_by: (self.approved_by.into_iter().take(MAX_LISTED))
+                .map(name)
+                .collect(),
             fixes: fixes
                 .map(|issue| FixedIssue {
                     repository: issue.repository.map(name),
@@ -376,6 +385,7 @@ impl ApprovalNeed {
             author: self.author.clone(),
             people,
             own,
+            approved_by: self.approved_by.clone(),
             fixes: fixes.clone(),
             size: facts.size.clone(),
             ..about
@@ -415,21 +425,24 @@ pub(crate) fn need(
         policy.last_push && approvals.last_push.as_ref().is_none_or(|p| !p.approved);
     // An approval of an earlier head that still counts adds nothing, unless the last push needs
     // an approval of its own.
-    let approved_already = reviews.reviews.iter().filter(|review| {
-        review.state == "APPROVED"
-            && (review.commit.as_deref() == Some(head)
-                || !not_last_pusher && approvals.approved.contains(&review.login))
-    });
+    let approved_by: Vec<String> = (reviews.reviews.iter())
+        .filter(|review| {
+            review.state == "APPROVED"
+                && (review.commit.as_deref() == Some(head)
+                    || !not_last_pusher && approvals.approved.contains(&review.login))
+        })
+        .map(|review| review.login.clone())
+        .collect();
     Some(ApprovalNeed {
         approvals: (lacking > 0).then_some(lacking),
         folders: uncovered.iter().map(|o| o.pattern.clone()).collect(),
         not_last_pusher,
         people: people_of(uncovered.iter().flat_map(|o| &o.owners)),
-        not: approved_already
-            .map(|review| review.login.clone())
+        not: (approved_by.iter().cloned())
             .chain(reviews.author.clone())
             .chain(pusher.map(str::to_owned))
             .collect(),
+        approved_by,
         pusher: pusher.map(str::to_owned),
         author: reviews.author.clone(),
     })
@@ -1027,6 +1040,7 @@ mod tests {
             folders: vec![long.clone(); 60],
             pusher: Some(long.clone()),
             other_pushers: vec![long.clone(); 60],
+            approved_by: vec![long.clone(); 60],
             people: vec![person; 60],
             fixes: vec![issue; 60],
             size: Some(ChangeSize {
@@ -1046,14 +1060,16 @@ mod tests {
             kept.people.len(),
             kept.fixes.len(),
             kept.other_pushers.len(),
+            kept.approved_by.len(),
         ];
-        assert_eq!(listed, [MAX_LISTED; 4]);
+        assert_eq!(listed, [MAX_LISTED; 5]);
         let size = kept.size.unwrap();
         let person = &kept.people[0];
         for name in [
             &kept.folders[0],
             kept.pusher.as_ref().unwrap(),
             &kept.other_pushers[0],
+            &kept.approved_by[0],
             &person.name,
             person.shown.as_ref().unwrap(),
             kept.fixes[0].repository.as_ref().unwrap(),

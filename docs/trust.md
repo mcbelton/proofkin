@@ -1091,7 +1091,8 @@ nothing: approving happens on the pull request's host, and nothing here changes 
   then has it and afterwards keeps only the login, the name and that they were removed. On Azure
   Repos, where the login is an address, it keeps nothing of them. No person is restored from it.
   The logs of sent messages name people, and hold no address. Only the owner sees the addresses:
-  `people list` is refused in a model's step.
+  `people list` is refused in a model's step, and a page opened through another address gets
+  neither the list nor these people's change history.
 - **The reminder adds at most one message** to the same people and places, only while the
   approval is still missing (the boss reads the pull request again first), within the same 20 a
   day. A mail's reminder goes only to those its mail went to, not to someone confirmed since. An
@@ -1128,7 +1129,7 @@ nothing: approving happens on the pull request's host, and nothing here changes 
   off stops a message that is still on its way.
   A new head sends a new message only once its checks pass, and at most every 4 hours for a pull
   request. A message that fails never fails or delays the step.
-- **What is kept of each message.** The pull requests, the people it named, without an address, the time and the outcome, not the message's text, for the channel's message, the mail and the reminder each: in `approval-messages-sent.jsonl` in the owner's profile on the boss (owner-only), from which nothing is removed, as from the audit log. Mails have a log of their own there, `approval-mails-sent.jsonl`, with the directory ID of each person mailed, by which the reminder finds them again, who was left out and why, and no address. So each has its own outcome, and one that fails never sends the other again. The Work IQ audit
+- **What is kept of each message.** The pull requests, the people it named, without an address, the time and the outcome, not the message's text, for the channel's message, the mail and the reminder each: in `approval-messages-sent.jsonl` in the owner's profile on the boss (owner-only), from which nothing is removed, as from the audit log. Mails have a log of their own there, `approval-mails-sent.jsonl`, with the directory ID of each person mailed, by which the reminder finds them again, who was left out and why, and no address. The pull requests you chose *Don't remind* for are kept beside them, in `approval-messages-unreminded.jsonl` and `approval-mails-unreminded.jsonl`. So each has its own outcome, and one that fails never sends the other again. The Work IQ audit
   line of the call keeps only the SHA-256 and length of the query, as for any Work IQ call, with
   the purpose `approval-message`.
 - **Asking for a pull request by its link** is for the owner at this machine too, in the web UI or

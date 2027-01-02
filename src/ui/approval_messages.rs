@@ -5,10 +5,10 @@
 //! approval of pull requests they name; and who the owner confirmed code owners are. The rules
 //! and their words are [`crate::approval_messages`]'s.
 //!
-//! What changes or sends something, or reads the owner's Teams, is only for the owner in a page
-//! open at this machine: a page opened through another address and a digital worker are
-//! refused. Peers and MCP tools have no request that leads here, and a model's step doesn't
-//! have the page's access token.
+//! What changes or sends something, reads the owner's Teams or gives code owners' addresses, is
+//! only for the owner in a page open at this machine: a page opened through another address and a
+//! digital worker are refused. Peers and MCP tools have no request that leads here, and a model's
+//! step doesn't have the page's access token.
 
 use axum::Json;
 use axum::extract::{FromRequest, Path, Query, Request, State};
@@ -355,15 +355,14 @@ pub(super) struct OfRepo {
 }
 
 /// `GET /api/approval-messages/people?repo=HOST/SLUG`: who the owner confirmed code owners are,
-/// with `repo` how far the ones its CODEOWNERS names are confirmed, and whether they can be
-/// changed from this page.
+/// and with `repo` how far the ones its CODEOWNERS names are confirmed. It gives their addresses,
+/// so it answers only the owner at this machine, who can change them too (`can_change`).
 pub(super) async fn people_list(
     State(s): State<AppState>,
     Query(OfRepo { repo }): Query<OfRepo>,
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let why_not = owner_here(&s, is_local_request(&s, &req)).err();
-    let profile = s.profile_now();
+    let profile = owner_here(&s, is_local_request(&s, &req))?;
     let repo = match repo {
         Some(text) => {
             let saved = ApprovalMessages::load(&profile).map_err(failed)?;
@@ -376,8 +375,8 @@ pub(super) async fn people_list(
         .await
         .map_err(failed)?;
     let mut shown = json!(listing);
-    shown["can_change"] = why_not.is_none().into();
-    shown["why_not"] = why_not.map_or(Value::Null, |(_, Json(answer))| answer["error"].clone());
+    shown["can_change"] = true.into();
+    shown["why_not"] = Value::Null;
     Ok(Json(shown))
 }
 

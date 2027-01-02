@@ -75,7 +75,7 @@ account, `proofkin auth logout workiq --profile me` removes it. What each connec
 | What it cost and the limits | `proofkin workiq usage`, `proofkin workiq budget --per-day N --per-run N` | [Work IQ audit file and budgets](commands.md#work-iq-audit-file-and-budgets) |
 | A live check that Proofkin's writes work, on your own mail, Teams chat and status message only | `proofkin workiq check-writes --account <you> --mail --chat <id> --status` | [Testing](#testing) |
 | A check that Proofkin can post in a Teams channel you choose | **Check a channel…** on the Work IQ card, or `proofkin workiq check-writes --account <you> --channel "<team>/<channel>"` | [Checking a Teams channel](#checking-a-teams-channel) |
-| The Teams channel for messages that ask a repository's code owners for approval, sent by a pull request step; optionally mail to the code owners you confirmed, and one reminder | `proofkin repo notify on --repo R --channel "<team>/<channel>"`, `proofkin repo notify set --mail on --remind 8h` | [Messages to code owners](#messages-to-code-owners) |
+| The Teams channel for messages that ask a repository's code owners for approval, sent by a pull request step; optionally mail to the code owners you confirmed, and one reminder | `proofkin repo notify on --repo R --channel "<team>/<channel>"`, `proofkin repo notify set --repo R --mail on --remind 8h` | [Messages to code owners](#messages-to-code-owners) |
 | Asking code owners to approve open pull requests you name, also ones Proofkin didn't open, once you confirm the text | `proofkin repo notify ask URL --send`, or **Ask for approval…** | [Ask for approval](#ask-for-approval-of-any-open-pull-request) |
 
 What keeps your work data yours (who gets what, and the checks on every send) is in
@@ -1115,7 +1115,8 @@ withheld counts, labels, request and correlation ids, and duration. The purposes
 step (`step`), `knowledge-import`, `spec-import`, `attachment`, a gateway task (`gateway`),
 `doctor`, a chat question (`chat-ask`), a chat answer's card, the read of its item or its change
 (`chat-action`, see [Actions from chat](#actions-from-chat)), a search for people
-(`people-search`), a command (`command`), a sign-off's notice (`notice`), a
+(`people-search`), a check that someone a mail to code owners goes to is still in your organization
+(`people-check`), a command (`command`), a sign-off's notice (`notice`), a
 [message to code owners](#messages-to-code-owners), sent or tested (`approval-message`), and the stand-in's
 (`stand-in`) and the inbox's (`inbox`) calls.
 The outcome is `ok`, a classified error, `refused` (over a budget), `cancelled`, `over-budget`
@@ -1129,7 +1130,8 @@ sent, and the call is audited as refused. `proofkin workiq usage` and `proofkin 
 budget` show and change them. The web UI shows today's use. The stand-in's and the inbox's calls
 count on the stand-in's own daily budget (600 calls a day by default), not the profile's
 ([Stand-in](stand-in.md)). [Searches for people](#people-in-the-directory-from-chat) have their
-own too: 100 calls a day.
+own too: 100 calls a day. So have the checks of the people [a mail to code
+owners](#by-mail-to-who-can-approve) goes to: 500 calls a day.
 
 ### 10. Diagnostics and the web UI
 
@@ -1582,10 +1584,13 @@ the [settings history](web-ui.md#settings-history).
 
 - **Who gets it.** The people who can approve the pull request and whom you
   [confirmed](#who-a-code-owner-is) with an address in your organization: at most 5 for a pull
-  request. Never its author or whoever the step or the host says pushed to it last, by any login you
+  request. Never its author, whoever the step or the host says pushed to it last or someone who
+  already approved this head, by any login you
   confirmed for them, nor a team's members; while who pushed last isn't known, no one. No address is
   guessed. Just before a mail goes, Proofkin looks each address up
   again and leaves out one that you removed or that the directory no longer has for that person.
+  What the directory said counts for about an hour. While it can't be asked, as when your Work IQ
+  sign-in ended, no mail goes, and Proofkin tries again an hour later.
   The step's card says who got no mail, and why. With no one left, no mail goes.
 - **What it says.** The same as the channel's message, set for Outlook. The subject is plain text,
   such as *Approval needed: acme/shop PR 101 (+1)*: the first pull request and how many more, never a
@@ -1593,14 +1598,16 @@ the [settings history](web-ui.md#settings-history).
   text part. Previews show its text.
 - **When.** At the same times as [a message in the
   channel](pull-request-steps.md#when-a-message-is-sent), and by the same rules. A pull request
-  whose author would get the mail for another one goes in a mail of its own.
+  whose author would get the mail for another one goes in a mail of its own, and so does one that
+  someone who would get the mail pushed to last or already approved.
 - **Each has its own outcome.** The channel's message and the mail are sent beside each other. When
   one fails, only that one is tried again, and the other isn't sent a second time. A mail that got no
   answer may have been sent: look in your Sent Items before you ask again. Each may go at most 20
   times a day for a repository.
 - **Its calls** go through the same audited client as the channel's, with the purpose
-  `approval-message`, and count toward the same budget. The look-ups of the addresses are searches
-  for people, which have a limit of their own, 100 a day, and are audited without the address.
+  `approval-message`, and count toward the same budget. The look-ups of the addresses have the
+  purpose `people-check` and a limit of their own, 500 a day, apart from your searches for people,
+  and are audited without the address.
 
 #### Who a code owner is
 
@@ -1639,7 +1646,8 @@ first, and apply at once, also when you then cancel the repository's dialog.
   it keeps nothing of them. A name can't have an address in it.
 - **Only you** can set and remove people, at a terminal or in a page open at this machine: never a
   model's step, a peer, an MCP tool or a digital worker. `list` shows addresses, so it is refused to
-  those too. `--json` prints what the API answers.
+  those too, as is the list in a page opened through another address, whose change history leaves
+  these people out. `--json` prints what the API answers.
 
 #### Ask for approval of any open pull request
 

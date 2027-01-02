@@ -355,8 +355,9 @@ async fn mail_of(
         };
         (None, preview)
     };
+    let now_ms = desk.mails.now_ms();
     let whoms = ready.iter_mut().map(|found| &mut found.whom).collect();
-    if let Err(why) = mail::still_members(&chosen.profile, whoms).await {
+    if let Err(why) = mail::still_members(&chosen.profile, &desk.checked, now_ms, whoms).await {
         return none(Vec::new(), why);
     }
     let everyone = Whom::all(ready.iter().map(|found| &found.whom));
@@ -385,7 +386,8 @@ async fn mail_of(
         if !goes {
             leave(
                 found,
-                "someone this mail goes to opened it or pushed to it last: ask for it on its own",
+                "someone this mail goes to opened it, pushed to it last or approved it already: ask \
+                 for it on its own",
             );
         }
         goes

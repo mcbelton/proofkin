@@ -19186,8 +19186,9 @@ async fn a_channel_check_the_policy_refused_stops_messages_there_until_one_posts
 }
 
 /// Messages to code owners (#4783) are read with the page's access token only, and changed,
-/// tested and given a channel only by the owner in a page at this machine: not by a page
-/// opened through another address, nor by a digital worker, nor by a file in the repository.
+/// tested and given a channel only by the owner in a page at this machine, who alone reads who
+/// code owners are: not by a page opened through another address, nor by a digital worker, nor by
+/// a file in the repository.
 /// Nothing is saved or asked of Work IQ for them.
 #[tokio::test]
 async fn messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_this_machine() {
@@ -19230,6 +19231,7 @@ async fn messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_thi
             json!({ "links": ["https://github.com/acme/web/pull/7"] }),
         ),
         ("POST", APPROVAL_MESSAGES_CONFIRM, json!({ "id": "any" })),
+        ("GET", APPROVAL_PEOPLE, Value::Null),
         (
             "PUT",
             APPROVAL_PEOPLE,
@@ -19245,7 +19247,6 @@ async fn messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_thi
     let card = "/api/approval-messages/pull?repo=github.com/acme/web&number=7";
     let read = [
         ("GET", card, Value::Null),
-        ("GET", APPROVAL_PEOPLE, Value::Null),
         ("GET", APPROVAL_MESSAGES, Value::Null),
         ("POST", preview, body.clone()),
     ];
@@ -19329,6 +19330,23 @@ async fn a_code_owner_is_saved_once_confirmed_and_removed_with_their_address() {
         .call("POST", "/api/settings/history/restore", restore)
         .await;
     assert_eq!(restored.status, 409, "{}", restored.body);
+
+    // A page opened through another address gets the other settings' history alone.
+    let on = json!({ "on": true, "channel": teams_channel("Payments", "General") });
+    assert_eq!(page.set(on).await.status, 200);
+    const HISTORY: &str = "/api/settings/history";
+    let here = page.call("GET", HISTORY, Value::Null).await;
+    assert!(here.body.contains("ana@contoso.example"), "{}", here.body);
+    let token = Some(page.token.as_str());
+    for (asked, others) in [(HISTORY, true), (path.as_str(), false)] {
+        let away = request(page.port, "GET", asked, "tunnel.example", token, None).await;
+        assert_eq!(away.status, 200, "{asked}: {}", away.body);
+        for kept in ["contoso.example", "approval_people."] {
+            assert!(!away.body.contains(kept), "{asked}: {}", away.body);
+        }
+        let messages = away.body.contains("approval_messages.");
+        assert_eq!(messages, others, "{asked}: {}", away.body);
+    }
 
     let path = format!("{APPROVAL_PEOPLE}?host=github.com&login=alice");
     let removed = page.call("DELETE", &path, Value::Null).await;

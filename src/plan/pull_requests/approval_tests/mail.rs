@@ -153,6 +153,59 @@ async fn an_address_not_confirmed_or_outside_the_organization_gets_no_mail_and_i
     assert_eq!(boss.posted_in_channel(), 0);
 }
 
+/// #4783: one connection to Work IQ looks up all 12 people a mail goes to, apart from the day's
+/// searches for people. What it found counts for the next hour, and then they are looked up again.
+#[tokio::test]
+async fn one_connection_looks_up_12_recipients_and_they_arent_looked_up_again_within_the_hour() {
+    let boss = Boss::on(&only_mail());
+    let members: Vec<Value> = (4..16)
+        .map(|n| {
+            let id = format!("a11a0000-0000-4000-8000-{n:012}");
+            let address = format!("member{n}@contoso.example");
+            known(&format!("m{n}"), &format!("Member {n}"), &address, &id)
+        })
+        .collect();
+    boss.knows(&members);
+    let starts = || {
+        let log = std::fs::read_to_string(boss.dir.path().join("log.txt")).unwrap();
+        log.lines().filter(|line| *line == "start").count()
+    };
+    let checks = || {
+        let calls = audit::read(&boss.profile.dir.join(audit::FILE)).unwrap();
+        let checks = calls.iter().filter(|call| call.tool == "fetch");
+        assert!(checks.clone().all(|call| call.purpose == "people-check"));
+        checks.count()
+    };
+    let four = |number: u64, first: u64| ApprovalNeeded {
+        people: (first..first + 4)
+            .map(|n| person(&format!("m{n}")))
+            .collect(),
+        ..needed(number)
+    };
+    let mut plans: [ApprovalNews; 5] = Default::default();
+    for (news, (number, first)) in plans.iter_mut().zip([(1, 4), (2, 8), (3, 12)]) {
+        boss.hears(news, PLAN, "ship", &reports(four(number, first)));
+        boss.shows(number, "waiting").await;
+    }
+    boss.wait(5);
+    boss.shows(1, "sent").await;
+    let mails = boss.mails();
+    assert_eq!(mails.len(), 1, "{mails:?}");
+    assert_eq!(to(&mails[0]).len(), 12);
+    // One looked them up, and one sent the mail.
+    assert_eq!((starts(), checks()), (2, 12));
+
+    // The next mail to some of them within the hour is only sent. One after it looks them up.
+    for (number, minutes, looked_up) in [(4, 30, (3, 12)), (5, 60, (5, 16))] {
+        let news = &mut plans[number as usize - 1];
+        boss.hears(news, PLAN, "ship", &reports(four(number, 4)));
+        boss.shows(number, "waiting").await;
+        boss.wait(minutes);
+        boss.shows(number, "sent").await;
+        assert_eq!((starts(), checks()), looked_up, "#{number}");
+    }
+}
+
 /// #4783: the author and the last pusher are confirmed code owners and still get no mail: only
 /// the other owner does, and with no other there is none.
 #[tokio::test]
@@ -332,6 +385,49 @@ async fn a_reminder_whose_working_hours_end_while_work_iq_starts_goes_the_next_d
         let sent = |card: &Value| card["reminder"]["state"] == "sent";
         boss.card_with(1, "reminded", sent).await;
         assert_eq!(boss.posts().len(), 2, "{settings}");
+    }
+}
+
+/// #4783: a reminder whose delay the owner makes longer while Work IQ starts doesn't go then, in
+/// the channel or by mail: it goes once, when the new delay is over.
+#[tokio::test]
+async fn a_reminder_made_later_while_work_iq_starts_goes_only_then() {
+    let at = |hour: u32| {
+        let at = Local.with_ymd_and_hms(2026, 6, 10, hour, 0, 0).unwrap();
+        at.timestamp_millis()
+    };
+    for (by_mail, hangs) in [(false, "hang-start"), (true, "hang-start-after-users")] {
+        let remind = |after: &str| match by_mail {
+            true => json!({ "mail": true, "channel": null, "remind": after }),
+            false => json!({ "remind": after }),
+        };
+        let boss = Boss::on(&remind("1h"));
+        boss.knows(&[ana("alice")]);
+        let mut news = ApprovalNews::default();
+        boss.hears(&mut news, PLAN, "ship", &reports(needed(1)));
+        boss.shows(1, "waiting").await;
+        boss.wait(5);
+        let waits = |at_ms: i64| {
+            move |card: &Value| {
+                let reminder = &card["reminder"];
+                reminder["state"] == "waiting" && reminder["at_ms"] == at_ms
+            }
+        };
+        boss.card_with(1, "reminded at 10", waits(at(10))).await;
+        boss.mark(hangs);
+        // 10:01.
+        boss.wait(116);
+        let sending = |card: &Value| card["reminder"]["state"] == "sending";
+        boss.card_with(1, "being reminded", sending).await;
+        boss.turn_on(&remind("3h"));
+        boss.unmark("hang-start");
+        boss.card_with(1, "reminded at 12", waits(at(12))).await;
+        assert_eq!(boss.posts().len(), 1, "{hangs}: {:?}", boss.posts());
+
+        boss.wait(120);
+        let sent = |card: &Value| card["reminder"]["state"] == "sent";
+        boss.card_with(1, "reminded", sent).await;
+        assert_eq!(boss.posts().len(), 2, "{hangs}");
     }
 }
 

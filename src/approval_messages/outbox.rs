@@ -43,7 +43,10 @@
 //! report of each starts its 5 minutes anew, and its reminder is counted from what the log has.
 //! The logs ([`FILE`] and [`MAILS_FILE`] in the profile's folder, owner-only) keep each message's
 //! pull requests, recipients by name and directory ID, time and outcome, never its text or an
-//! address. Like the audit logs they are append-only, and nothing removes their lines.
+//! address. Like the audit logs they are append-only, and nothing removes their lines. A release
+//! refuses a log with a kind of line it doesn't know, so what the owner wants no reminder of is
+//! kept apart ([`UNREMINDED_FILE`] and [`UNREMINDED_MAILS_FILE`]): one from before reminders
+//! still reads the logs.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -70,6 +73,10 @@ use crate::workiq::write_check::Answer;
 pub const FILE: &str = "approval-messages-sent.jsonl";
 /// The same of mails.
 pub const MAILS_FILE: &str = "approval-mails-sent.jsonl";
+/// The file beside [`FILE`] of the pull requests the owner wants no reminder of.
+pub const UNREMINDED_FILE: &str = "approval-messages-unreminded.jsonl";
+/// The same beside [`MAILS_FILE`].
+pub const UNREMINDED_MAILS_FILE: &str = "approval-mails-unreminded.jsonl";
 /// The most messages a day for a repository, and the most mails.
 pub const MAX_A_DAY: usize = 20;
 
@@ -79,8 +86,8 @@ const COLLECT_MS: i64 = 5 * MINUTE_MS;
 /// How long after a message another may ask for the same pull request.
 const APART_MS: i64 = 4 * 60 * MINUTE_MS;
 /// How long after a message that certainly wasn't posted it is tried again, and after one that
-/// lacked a detail its pull request is looked at again.
-const RETRY_MS: i64 = 60 * MINUTE_MS;
+/// lacked a detail, or whose people couldn't be checked, its pull request is looked at again.
+pub(super) const RETRY_MS: i64 = 60 * MINUTE_MS;
 /// How long the last look at a pull request may take.
 const LOOK_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// How long a send may take: longer than the Work IQ client waits for an answer.
@@ -439,7 +446,7 @@ pub enum ReminderState {
     Ended(Box<Asked>),
 }
 
-/// A line of the log.
+/// A line of the log. Releases from before reminders know these kinds only.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Line {
@@ -466,12 +473,14 @@ enum Line {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asked: Option<String>,
     },
-    /// The owner wants no reminder of a pull request.
-    DontRemind {
-        at_ms: i64,
-        repo: RepoRef,
-        number: u64,
-    },
+}
+
+/// A pull request the owner wants no reminder of: a line of [`UNREMINDED_FILE`].
+#[derive(Debug, Serialize, Deserialize)]
+struct Unreminded {
+    at_ms: i64,
+    repo: RepoRef,
+    number: u64,
 }
 
 /// A pull request the owner left out, and the message that couldn't be stopped any more (see
@@ -482,13 +491,12 @@ struct LeftOut {
     asked: Option<String>,
 }
 
-/// The log, read.
+/// The log, read, with the owner's Don't remind (see [`Outbox::log`]).
 #[derive(Default)]
 struct Log {
     messages: Vec<Asked>,
     left_out: Vec<LeftOut>,
-    /// The pull requests the owner wants no reminder of.
-    unreminded: Vec<(RepoRef, u64)>,
+    unreminded: Vec<Unreminded>,
 }
 
 impl Log {
@@ -529,14 +537,13 @@ impl Log {
                     number,
                     asked,
                 }),
-                Line::DontRemind { repo, number, .. } => log.unreminded.push((repo, number)),
             }
         }
         Ok(log)
     }
 
     fn unreminded(&self, repo: &RepoRef, number: u64) -> bool {
-        (self.unreminded.iter()).any(|(of, known)| *known == number && same_repo(of, repo))
+        (self.unreminded.iter()).any(|known| known.number == number && same_repo(&known.repo, repo))
     }
 
     fn left_out(&self, repo: &RepoRef, number: u64) -> Option<&LeftOut> {
@@ -687,8 +694,8 @@ impl Log {
 
     /// Where in `queue` the pull requests of `repo`'s next message of `kind` are that `may` be in
     /// it, if one is due `now`: those that wait longest first, and at most [`MAX_PULLS`]. A
-    /// reminder takes those with it that would follow within minutes, once their own delay is
-    /// over too.
+    /// reminder takes those with it that were reported within minutes, once their own delay is
+    /// over too, and the time to wait after a try or a look that failed.
     fn next(
         &self,
         queue: &[Waiting],
@@ -707,8 +714,8 @@ impl Log {
             match kind {
                 Kind::Ask => ready <= now_ms,
                 Kind::Reminder => {
-                    let delayed = self.delayed_ms(waiting);
-                    ready < now_ms + COLLECT_MS && delayed.is_some_and(|over| over <= now_ms)
+                    let own = self.reminds_ms(waiting, waiting.again_ms + COLLECT_MS);
+                    ready < now_ms + COLLECT_MS && own.is_some_and(|own| own <= now_ms)
                 }
             }
         };
@@ -778,7 +785,7 @@ struct Waiting {
     /// When it was first reported (Unix milliseconds).
     since_ms: i64,
     /// From when it may be looked at again, after a look that couldn't tell whether it is still
-    /// needed, or found that no message can hold it.
+    /// needed, or found that no message can hold it, or a check of its people that failed.
     again_ms: i64,
     /// Why no message can hold it, until then or until its step reports other facts.
     lacks: Option<String>,
@@ -812,6 +819,8 @@ impl Waiting {
 /// A profile's messages to code owners: what waits, and the log of what was sent.
 pub struct Outbox {
     path: PathBuf,
+    /// What the owner wants no reminder of.
+    unreminded: PathBuf,
     clock: Arc<dyn Clock>,
     queue: Mutex<Vec<Waiting>>,
     /// Held while messages are sent, one after the other.
@@ -856,22 +865,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Outbox {
     /// The outbox of the profile in folder `dir` for channels, with nothing waiting.
     pub fn new(dir: &Path, clock: Arc<dyn Clock>) -> Self {
-        Self::at(dir.join(FILE), clock)
+        Self::at(dir.join(FILE), dir.join(UNREMINDED_FILE), clock)
     }
 
     /// The same for mails.
     pub fn mails(dir: &Path, clock: Arc<dyn Clock>) -> Self {
-        Self::at(dir.join(MAILS_FILE), clock)
+        Self::at(dir.join(MAILS_FILE), dir.join(UNREMINDED_MAILS_FILE), clock)
     }
 
-    fn at(path: PathBuf, clock: Arc<dyn Clock>) -> Self {
+    fn at(path: PathBuf, unreminded: PathBuf, clock: Arc<dyn Clock>) -> Self {
         Self {
             path,
+            unreminded,
             clock,
             queue: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             in_flight: Mutex::default(),
         }
+    }
+
+    fn log(&self) -> Result<Log> {
+        let mut log = Log::read(&self.path)?;
+        log.unreminded = read_lines(&self.unreminded)?;
+        Ok(log)
     }
 
     /// Takes what a pull request's step reports on a poll. It waits for its repository's next
@@ -905,7 +921,7 @@ impl Outbox {
         let wants = if unready {
             None
         } else {
-            let log = Log::read(&self.path)?;
+            let log = self.log()?;
             let wants = log.wants(&waiting);
             if wants == Some(Kind::Reminder) {
                 let asked = log.mailed_ids(&waiting);
@@ -942,7 +958,7 @@ impl Outbox {
     /// and if it needs one again, that is a new need, also on the same head.
     pub fn over(&self, repo: &RepoRef, number: u64, why: Over) -> Result<()> {
         self.unqueue(repo, number);
-        let log = Log::read(&self.path)?;
+        let log = self.log()?;
         if log.of(repo, number).all(|(_, pull)| pull.over.is_some()) {
             return Ok(());
         }
@@ -966,7 +982,7 @@ impl Outbox {
         if !newer {
             return self.over(repo, number, Over::Approved);
         }
-        let log = Log::read(&self.path)?;
+        let log = self.log()?;
         let mut asked = log.of(repo, number);
         if asked.all(|(_, pull)| pull.over.is_some() || pull.head != head) {
             return Ok(());
@@ -987,7 +1003,7 @@ impl Outbox {
     pub fn leave_out(&self, repo: &RepoRef, number: u64) -> Result<()> {
         let _lock = FileLock::acquire(&self.path)?;
         let mut queue = lock(&self.queue);
-        let log = Log::read(&self.path)?;
+        let log = self.log()?;
         if log.left_out(repo, number).is_none() {
             let on_its_way = lock(&self.in_flight).clone();
             let first = log.of(repo, number).filter(|(asked, _)| !asked.reminder);
@@ -1016,13 +1032,13 @@ impl Outbox {
     pub fn dont_remind(&self, repo: &RepoRef, number: u64) -> Result<()> {
         let _lock = FileLock::acquire(&self.path)?;
         let mut queue = lock(&self.queue);
-        if !Log::read(&self.path)?.unreminded(repo, number) {
-            let line = Line::DontRemind {
+        if !self.log()?.unreminded(repo, number) {
+            let line = Unreminded {
                 at_ms: self.now_ms(),
                 repo: repo.clone(),
                 number,
             };
-            append_line(&self.path, &line)?;
+            append_line(&self.unreminded, &line)?;
         }
         queue.retain(|waiting| waiting.kind != Kind::Reminder || !waiting.is(repo, number));
         Ok(())
@@ -1033,7 +1049,7 @@ impl Outbox {
     /// reported since the message or since a restart.
     pub fn reminder(&self, repo: &RepoRef, number: u64) -> Result<Option<ReminderState>> {
         let queue = lock(&self.queue);
-        let log = Log::read(&self.path)?;
+        let log = self.log()?;
         let first = log.of(repo, number).filter(|(asked, _)| !asked.reminder);
         let Some((_, pull)) = first.last().filter(|(_, pull)| pull.over.is_none()) else {
             return Ok(None);
@@ -1069,7 +1085,7 @@ impl Outbox {
     /// What a pull request's card says of its message.
     pub fn state(&self, repo: &RepoRef, number: u64) -> Result<State> {
         let queue = lock(&self.queue);
-        let log = Log::read(&self.path)?;
+        let log = self.log()?;
         let asked = |message: &Asked| {
             if lock(&self.in_flight).as_ref() == Some(&message.id) {
                 State::Sending
@@ -1119,7 +1135,7 @@ impl Outbox {
     /// How the last messages ended that asked for the pull requests of `repo` in `heads`, by
     /// their number, at that head.
     pub(super) fn ended(&self, repo: &RepoRef, heads: &[(u64, String)]) -> Result<Ended> {
-        let log = Log::read(&self.path)?;
+        let log = self.log()?;
         let mut all = Ended::Went;
         for (number, head) in heads {
             let last = log.of(repo, *number).last();
@@ -1139,7 +1155,7 @@ impl Outbox {
 
     /// Every message, oldest first.
     pub fn messages(&self) -> Result<Vec<Asked>> {
-        Ok(Log::read(&self.path)?.messages)
+        Ok(self.log()?.messages)
     }
 
     /// The ID of the message this process is sending now, whose outcome isn't known yet.
@@ -1202,7 +1218,7 @@ impl Outbox {
 
     /// What the log has of pull requests `numbers` of `repo` now.
     pub(super) fn before(&self, repo: &RepoRef, numbers: &[u64]) -> Result<Before> {
-        Ok(Log::read(&self.path)?.before(repo, numbers, self.clock.now()))
+        Ok(self.log()?.before(repo, numbers, self.clock.now()))
     }
 
     /// Sends `message`, which the owner confirmed, with `call`, and gives how it ended. None,
@@ -1256,7 +1272,7 @@ impl Outbox {
         let _lock = FileLock::acquire(&self.path)?;
         let mut queue = lock(&self.queue);
         let numbers: Vec<u64> = pulls.iter().map(|pull| pull.number).collect();
-        let known = Log::read(&self.path)?.before(repo, &numbers, now);
+        let known = self.log()?.before(repo, &numbers, now);
         let unseen = known.ids().iter().any(|id| !before.contains(id));
         if known.full || !known.left_out.is_empty() || unseen {
             return Ok(None);
@@ -1291,7 +1307,7 @@ impl Outbox {
     ) -> Result<Vec<Report>> {
         let due: Vec<Report> = {
             let queue = lock(&self.queue);
-            let log = Log::read(&self.path)?;
+            let log = self.log()?;
             log.next(&queue, repo, kind, self.clock.now(), |waiting| {
                 !log.is_done(waiting)
             })
@@ -1339,7 +1355,7 @@ impl Outbox {
                 }
                 Some(Still::Needed(mut found)) if found.head == report.head => {
                     if kind == Kind::Reminder {
-                        let asked = Log::read(&self.path)?.mailed_ids(&queue[at]);
+                        let asked = self.log()?.mailed_ids(&queue[at]);
                         found.to.remind_only(asked);
                     }
                     queue[at].remind = found.remind.clone();
@@ -1369,7 +1385,8 @@ impl Outbox {
                 return false;
             };
             if let Err(why) = &checked {
-                waiting.again_ms = self.now_ms();
+                // Each try calls Work IQ, and what fails it, as a sign-in that ended, can last.
+                waiting.again_ms = self.now_ms() + RETRY_MS - COLLECT_MS;
                 waiting.blocked = Some(clean_to(why, WHY_CHARS));
                 return false;
             }
@@ -1401,7 +1418,7 @@ impl Outbox {
         let now_ms = now.timestamp_millis();
         let _lock = FileLock::acquire(&self.path)?;
         let mut queue = lock(&self.queue);
-        let log = Log::read(&self.path)?;
+        let log = self.log()?;
         queue.retain(|waiting| !same_repo(&waiting.repo, repo) || !log.is_done(waiting));
         let found = |waiting: &Waiting| {
             (confirmed.iter()).find(|found| {
@@ -1528,6 +1545,25 @@ impl Outbox {
     pub(super) fn now_ms(&self) -> i64 {
         self.clock.now().timestamp_millis()
     }
+
+    /// Whether the delay of `reminder` is over for each of `numbers` of `repo`, counted from the
+    /// last message that asked for it.
+    pub(super) fn delay_is_over(
+        &self,
+        repo: &RepoRef,
+        mut numbers: impl Iterator<Item = u64>,
+        reminder: &Reminder,
+    ) -> Result<bool> {
+        let log = self.log()?;
+        let now_ms = self.now_ms();
+        Ok(numbers.all(|number| {
+            log.of(repo, number)
+                .filter(|(asked, _)| !asked.reminder && asked.may_be_posted())
+                .last()
+                .and_then(|(asked, _)| reminder.due_ms(asked.at_ms))
+                .is_some_and(|due| due <= now_ms)
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -1561,6 +1597,8 @@ mod tests {
         gone: Mutex<Vec<String>>,
         /// Why that check fails, once.
         unchecked: Mutex<Option<String>>,
+        /// How often that check was made.
+        checks: Mutex<usize>,
         answers: Mutex<VecDeque<Answer>>,
         /// Why nothing can be sent now.
         off: Mutex<Option<String>>,
@@ -1613,6 +1651,7 @@ mod tests {
         }
 
         async fn checked(&self, reports: &mut [Report]) -> Result<(), String> {
+            *lock(&self.checks) += 1;
             let mut gone = lock(&self.gone);
             for report in reports {
                 if let To::Mail(whom) = &mut report.to {
@@ -2345,7 +2384,7 @@ mod tests {
         assert!(stopped(1).contains("the directory didn't answer"));
 
         *lock(&mailer.gone) = vec!["ana".into()];
-        boss.wait(5);
+        boss.wait(60);
         assert_eq!(mails.send_due(&mailer).await.unwrap().len(), 1);
         let To::Mail(whom) = lock(&mailer.went)[0].clone() else {
             panic!("it went to a channel");
@@ -2358,6 +2397,73 @@ mod tests {
         assert!(mails.send_due(&mailer).await.unwrap().is_empty());
         assert!(stopped(2).contains("no one who can approve it"));
         assert_eq!(mailer.asked(), [[1]]);
+    }
+
+    /// #4783: while a mail's people can't be checked, as with a sign-in that ended overnight, it
+    /// is tried once an hour, not at every look, and goes at the next try once that works.
+    #[tokio::test]
+    async fn a_mail_whose_people_cant_be_checked_for_10_hours_goes_at_the_next_hourly_try() {
+        let boss = Boss::new();
+        let mails = Outbox::mails(boss.dir.path(), boss.clock.clone());
+        let mailer = Fake {
+            mails: true,
+            ..Fake::default()
+        };
+        let report = || mails.report(mail_report(1, "a", &["ana"])).unwrap();
+        report();
+        for _ in 0..10 * 12 {
+            boss.wait(5);
+            report();
+            *lock(&mailer.unchecked) = Some("sign in again".into());
+            assert!(mails.send_due(&mailer).await.unwrap().is_empty());
+        }
+        assert_eq!(*lock(&mailer.checks), 10);
+
+        *lock(&mailer.unchecked) = None;
+        boss.wait(5);
+        report();
+        assert_eq!(mails.send_due(&mailer).await.unwrap().len(), 1);
+        assert_eq!(mailer.asked(), [[1]]);
+    }
+
+    /// #4783: the release before reminders still reads the log, whatever the owner chose since:
+    /// it has only the kinds of lines that release knows. Don't remind holds from beside it.
+    #[tokio::test]
+    async fn the_log_has_only_lines_that_the_release_before_reminders_knows() {
+        /// The log's lines as that release tells them apart.
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum Known {
+            Sending {},
+            Ended {},
+            Over {},
+            LeftOut {},
+        }
+        let mut boss = Boss::new();
+        let teams = Fake::default();
+        for number in 1..=3 {
+            boss.reminds(number, "a", "1h");
+        }
+        boss.wait(5);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.outbox.dont_remind(&shop(), 1).unwrap();
+        boss.outbox.leave_out(&shop(), 2).unwrap();
+        boss.outbox.over(&shop(), 3, Over::Merged).unwrap();
+
+        let log = boss.log();
+        let known: Vec<Known> = (log.lines())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let expected = [
+            Known::Sending {},
+            Known::Ended {},
+            Known::LeftOut {},
+            Known::Over {},
+        ];
+        assert_eq!(known, expected, "{log}");
+        boss.restart();
+        boss.reminds(1, "a", "1h");
+        assert_eq!(boss.reminder(1), Some(ReminderState::Off));
     }
 
     /// #4783: a reminder goes to the channel its message went to or nowhere, whether the step
@@ -2450,6 +2556,34 @@ mod tests {
             assert_eq!(now.len(), sent, "10:0{minute}");
         }
         assert_eq!(mailer.asked(), [[1], [2], [1], [2]]);
+    }
+
+    /// #4783: a reminder that wasn't posted waits its full hour, also when another one is due
+    /// minutes before that.
+    #[tokio::test]
+    async fn a_reminder_that_failed_goes_with_no_other_before_its_hour_is_over() {
+        let boss = Boss::new();
+        let teams = Fake::default();
+        for (minute, number) in [(0, 1), (58, 2)] {
+            boss.at(10, 9, minute);
+            boss.reminds(number, "a", "1h");
+            boss.wait(5);
+            assert_eq!(boss.send(&teams).await, 1);
+            boss.reminds(number, "a", "1h");
+        }
+        // #1 was asked for at 9:05 and #2 at 10:03.
+        lock(&teams.answers).push_back(Answer::NotSent {
+            why: "busy".into(),
+            fix: "wait".into(),
+        });
+        boss.at(10, 10, 5);
+        assert_eq!(boss.send(&teams).await, 1);
+        boss.reminds(1, "a", "1h");
+        for (minute, sent) in [(2, 0), (3, 1), (4, 0), (5, 1)] {
+            boss.at(10, 11, minute);
+            assert_eq!(boss.send(&teams).await, sent, "11:0{minute}");
+        }
+        assert_eq!(teams.asked(), [[1], [2], [1], [2], [1]]);
     }
 
     #[tokio::test]

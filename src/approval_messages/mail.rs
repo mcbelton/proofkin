@@ -3,32 +3,40 @@
 //! log and so an outcome of its own.
 //!
 //! Only someone who can approve gets it, at the address the owner confirmed for them (see
-//! [`super::people`]), and at most [`MAX_PEOPLE`] for a pull request. Its author and its last
-//! pusher never do, whichever of their logins the owner confirmed, nor a team's members, whom no
-//! one confirmed. Just before it is sent, the directory must still have each address as the same
-//! member's ([`still_members`]). Who can approve and doesn't get it is kept with why, by name:
-//! no address is ever in a log.
+//! [`super::people`]), and at most [`MAX_PEOPLE`] for a pull request. Its author, its last
+//! pusher and who approved its head already never do, whichever of their logins the owner
+//! confirmed, nor a team's members, whom no one confirmed. Just before it is sent, the directory
+//! must still have each address as the same member's ([`still_members`]), which it is asked again
+//! about an hour after it said so ([`Checked`]). Who can approve and doesn't get it is kept with
+//! why, by name: no address is ever in a log.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::message::{MAX_PEOPLE, Rendered, listing};
+use super::outbox::RETRY_MS;
 use super::people::{self, People, Person};
-use crate::profile::Profile;
+use crate::profile::{Profile, WorkIqAccount};
 use crate::pulls::approval_need::{ApprovalNeeded, ApprovalPerson};
 use crate::repo_account::RepoRef;
+use crate::workiq::audit::Purpose;
 use crate::workiq::notice::{clean, clean_to, without_addresses};
-use crate::workiq::people::{Member, member};
+use crate::workiq::people::Members;
 
 /// How long looking up all of a mail's addresses may take.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+/// How long the directory's word for an address counts: past the next try of a mail whose people
+/// couldn't all be looked up, so that it goes on from there.
+const CHECKED_MS: i64 = RETRY_MS + 10 * 60_000;
 const MAX_SLUG_CHARS: usize = 120;
 
 const AUTHOR: &str = "opened the pull request";
 const PUSHER: &str = "pushed to it last";
+const APPROVED: &str = "approved it already";
 const UNKNOWN: &str = "you haven't confirmed who they are";
 const NOT_ASKED: &str = "the mail it reminds of didn't go to them";
 /// Why no one gets a mail whose pull request's last pusher the host doesn't name.
@@ -57,8 +65,8 @@ pub struct LeftOut {
 pub struct Whom {
     pub people: Vec<Recipient>,
     pub left_out: Vec<LeftOut>,
-    /// The directory entries of its pull request's author and last pusher, whatever login each
-    /// is confirmed by.
+    /// The directory entries of its pull request's author, its last pusher and who approved its
+    /// head already, whatever login each is confirmed by.
     never: Vec<String>,
     /// For a reminder, the directory entries of those the mail it reminds of went to.
     asked: Option<Vec<String>>,
@@ -96,6 +104,7 @@ impl Whom {
         // Its host and its step can each name another last pusher: neither gets a mail.
         own.extend((needed.other_pushers.iter()).map(|who| (who.as_str(), PUSHER)));
         own.extend(needed.own.iter().map(|who| (who.name.as_str(), PUSHER)));
+        own.extend((needed.approved_by.iter()).map(|who| (who.as_str(), APPROVED)));
         let entry = |login: &str| known.find(&repo.host, login)?.user_id.clone();
         let mut whom = Self {
             never: own.iter().filter_map(|(login, _)| entry(login)).collect(),
@@ -157,7 +166,8 @@ impl Whom {
     }
 
     /// Whether all of `others` can get one mail with this one's: no one gets one that also asks
-    /// for a pull request of their own, or reminds of one they weren't asked for.
+    /// for a pull request of their own or one they approved, or reminds of one they weren't asked
+    /// for.
     fn goes_with(&self, others: &[&Self]) -> bool {
         let clash = |one: &Self, other: &Self| {
             one.people.iter().any(|person| {
@@ -296,18 +306,74 @@ pub(super) fn subject(repo: &RepoRef, rendered: &Rendered) -> String {
     format!("{what}: {slug} PR {first}{more}")
 }
 
+/// The addresses that the directory lately had as a member's, kept in memory only.
+#[derive(Default)]
+pub(super) struct Checked(Mutex<CheckedFor>);
+
+#[derive(Default)]
+struct CheckedFor {
+    /// The Work IQ account whose organization's directory said so.
+    account: Option<WorkIqAccount>,
+    /// The directory's entry for each address, and when it said so.
+    members: HashMap<String, (String, i64)>,
+}
+
+impl Checked {
+    /// What `account`'s directory said that still counts at `now_ms`.
+    fn lately(&self, account: &WorkIqAccount, now_ms: i64) -> HashMap<String, String> {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.account.as_ref() != Some(account) {
+            *kept = CheckedFor {
+                account: Some(account.clone()),
+                ..CheckedFor::default()
+            };
+        }
+        // One from later than now was kept before the clock was set back.
+        (kept.members).retain(|_, (_, at_ms)| (0..CHECKED_MS).contains(&(now_ms - *at_ms)));
+        let members = kept.members.iter();
+        members
+            .map(|(address, (id, _))| (address.clone(), id.clone()))
+            .collect()
+    }
+
+    fn keep(&self, account: &WorkIqAccount, address: &str, id: &str, now_ms: i64) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.account.as_ref() == Some(account) {
+            let said = (id.to_owned(), now_ms);
+            kept.members.insert(address.to_owned(), said);
+        }
+    }
+}
+
 /// Takes those out of `whoms` whose address isn't the same member's any more, by the directory
-/// of the organization of `profile`'s Work IQ account now. Each is looked up once. An error says
-/// why that isn't known, and then no one may be mailed.
-pub(super) async fn still_members(profile: &Profile, whoms: Vec<&mut Whom>) -> Result<(), String> {
-    let mut known: HashMap<String, Option<Member>> = HashMap::new();
+/// of the organization of `profile`'s Work IQ account now. Each is looked up once, all through
+/// one connection, unless `checked` has them. An error says why that isn't known, and then no one
+/// may be mailed.
+pub(super) async fn still_members(
+    profile: &Profile,
+    checked: &Checked,
+    now_ms: i64,
+    whoms: Vec<&mut Whom>,
+) -> Result<(), String> {
+    let mut known: HashMap<String, Option<String>> = HashMap::new();
     let looking = async {
         let profile = profile.reload()?;
+        let (_, account) = profile.workiq_account()?;
+        let lately = checked.lately(&account, now_ms);
+        let mut members = Members::new(&profile, Purpose::PeopleCheck);
         for person in whoms.iter().flat_map(|whom| &whom.people) {
-            if !known.contains_key(&person.address) {
-                let found = member(&profile, &person.address).await?;
-                known.insert(person.address.clone(), found);
+            let address = &person.address;
+            if known.contains_key(address) {
+                continue;
             }
+            let id = match lately.get(address) {
+                Some(id) if *id == person.user_id => Some(id.clone()),
+                _ => members.find(address).await?.map(|member| member.id),
+            };
+            if let Some(id) = id.as_ref().filter(|id| lately.get(address) != Some(*id)) {
+                checked.keep(&account, address, id, now_ms);
+            }
+            known.insert(address.clone(), id);
         }
         anyhow::Ok(())
     };
@@ -325,7 +391,7 @@ pub(super) async fn still_members(profile: &Profile, whoms: Vec<&mut Whom>) -> R
             .into_iter()
             .partition(|person| {
                 let found = known.get(&person.address).and_then(Option::as_ref);
-                found.is_some_and(|member| member.id == person.user_id)
+                found.is_some_and(|id| *id == person.user_id)
             });
         whom.people = stay;
         let gone: Vec<Recipient> = gone;
@@ -363,7 +429,9 @@ mod tests {
 
     use super::super::message::{render, sample};
     use super::*;
-    use crate::pulls::approval_need::{ApprovalFacts, ApprovalNeed};
+    use crate::profile::WorkIqConnection;
+    use crate::pulls::approval_need::{ApprovalFacts, ApprovalNeed, need};
+    use crate::pulls::approvals::{Approvals, LatestReview, Policy, PullReviews};
 
     fn repo() -> RepoRef {
         RepoRef {
@@ -630,6 +698,81 @@ mod tests {
         assert_eq!(Whom::together(&[&to_alice, &to_bob, &to_alice]), [0, 2]);
         assert_eq!(Whom::together(&[&to_both, &to_alice]), [0]);
         assert_eq!(Whom::together(&[&to_both, &to_both]), [0, 1]);
+    }
+
+    /// #4783: with two approvals needed, someone who approved one pull request and can still
+    /// approve another gets a mail that asks for the other alone, also by another login of theirs.
+    #[test]
+    fn who_approved_one_pull_request_gets_no_mail_that_also_asks_for_it() {
+        let known = people(&[
+            known("ana", "ana", "tenant"),
+            known("ana-too", "ana", "tenant"),
+            known("ben", "ben", "tenant"),
+        ]);
+        let policy = Policy {
+            required: 2,
+            ..Policy::default()
+        };
+        let of = |approved_by: &[&str]| {
+            let reviews = PullReviews {
+                reviews: (approved_by.iter())
+                    .map(|login| LatestReview {
+                        login: (*login).into(),
+                        state: "APPROVED".into(),
+                        commit: Some("head".into()),
+                    })
+                    .collect(),
+                ..PullReviews::default()
+            };
+            let approvals = Approvals {
+                approved: approved_by.iter().map(|login| (*login).into()).collect(),
+                ..Approvals::default()
+            };
+            let need = need(&policy, &reviews, &approvals, "head", Some("dev")).unwrap();
+            let facts = ApprovalFacts {
+                owners: vec![asked("ana"), asked("ana-too"), asked("ben")],
+                ..ApprovalFacts::default()
+            };
+            among(&known, &need.needed(&facts, ApprovalNeeded::default()))
+        };
+        let (first, second) = (of(&[]), of(&["ana"]));
+        assert_eq!(first.names(), ["ana's name", "ben's name"]);
+        assert_eq!(second.names(), ["ben's name"]);
+        assert_eq!(left(&second), [("ana-too's name", APPROVED)]);
+        assert_eq!(Whom::together(&[&first, &second]), [0]);
+        assert_eq!(Whom::together(&[&second, &first]), [0]);
+        assert_eq!(Whom::together(&[&second, &second]), [0, 1]);
+    }
+
+    /// #4783: the directory's word for an address counts for about an hour, for the account that
+    /// asked alone, and not once the clock is set back.
+    #[test]
+    fn what_the_directory_said_counts_for_about_an_hour_and_for_its_account_alone() {
+        let account = |tenant: &str| WorkIqAccount {
+            connection: WorkIqConnection::Cli {
+                account: None,
+                program: None,
+            },
+            upn: "alice@contoso.example".into(),
+            display_name: "Alice".into(),
+            tenant_id: tenant.into(),
+            added: 0,
+        };
+        let (ours, theirs) = (account("tenant"), account("fabrikam"));
+        let (checked, start) = (Checked::default(), 1_000_000);
+        let kept = |account: &WorkIqAccount, now_ms: i64| checked.lately(account, now_ms).len();
+        let ask = || {
+            kept(&ours, start);
+            checked.keep(&ours, "ana@contoso.example", "ana", start);
+        };
+        ask();
+        assert_eq!(kept(&ours, start + RETRY_MS + 60_000), 1);
+        assert_eq!(kept(&ours, start + CHECKED_MS), 0);
+        ask();
+        assert_eq!(kept(&ours, start - 1), 0);
+        ask();
+        assert_eq!(kept(&theirs, start), 0);
+        assert_eq!(kept(&ours, start), 0);
     }
 
     /// #4783: a subject is the repository and numbers alone: no title is in it, so neither its

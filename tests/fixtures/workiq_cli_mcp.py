@@ -387,6 +387,8 @@ DIRECTORY = [
     directory_entry(1, "Ana Silva", "ana@contoso.example", "Member"),
     directory_entry(2, "Ben Okafor", "ben@contoso.example", "Member"),
     directory_entry(3, "Gil Park", "gil@fabrikam.example", "Guest"),
+    *(directory_entry(n, "Member %d" % n, "member%d@contoso.example" % n, "Member")
+      for n in range(4, 16)),
 ]
 
 

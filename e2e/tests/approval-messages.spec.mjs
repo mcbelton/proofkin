@@ -554,6 +554,42 @@ for (const size of APPROVAL_SIZES) {
       });
     });
 
+    test("mail is turned on for a repository that posts in Teams only once its recipients are agreed to, with the keyboard alone", async ({ signedIn: page }, testInfo) => {
+      await heldToTheCheck(testInfo, async (found) => {
+        const fake = await routeApprovalMessages(page, [repository(WEB, ON)]);
+        await editWithKeys(page);
+        const state = approvalRow(page, WEB).locator(".approval-state");
+        const mail = page.locator("#approval-messages-mail");
+        const save = page.locator("#approval-messages-save");
+        await expect(mail).not.toBeChecked();
+        await tabTo(page, mail, { max: 8 });
+        await page.keyboard.press("Space");
+        await expect(mail).toBeChecked();
+
+        await tabTo(page, save, { max: 12 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-h")).toHaveText(`Mail the code owners of ${WEB} too?`);
+        await expect(page.locator("#confirm-body")).toContainText(`Pull requests in ${WEB} will send mail as Ada Example`);
+        await expect(page.locator("#confirm-body")).toContainText("It goes only to those who can approve them and whose address you confirmed: at most 5 for each pull request");
+        await expect(page.locator("#confirm-cancel")).toBeFocused();
+        await holdToTheCheck(page, testInfo, found, "Mail the code owners too?", { root: "#confirm-dialog" });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-dialog")).toBeHidden();
+        expect(fake.saved).toEqual([]);
+        await expect(state).toContainText("On, in Payments/Releases");
+        await expect(state).not.toContainText("by mail");
+
+        await tabTo(page, save, { max: 20 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator("#confirm-cancel")).toBeFocused();
+        await tabTo(page, page.locator("#confirm-ok"), { max: 3 });
+        await page.keyboard.press("Enter");
+        await expect(page.locator(DIALOG)).toBeHidden();
+        expect(fake.saved).toEqual([{ repo: WEB, mail: true }]);
+        await expect(state).toContainText("On, in Payments/Releases and by mail");
+      });
+    });
+
     test("a reminder is turned on with its hours, and a wrong or refused value is said at its field, with the keyboard alone", async ({ signedIn: page }, testInfo) => {
       await heldToTheCheck(testInfo, async (found) => {
         const layout = { root: DIALOG, measure: inboxRepoLayout };

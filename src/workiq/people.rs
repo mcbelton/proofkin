@@ -144,29 +144,56 @@ fn member_of(row: &Value, address: &str) -> Option<Member> {
 }
 
 /// The one member of the organization of `profile`'s account with `address`; `None` when it has
-/// none, as for a guest. It counts as a search for people, and the audit doesn't say for whom.
+/// none, as for a guest. It counts as a search for people.
 pub(crate) async fn member(profile: &Profile, address: &str) -> Result<Option<Member>> {
-    let audit = Audit::for_profile(profile);
-    let call = CallContext::local(Purpose::PeopleSearch);
-    let pending = audit.begin(&call, "fetch", &json!({ "query": "" }))?;
-    let found = tokio::time::timeout(MEMBER_WAIT, async {
-        let client = super::connect(profile)?;
-        client.offered_tool("fetch").await?;
-        entries(&client, &member_path(address)).await
-    })
-    .await
-    .context("Work IQ took too long to answer")
-    .and_then(|rows| rows);
-    pending.finish_private(found.is_ok());
-    let mut members: Vec<Member> = found?
-        .iter()
-        .filter_map(|row| member_of(row, address))
-        .collect();
-    ensure!(
-        members.len() < 2,
-        "the directory has several people with that address"
-    );
-    Ok(members.pop())
+    let mut members = Members::new(profile, Purpose::PeopleSearch);
+    members.find(address).await
+}
+
+/// Looks up members of the organization of `profile`'s account, all through one connection.
+pub(crate) struct Members<'a> {
+    profile: &'a Profile,
+    /// What the look-ups are for, and so which daily budget counts them.
+    purpose: Purpose,
+    client: Option<Client>,
+}
+
+impl<'a> Members<'a> {
+    pub(crate) fn new(profile: &'a Profile, purpose: Purpose) -> Self {
+        Self {
+            profile,
+            purpose,
+            client: None,
+        }
+    }
+
+    /// The one member with `address`, as [`member`] has them. The audit doesn't say for whom.
+    pub(crate) async fn find(&mut self, address: &str) -> Result<Option<Member>> {
+        let audit = Audit::for_profile(self.profile);
+        let call = CallContext::local(self.purpose.clone());
+        let pending = audit.begin(&call, "fetch", &json!({ "query": "" }))?;
+        let found = tokio::time::timeout(MEMBER_WAIT, async {
+            let client = match &mut self.client {
+                Some(client) => client,
+                none => none.insert(super::connect(self.profile)?),
+            };
+            client.offered_tool("fetch").await?;
+            entries(client, &member_path(address)).await
+        })
+        .await
+        .context("Work IQ took too long to answer")
+        .and_then(|rows| rows);
+        pending.finish_private(found.is_ok());
+        let mut members: Vec<Member> = found?
+            .iter()
+            .filter_map(|row| member_of(row, address))
+            .collect();
+        ensure!(
+            members.len() < 2,
+            "the directory has several people with that address"
+        );
+        Ok(members.pop())
+    }
 }
 
 /// The people whose name or mail starts with `query`, through the connection in `kept`; `None`
