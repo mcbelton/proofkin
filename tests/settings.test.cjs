@@ -672,7 +672,7 @@ async function sectionsCases() {
   const bring = $("#plan-bring-tools");
   assert.equal(bring.getAttribute("role"), "switch");
   assert.equal(bring.getAttribute("aria-checked"), "true");
-  assert.match(document.getElementById(bring.getAttribute("aria-describedby")).textContent, /^On by default\. .*PowerShell 7 or Node\.js/);
+  assert.match(document.getElementById(bring.getAttribute("aria-describedby")).textContent, /^On by default\. .*PowerShell 7, Node\.js or a Python/);
   for (const enabled of [false, true]) {
     assert.deepEqual(await writes(() => fire(bring, "click")),
       [{ method: "PUT", path: "/api/plans/bring-tools", body: { enabled } }]);
