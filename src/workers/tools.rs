@@ -284,10 +284,10 @@ mod tests {
     }
 
     /// Issue #4894: the worker's check finds that the machine's own Python doesn't start in the
-    /// sandbox once the start has brought what was missing, or while it waits for something else.
+    /// sandbox, or hangs there, once the start has brought what was missing, or while it waits for something else.
     #[tokio::test]
     async fn a_python_that_wont_start_in_the_sandbox_is_replaced_while_the_worker_runs() {
-        for waits_for_another in [false, true] {
+        for (waits_for_another, hangs) in [(false, false), (true, false), (false, true)] {
             let fixture = Fixture::python(true).await;
             let fake = &fixture.fake;
             fake.install("Program Files/Python313", "python.exe", "Python 3.13.1");
@@ -313,7 +313,11 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 assert!(told.try_recv().is_err(), "the machine's own serves");
                 let own = PYTHON.search(&fake.search(true)).unwrap();
-                PYTHON.note_start(&own, false);
+                let asked = PYTHON.asked(&own);
+                match hangs {
+                    true => PYTHON.note_hung(&asked),
+                    false => PYTHON.note_start(&asked, false),
+                }
                 [told.recv().await.unwrap(), told.recv().await.unwrap()]
             };
             let told = tokio::select! {
@@ -323,6 +327,7 @@ mod tests {
             let expected = [None, Some(6)].map(|size| on_its_way(&PYTHON, size));
             assert_eq!(told, expected);
             assert_eq!(fixture.server.asked(), 1);
+            assert!(PYTHON.search(&fake.search(true)).unwrap().brought);
             drop(in_use);
         }
     }

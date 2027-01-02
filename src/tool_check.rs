@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use crate::llm::copilot::UPDATE_CLI;
 use crate::llm::copilot::step_shell::{Answer, NoSandbox, RUN_LIMIT, StepShell};
 use crate::llm::policy::tools::{
-    FoundTool, NeededFor, PYTHON, RUST, Search, TOOLS, Tool, Version, version_in,
+    Asked, FoundTool, NeededFor, PYTHON, RUST, Search, TOOLS, Tool, Version, version_in,
 };
 use crate::protocol::ToolReport;
 use crate::work_drive::MissingDrive;
@@ -266,8 +266,8 @@ struct Checked {
     reports: Vec<ToolReport>,
     /// Why no shell started, if none did: each tool is MISS then.
     no_shell: Option<anyhow::Error>,
-    /// The Python the shell was granted, and how that one did.
-    python: Option<(FoundTool, Seen)>,
+    /// The Python the shell was granted, as it was when asked, and how that one did.
+    python: Option<(Asked, Seen)>,
 }
 
 /// Checks the tools in the sandbox of a step's shell. With why no shell started, if none did.
@@ -292,7 +292,7 @@ async fn settled<F: Future<Output = Checked>, N: Future<Output = Option<FoundToo
     loop {
         let checked = check().await;
         let again = match checked.python {
-            Some((found, seen)) => note_python(found, seen, &mut hung, &next).await,
+            Some((asked, seen)) => note_python(asked, seen, &mut hung, &next).await,
             None => false,
         };
         if !again {
@@ -301,34 +301,35 @@ async fn settled<F: Future<Output = Checked>, N: Future<Output = Option<FoundToo
     }
 }
 
-/// Keeps how the Python `found` did in the sandbox: one of the machine that didn't start is no
+/// Keeps how the Python `asked` did in the sandbox: one of the machine that didn't start is no
 /// longer used ([`Tool::note_start`]), and one that hung in this check and the last, as `hung`
-/// says, comes after the others for a while ([`Tool::note_hung`]). Returns whether there is one to
-/// check then.
+/// says, comes after the others for a while ([`Tool::note_hung`]). Of one whose program was
+/// replaced meanwhile, nothing is kept. Returns whether there is one to check then.
 async fn note_python<N: Future<Output = Option<FoundTool>>>(
-    found: FoundTool,
+    asked: Asked,
     seen: Seen,
     hung: &mut Option<FoundTool>,
     next: impl Fn() -> N,
 ) -> bool {
     match seen {
         Seen::Unknown => false,
+        _ if PYTHON.replaced(&asked) => true,
         Seen::Started => {
-            PYTHON.note_start(&found, true);
+            PYTHON.note_start(&asked, true);
             false
         }
         Seen::NotStarted => {
-            PYTHON.note_start(&found, false);
-            !found.brought && next().await.is_some()
+            PYTHON.note_start(&asked, false);
+            !asked.found.brought && next().await.is_some()
         }
-        Seen::Hung if hung.as_ref() != Some(&found) => {
-            *hung = Some(found);
+        Seen::Hung if hung.as_ref() != Some(&asked.found) => {
+            *hung = Some(asked.found);
             true
         }
         Seen::Hung => {
-            PYTHON.note_hung(&found);
+            PYTHON.note_hung(&asked);
             let next = next().await;
-            next.is_some_and(|next| next != found && !PYTHON.hung(&next))
+            next.is_some_and(|next| next != asked.found && !PYTHON.hung(&next))
         }
     }
 }
@@ -383,6 +384,8 @@ async fn check_in<F: Future<Output = Answer>>(
         };
     };
     let own = outside.get(PYTHON.name).copied().unwrap_or_default();
+    // Before it runs: an installer may replace it meanwhile.
+    let as_asked = python.as_ref().map(|found| PYTHON.asked(found));
     let asked = ask_python(python.as_ref(), own.found, &run);
     let (mut reports, (judged, seen)) = futures_util::future::join(others, asked).await;
     let seen = match seen {
@@ -393,12 +396,26 @@ async fn check_in<F: Future<Output = Answer>>(
     Checked {
         reports,
         no_shell: None,
-        python: python.map(|found| (found, seen)),
+        python: as_asked.map(|asked| (asked, seen)),
     }
 }
 
+/// What a Python is asked that has to be the very one a shell was granted: its version, as
+/// [`PYTHON`]'s command asks it, then the folder of its installation, which a virtual environment's
+/// launcher says too. Two of one version are told apart by that.
+const WHICH_PYTHON: &str = "-c \"import os, sys; print('Python', sys.version); \
+                            print(ascii(os.path.normcase(os.path.abspath(sys.base_prefix))))\"";
+
+/// The line on its installation in what a Python `said` to [`WHICH_PYTHON`].
+fn installation(said: &str) -> Option<&str> {
+    let mut lines = said.lines().map(str::trim);
+    lines.find(|line| line.starts_with(PYTHON.before_version))?;
+    lines.next()
+}
+
 /// Asks the very `python` a shell was granted for its version with `run`, and `python` and
-/// `python3` too: a model's commands name those. With how that one itself did. Where the shell was
+/// `python3` too, which have to be of the same installation: a model's commands name those. With
+/// how that one itself did. Where the shell was
 /// granted none, one that answers all the same, as in a user's folders, isn't what it gets: it is
 /// never OK. `on_machine`: whether one that will do was found outside the sandbox.
 async fn ask_python<F: Future<Output = Answer>>(
@@ -407,16 +424,15 @@ async fn ask_python<F: Future<Output = Answer>>(
     run: &impl Fn(String) -> F,
 ) -> (Result<String, Why>, Seen) {
     const NAMES: [&str; 2] = ["python", "python3"];
-    let command = PYTHON.version_command;
     let Some(python) = python else {
+        let command = PYTHON.version_command;
         let judged = judge(&PYTHON, &run(command.to_owned()).await, on_machine);
         return (judged.and(Err(Why::NotFound)), Seen::Unknown);
     };
-    let args = command.strip_prefix(NAMES[0]).unwrap_or_default();
     let program = quoted(&python.folder.join("python.exe"));
-    let named = NAMES.map(|name| run(format!("{name}{args}")));
+    let named = NAMES.map(|name| run(format!("{name} {WHICH_PYTHON}")));
     let (own, named) = futures_util::future::join(
-        run(format!("& {program}{args}")),
+        run(format!("& {program} {WHICH_PYTHON}")),
         futures_util::future::join_all(named),
     )
     .await;
@@ -432,8 +448,9 @@ async fn ask_python<F: Future<Output = Answer>>(
         }
     };
     let wrong = NAMES.into_iter().zip(&named).find_map(|(name, answer)| {
+        let same = || installation(&answer.said) == installation(&own.said);
         match judge(&PYTHON, answer, on_machine) {
-            Ok(theirs) if theirs == version => None,
+            Ok(theirs) if theirs == version && same() => None,
             Err(why) if why.no_answer() => Some(why),
             _ => Some(Why::NotBy(name)),
         }
@@ -442,11 +459,12 @@ async fn ask_python<F: Future<Output = Answer>>(
 }
 
 /// `program` as PowerShell takes it literally: in its quotes, of which it knows these. With an
-/// apostrophe, as in `O'Brien`, in double ones if they change nothing in it: the shell check
-/// doesn't know a doubled quote.
+/// apostrophe, as in `O'Brien` or `O’Brien`, in double ones if they change nothing in it, which
+/// the shell check reads too; else the apostrophes are doubled.
 fn quoted(program: &Path) -> String {
+    const APOSTROPHES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
     let program = program.to_string_lossy();
-    if program.contains('\'')
+    if program.contains(APOSTROPHES)
         && !program.contains(['$', '`', '"', '\u{201c}', '\u{201d}', '\u{201e}'])
     {
         return format!("\"{program}\"");
@@ -454,7 +472,7 @@ fn quoted(program: &Path) -> String {
     let mut text = String::from("'");
     for c in program.chars() {
         text.push(c);
-        if "'\u{2018}\u{2019}\u{201a}\u{201b}".contains(c) {
+        if APOSTROPHES.contains(&c) {
             text.push(c);
         }
     }
@@ -916,7 +934,7 @@ mod tests {
         assert_eq!(find().folder, own, "it is the only one");
 
         // Once is no reason, as on a busy machine.
-        PYTHON.note_start(&found, true);
+        PYTHON.note_start(&PYTHON.asked(&found), true);
         let copy = machine.bring(&PYTHON);
         let times = Cell::new(0);
         let once = |_: &str, _: Option<&FoundTool>| {
@@ -935,6 +953,38 @@ mod tests {
         assert!(PYTHON.starts(&found), "it isn't rejected for good");
     }
 
+    /// Issue #4894: as by an installer. What the old program did says nothing of the new one.
+    #[tokio::test]
+    async fn a_python_replaced_while_a_check_asks_it_is_judged_by_another_check() {
+        let machine = FakeMachine::new();
+        let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let found = PYTHON.search(&machine.search(true)).unwrap();
+        for (minutes, before, after) in [
+            (1, denied(), said("Python 3.13.1", 0)),
+            (2, said("Python 3.13.1", 0), denied()),
+        ] {
+            let asked = Cell::new(0);
+            let answers = |_: &str, _: Option<&FoundTool>| {
+                asked.set(asked.get() + 1);
+                if asked.get() > 3 {
+                    return after.clone();
+                }
+                let program = std::fs::File::options()
+                    .write(true)
+                    .open(own.join("python.exe"))
+                    .unwrap();
+                let at = std::time::Duration::from_secs(minutes * 60);
+                program
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH + at)
+                    .unwrap();
+                before.clone()
+            };
+            let (line, checks) = python_line(&machine, Some(&found), answers).await;
+            assert_eq!((line.ok, checks), (after.code == Some(0), 2), "{line:?}");
+            assert_eq!(PYTHON.starts(&found), line.ok);
+        }
+    }
+
     /// Where nothing answers, the shell is why, and no Python is judged by that.
     #[tokio::test]
     async fn a_python_isnt_blamed_when_no_tool_in_its_shell_answers() {
@@ -947,18 +997,25 @@ mod tests {
         assert_eq!(checked.python.unwrap().1, Seen::Unknown);
     }
 
-    /// Issue #4894: a model's command may name either.
+    /// Issue #4894: a model's command may name either, and two installations may have one version.
     #[tokio::test]
     async fn python_is_ok_only_when_python3_runs_it_too() {
         let machine = FakeMachine::new();
         machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
         let found = PYTHON.search(&machine.search(true)).unwrap();
         let store = "python3: The term 'python3' is not recognized as a name of a cmdlet";
-        for other in [said(store, 1), said("Python 3.12.1", 0)] {
+        let own = said("Python 3.13.1\r\n'c:\\\\python313'\r\n", 0);
+        let (line, _) = python_line(&machine, None, |_, _| own.clone()).await;
+        assert!(line.ok, "{line:?}");
+        for other in [
+            said(store, 1),
+            said("Python 3.12.1\r\n'c:\\\\python313'\r\n", 0),
+            said("Python 3.13.1\r\n'c:\\\\another'\r\n", 0),
+        ] {
             let answers =
                 |command: &str, _: Option<&FoundTool>| match command.starts_with("python3") {
                     true => other.clone(),
-                    false => said("Python 3.13.1", 0),
+                    false => own.clone(),
                 };
             let (line, checks) = python_line(&machine, None, answers).await;
             assert!(!line.ok && checks == 1, "{line:?}");
@@ -973,14 +1030,24 @@ mod tests {
     #[test]
     fn the_shell_check_lets_the_very_python_say_its_version_whatever_its_folder_is_named() {
         let machine = FakeMachine::new();
-        let at = "Program Files/Python313 Zoë O'Brien";
-        let program = machine.install(at, "python.exe", "").join("python.exe");
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = crate::llm::policy::Workspace::new(dir.path()).unwrap();
-        let workspace = workspace.with_program(Some(&program));
-        let args = PYTHON.version_command.strip_prefix("python").unwrap();
-        let command = format!("& {}{args}", quoted(&program));
-        assert_eq!(workspace.check_command(&command), None);
+        for name in [
+            "Zoë O'Brien",
+            "Zoë O’Brien",
+            "$5",
+            "$5 O'Brien",
+            "$5 O’Brien",
+        ] {
+            let at = format!("Program Files/Python313 {name}");
+            let program = machine.install(&at, "python.exe", "").join("python.exe");
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = crate::llm::policy::Workspace::new(dir.path()).unwrap();
+            let workspace = workspace.with_program(Some(&program));
+            let command = format!("& {} {WHICH_PYTHON}", quoted(&program));
+            assert_eq!(workspace.check_command(&command), None, "{command}");
+            let beside = quoted(&program.with_file_name("pythonw.exe"));
+            let refused = workspace.check_command(&format!("& {beside} {WHICH_PYTHON}"));
+            assert!(refused.is_some(), "{beside}");
+        }
     }
 
     /// Issue #4894: as one in a user's folders that the sandbox happens to start.

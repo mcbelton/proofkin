@@ -335,6 +335,17 @@ pub(super) async fn shell_env(
     rust: &RustToolchain,
     path: Option<OsString>,
 ) -> Result<Vec<(String, OsString)>> {
+    let granted = rust.readable_with(&denied_paths(home_secret_paths(), rust), tools);
+    shell_env_granted(tools, rust, path, &granted).await
+}
+
+/// [`shell_env`] for a shell whose sandbox may read and run `granted`.
+pub(super) async fn shell_env_granted(
+    tools: &BuildTools,
+    rust: &RustToolchain,
+    path: Option<OsString>,
+    granted: &[PathBuf],
+) -> Result<Vec<(String, OsString)>> {
     let mut env = tools.developer_env();
     let developer = env.iter().position(|(name, _)| name == "PATH");
     let path = developer.map(|at| env[at].1.clone()).or(path);
@@ -361,8 +372,7 @@ pub(super) async fn shell_env(
             env.push(("RUSTUP_HOME".to_owned(), rustup.into_os_string()));
         }
     }
-    let granted = rust.readable_with(&denied, tools);
-    let first = tools.first_on_path(&granted);
+    let first = tools.first_on_path(granted);
     for folder in first.iter().rev() {
         let rest = updated.as_deref().or(path.as_deref());
         updated = Some(
@@ -376,7 +386,7 @@ pub(super) async fn shell_env(
             None => env.push(("PATH".to_owned(), real)),
         }
     }
-    if tools.granted_python(&granted).is_some() {
+    if tools.granted_python(granted).is_some() {
         env.push((PYTHON_HOME.to_owned(), OsString::new()));
     }
     Ok(env)

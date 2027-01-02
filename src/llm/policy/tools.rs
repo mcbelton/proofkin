@@ -391,11 +391,12 @@ const HANG_COUNTS: Duration = Duration::from_secs(60 * 60);
 /// last changed: of another one in its place they say nothing. One line for each program.
 static STARTS: Mutex<Vec<(Changed, Start)>> = Mutex::new(Vec::new());
 
-/// Counts the machine's own programs that [`Tool::note_start`] found not to start.
+/// Counts the machine's own programs that [`Tool::note_start`] found not to start, and
+/// [`Tool::note_hung`] to hang.
 static OWN_NOT_STARTED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
 
-/// Changes each time one of the machine's own programs turns out not to start in the sandbox, so
-/// that Proofkin's copy has to take its place.
+/// Changes each time one of the machine's own programs turns out not to start in the sandbox, or
+/// to hang there, so that Proofkin's copy has to take its place.
 pub(crate) fn own_not_started() -> watch::Receiver<u64> {
     OWN_NOT_STARTED.subscribe()
 }
@@ -406,6 +407,14 @@ type Changed = (PathBuf, Option<SystemTime>);
 fn with_change(program: PathBuf) -> Changed {
     let changed = std::fs::metadata(&program).and_then(|meta| meta.modified());
     (program, changed.ok())
+}
+
+/// A tool that a check asks, with its program as it was before: what the check sees is of that
+/// one.
+#[derive(Debug, Clone)]
+pub(crate) struct Asked {
+    pub(crate) found: FoundTool,
+    program: Option<Changed>,
 }
 
 /// The folder in [`python3_for`]'s that has the `python3`, which goes on `PATH`.
@@ -432,7 +441,8 @@ pub(super) fn python3_for(
     failed.map_or(Ok(None), Err)
 }
 
-/// Whether `one` and `other` are one file, or two with the same in them.
+/// Whether `one` and `other` are one file, or two in one folder with the same in them: a Python
+/// runs with what is beside it, so a copy elsewhere is another.
 fn same_program(one: &Path, other: &Path) -> bool {
     let real = |program: &Path| std::fs::canonicalize(program).ok();
     let size = |program: &Path| std::fs::metadata(program).ok().map(|meta| meta.len());
@@ -441,7 +451,7 @@ fn same_program(one: &Path, other: &Path) -> bool {
     };
     let same =
         || std::fs::read(&one).is_ok_and(|one| std::fs::read(&other).is_ok_and(|o| o == one));
-    one == other || (size(&one) == size(&other) && same())
+    one == other || (one.parent() == other.parent() && size(&one) == size(&other) && same())
 }
 
 /// A file for a folder of [`python3_for`]: whether it goes in [`PYTHON3_ON_PATH`] or beside that,
@@ -449,7 +459,8 @@ fn same_program(one: &Path, other: &Path) -> bool {
 type Python3File = (bool, &'static str, Vec<u8>);
 
 /// [`python3_for`]'s folder in `tools`, made if it isn't there. Its name goes by what its files
-/// hold, so that one that a running shell uses never changes.
+/// hold, so that one that a running shell uses never changes. Not one with a credential store
+/// ([`has_credentials`]), which the sandbox would read too.
 fn python3_in(python: &FoundTool, tools: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(tools)?;
     let files = match venv_launcher(python) {
@@ -476,6 +487,10 @@ fn python3_in(python: &FoundTool, tools: &Path) -> std::io::Result<PathBuf> {
     };
     let folder = real_folder(real_folder(tools.join("python3"))?.join(key))?;
     let on_path = real_folder(folder.join(PYTHON3_ON_PATH))?;
+    if has_credentials(&folder) || has_credentials(&on_path) {
+        let text = format!("{} has a credential store", folder.display());
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, text));
+    }
     for (is_on_path, name, holds) in files {
         let within = if is_on_path { &on_path } else { &folder };
         put_file(within, name, &holds)?;
@@ -818,30 +833,53 @@ impl Tool {
         matches!(self.start_of(found), Some(Start::Hung(_)))
     }
 
-    /// Keeps whether a check in the sandbox found that `found` `starts` there.
-    pub(crate) fn note_start(&self, found: &FoundTool, starts: bool) {
+    /// Whether the machine's own `found` hung in the last check in the sandbox, and no copy of
+    /// Proofkin's is there to come before it.
+    pub(crate) fn needs_copy(&self, found: &FoundTool, search: &Search) -> bool {
+        !found.brought && self.hung(found) && self.brought_copy(search).is_none()
+    }
+
+    /// `found`, for a check to ask now.
+    pub(crate) fn asked(&self, found: &FoundTool) -> Asked {
+        Asked {
+            found: found.clone(),
+            program: self.program_of(found).map(with_change),
+        }
+    }
+
+    /// Whether the program of `asked` changed since, or another took its place.
+    pub(crate) fn replaced(&self, asked: &Asked) -> bool {
+        self.asked(&asked.found).program != asked.program
+    }
+
+    /// Keeps whether a check in the sandbox found that `asked` `starts` there.
+    pub(crate) fn note_start(&self, asked: &Asked, starts: bool) {
         let start = if starts {
             Start::Started
         } else {
             Start::NotStarted
         };
-        if self.note(found, start) && !starts && !found.brought {
+        if self.note(asked, start) && !starts && !asked.found.brought {
             OWN_NOT_STARTED.send_modify(|count| *count += 1);
         }
     }
 
-    /// Keeps that `found` gave no answer in the sandbox where other tools did: others come before
+    /// Keeps that `asked` gave no answer in the sandbox where other tools did: others come before
     /// it for [`HANG_COUNTS`].
-    pub(crate) fn note_hung(&self, found: &FoundTool) {
-        self.note(found, Start::Hung(Instant::now()));
+    pub(crate) fn note_hung(&self, asked: &Asked) {
+        let hung_before = self.hung(&asked.found);
+        self.note(asked, Start::Hung(Instant::now()));
+        if !hung_before && !asked.found.brought {
+            OWN_NOT_STARTED.send_modify(|count| *count += 1);
+        }
     }
 
-    /// Keeps `start` for `found` as it is now. Returns whether that is new.
-    fn note(&self, found: &FoundTool, start: Start) -> bool {
-        let Some(program) = self.program_of(found) else {
+    /// Keeps `start` for `asked`, as its program was then. Returns whether that is new.
+    fn note(&self, asked: &Asked, start: Start) -> bool {
+        let Some(program) = asked.program.clone() else {
             return false;
         };
-        let line = (with_change(program), start);
+        let line = (program, start);
         let mut starts = STARTS.lock().unwrap();
         let known = starts.contains(&line);
         starts.retain(|((path, _), _)| *path != line.0.0);
@@ -893,7 +931,8 @@ impl Tool {
 }
 
 /// The copy of `brought` in `version` that Proofkin brought to `tools`: never a link in its place,
-/// or in its program's, which could have the sandbox read and run another folder.
+/// or in its program's, which could have the sandbox read and run another folder, nor one with a
+/// credential store at its top ([`has_credentials`]).
 fn brought_version(brought: &Brought, version: &str, tools: &Path) -> Option<FoundTool> {
     if !version.starts_with(|first: char| first.is_ascii_digit())
         || !brought_tools::is_there(brought.name, version, tools)
@@ -902,7 +941,7 @@ fn brought_version(brought: &Brought, version: &str, tools: &Path) -> Option<Fou
     }
     let folder = tools.join(brought.name).join(version);
     let program = std::fs::symlink_metadata(folder.join(brought.program));
-    if !program.is_ok_and(|program| program.is_file()) {
+    if !program.is_ok_and(|program| program.is_file()) || has_credentials(&folder) {
         return None;
     }
     let folder = without_verbatim(std::fs::canonicalize(&folder).ok()?);
@@ -1453,7 +1492,7 @@ pub(crate) mod tests {
         let newer = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
         let found = PYTHON.search(&machine.search(true)).unwrap();
         assert_eq!(found.folder, newer);
-        PYTHON.note_start(&found, false);
+        PYTHON.note_start(&PYTHON.asked(&found), false);
         assert_eq!(machine.found(&PYTHON), Some((older, [3, 11, 9], false)));
 
         let program = std::fs::File::options();
@@ -1479,13 +1518,15 @@ pub(crate) mod tests {
         for minutes in [1, 2, 1] {
             change(minutes);
             assert!(PYTHON.starts(&found), "nothing is known of it");
-            assert!(PYTHON.note(&found, Start::NotStarted));
-            assert!(!PYTHON.note(&found, Start::NotStarted), "said once");
+            let asked = PYTHON.asked(&found);
+            assert!(PYTHON.note(&asked, Start::NotStarted));
+            assert!(!PYTHON.note(&asked, Start::NotStarted), "said once");
         }
-        assert!(PYTHON.note(&found, Start::Started));
+        let asked = PYTHON.asked(&found);
+        assert!(PYTHON.note(&asked, Start::Started));
         let mut told = own_not_started();
         told.borrow_and_update();
-        PYTHON.note_start(&found, false);
+        PYTHON.note_start(&asked, false);
         assert!(told.has_changed().unwrap());
     }
 
@@ -1503,14 +1544,14 @@ pub(crate) mod tests {
         };
         let (first, _) = used();
         assert_eq!(first.folder, copy);
-        PYTHON.note_start(&first, true);
+        PYTHON.note_start(&PYTHON.asked(&first), true);
 
         let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
         let (runs, checks) = used();
         assert_eq!((runs, &checks.folder), (first.clone(), &own));
-        PYTHON.note_start(&checks, true);
+        PYTHON.note_start(&PYTHON.asked(&checks), true);
         assert_eq!(used(), (checks.clone(), checks.clone()));
-        PYTHON.note_start(&checks, false);
+        PYTHON.note_start(&PYTHON.asked(&checks), false);
         assert_eq!(used(), (first.clone(), first));
     }
 
@@ -1576,9 +1617,10 @@ pub(crate) mod tests {
             // The model is told of one that is there but hangs or doesn't start, and of one that
             // is gone, of which no check says anything.
             let python = tools.python.as_ref().unwrap();
-            PYTHON.note_hung(python);
+            let asked = PYTHON.asked(python);
+            PYTHON.note_hung(&asked);
             assert!(!tools.runs_python(&granted));
-            PYTHON.note_start(python, false);
+            PYTHON.note_start(&asked, false);
             assert!(!tools.runs_python(&granted));
             std::fs::remove_file(folder.join("python.exe")).unwrap();
             assert!(PYTHON.starts(python) && !tools.runs_python(&granted));
@@ -1604,6 +1646,24 @@ pub(crate) mod tests {
         }
         link_dir(&elsewhere, &folder.join(HOME_SECRETS[0]));
         assert_eq!(used(), older);
+
+        // The same of Proofkin's copy, and of the folder of a `python3`.
+        let machine = FakeMachine::new();
+        let copy = machine.bring(&PYTHON);
+        let python3 = located(&machine).python3.unwrap();
+        for folder in [python3.clone(), python3.join("Scripts")] {
+            let store = folder.join(HOME_SECRETS[0]);
+            std::fs::create_dir(&store).unwrap();
+            let tools = located(&machine);
+            assert!(tools.python.is_some());
+            let users = machine.folder("local/tools/python3");
+            assert_eq!(tools.python3.unwrap().parent(), Some(&*users));
+            std::fs::remove_dir(&store).unwrap();
+        }
+        std::fs::create_dir(copy.join(HOME_SECRETS[0])).unwrap();
+        assert_eq!(located(&machine).python, None);
+        let older = machine.bring_version(&PYTHON, "3.12.1");
+        assert_eq!(located(&machine).python.unwrap().folder, older);
     }
 
     /// Issue #4894: by its own path or one through a link, but not what a link beside it leads to.
@@ -1663,7 +1723,20 @@ pub(crate) mod tests {
         let made = tools.python3.clone().unwrap().join("Scripts");
         assert!(made.join("python3.ps1").is_file());
         let first = tools.first_on_path(&tools.readable(&[]));
-        assert_eq!(first, [made, folder], "ahead of the other one");
+        assert_eq!(first, [made, folder.clone()], "ahead of the other one");
+
+        // A copy elsewhere runs with what is beside it there.
+        let other = machine.install("Users/ann/Python313", "python.exe", "Python 3.13.1");
+        assert!(!same_program(
+            &other.join("python.exe"),
+            &folder.join("python.exe")
+        ));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&beside).unwrap();
+            std::os::unix::fs::symlink(other.join("python.exe"), &beside).unwrap();
+            assert!(located(&machine).python3.is_some());
+        }
     }
 
     /// Issue #4894: whatever its folder is named, and with no script that a machine's policy may

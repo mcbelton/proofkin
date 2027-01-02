@@ -310,12 +310,14 @@ A model's shell has both `python` and `python3`. Proofkin picks, in this order:
 An install for one user (`%LOCALAPPDATA%`) and the Microsoft Store's shortcut in `WindowsApps`
 never count: the sandbox may not start them, and `python` on `PATH` may find that shortcut first.
 The shell's `PATH` puts the chosen Python before it. A Python that hangs in two checks in a row,
-where other tools answer, comes after the others for an hour, and is then tried again.
+where other tools answer, comes after the others for an hour, and is then tried again. Where it is
+the only one, Proofkin brings its copy meanwhile.
 
 Python for Windows has no `python3`, so Proofkin makes one in `tools\python3` beside the program,
 or in `%LOCALAPPDATA%\proofkin\tools\python3` where it can't write there. It is the launcher that
 Python's own `venv` module puts in a virtual environment, or two small scripts for a Python without
-that module. A `python3.exe` beside the chosen Python is used only if it is the same program.
+that module. A `python3.exe` beside the chosen Python is used only if it is the same program, not a
+link to one in another folder.
 
 - **What it is for:** the standard library only, such as running a script the model wrote to a
   file. There is no `pip install`, as the sandbox has no network. Proofkin doesn't set up

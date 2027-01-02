@@ -81,8 +81,13 @@ impl Machine {
             State::Here { found, .. } => other(found),
             _ => true,
         };
+        // One of the machine's that hangs in the sandbox stays the last resort.
+        let hangs = |state: &State| match state {
+            State::Here { found, .. } => tool.needs_copy(found, &self.search),
+            _ => false,
+        };
         let state = self.look(tool, false).await;
-        if !lacks(&state) || !bring {
+        if !(lacks(&state) || hangs(&state)) || !bring {
             return state;
         }
         let Some((brought, tools)) = tool.brought.as_ref().zip(self.search.tools.as_deref()) else {
@@ -145,12 +150,12 @@ impl Machine {
 }
 
 fn without_program(brought: &Brought, folder: &Path) -> BringError {
-    let text = format!(
-        "{} isn't in {}: a security program may have removed it. Remove that folder, then try \
-         again",
-        brought.program,
-        folder.display()
-    );
+    let (program, shown) = (brought.program, folder.display());
+    let why = match folder.join(program).is_file() {
+        true => format!("{shown} can't be used, as with a credential store in it"),
+        false => format!("{program} isn't in {shown}: a security program may have removed it"),
+    };
+    let text = format!("{why}. Remove that folder, then try again");
     BringError::new(Reason::NoProgram, text)
 }
 

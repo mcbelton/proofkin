@@ -79,14 +79,15 @@ impl KnownTools {
 
     /// Whether the machine has a PowerShell 7 that the last check didn't find in the sandbox, or
     /// that check got no answer or found no sandbox, which an update of the Copilot CLI may bring.
-    /// Or whether it has a Python that gave that check no answer (#4894).
+    /// Or whether it has a Python that wasn't OK in that check, by no answer or as `python3`
+    /// didn't run it, say (#4894): one of its own that didn't start isn't among what it has.
     fn in_doubt(&self) -> bool {
         let mut checked = self.checked.iter().flatten();
         let has = self.has(POWERSHELL.name);
         let doubt = |tool: &ToolReport| !tool.ok && (has || tool.no_sandbox || tool.no_answer);
         checked.any(|tool| match &*tool.name {
             name if name == POWERSHELL.name => doubt(tool),
-            name => name == PYTHON.name && tool.no_answer && self.has(name),
+            name => name == PYTHON.name && !tool.ok && self.has(name),
         })
     }
 
@@ -532,7 +533,8 @@ pub(crate) mod tests {
         worker.shutdown().await;
     }
 
-    /// Issue #4894: a busy machine may have been why. One that failed stays so until it changes.
+    /// Issue #4894: a busy machine may have been why, or a `python3` that couldn't be made. One
+    /// of its own that didn't start isn't found anymore until it changes.
     #[test]
     fn a_python_that_gave_a_check_no_answer_is_checked_again_later() {
         let seven = powershell(Some("7.7.1"));
@@ -551,7 +553,8 @@ pub(crate) mod tests {
         let own = Some("3.13.1");
         assert!(in_doubt(no_answer.clone(), own));
         assert!(!in_doubt(no_answer, None), "the machine has none");
-        assert!(!in_doubt(line("Python", None), own));
+        assert!(in_doubt(line("Python", None), own));
+        assert!(!in_doubt(line("Python", None), None));
         assert!(!in_doubt(line("Python", own), own));
     }
 

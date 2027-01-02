@@ -1325,7 +1325,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   starts in the sandbox, else Proofkin's own copy (above). An install for one user, the Microsoft
   Store's shortcut and a link to either never count, nor does a link to any folder but another
   `Python3…` one, as it may hold more than Python. One whose folder has a home folder's credential
-  store at its top doesn't count either; deeper ones aren't looked for. A Python installed while the agent runs is used
+  store at its top doesn't count either, Proofkin's copy and the `python3`'s folder included;
+  deeper ones aren't looked for. A Python installed while the agent runs is used
   once a check saw it start, when another one did before. The sandbox may read and run, never write,
   that Python's own folder and the one that holds only the `python3` made for it
   (`tools\python3\…` beside the program, or in `%LOCALAPPDATA%\proofkin` where that can't be

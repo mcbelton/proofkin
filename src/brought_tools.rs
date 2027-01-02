@@ -49,6 +49,7 @@ const UNPACKED: Limits = Limits {
 /// How much of a tar may come before an entry's content, with its long name and the rest of the
 /// entry before, and after the last entry: the tar reader holds a long name in memory.
 const TAR_HEADERS: u64 = 64 * 1024;
+const TAR_BLOCK: usize = 512;
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// How long a download may stand still.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
@@ -777,11 +778,10 @@ fn untar(
     bad: impl Fn(String) -> BringError,
     put: &mut dyn FnMut(&str, Kind, &mut dyn Read) -> Brought<u64>,
 ) -> Brought<()> {
-    let (allowed, ended) = (Cell::new(TAR_HEADERS), Cell::new(false));
+    let allowed = Cell::new(TAR_HEADERS);
     let mut tar = tar::Archive::new(Metered {
         inner: MultiGzDecoder::new(archive),
         allowed: &allowed,
-        ended: &ended,
     });
     let unread = |error: io::Error| bad(error.to_string());
     for (index, entry) in tar.entries().map_err(unread)?.enumerate() {
@@ -808,12 +808,13 @@ fn untar(
         }
         allowed.set(TAR_HEADERS);
     }
-    if ended.get() {
-        return Err(bad("it breaks off".to_owned()));
-    }
     // The checksum of the gzip comes last, and is checked only when read.
     let mut rest = Vec::new();
     tar.into_inner().read_to_end(&mut rest).map_err(unread)?;
+    // Two empty blocks end a tar, and the reader stops after the first.
+    if rest.len() < TAR_BLOCK {
+        return Err(bad("it breaks off".to_owned()));
+    }
     if rest.iter().any(|byte| *byte != 0) {
         return Err(bad("it goes on after its end".to_owned()));
     }
@@ -824,14 +825,16 @@ fn untar(
 struct Metered<'a, R> {
     inner: R,
     allowed: &'a Cell<u64>,
-    /// Whether the last read found the end of the stream.
-    ended: &'a Cell<bool>,
 }
 
 impl<R: Read> Read for Metered<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let allowed = self.allowed.get();
-        if allowed == 0 {
+        if allowed == 0 && !buffer.is_empty() {
+            // The stream may end right at the limit.
+            if self.inner.read(&mut [0])? == 0 {
+                return Ok(0);
+            }
             let text = "what it has beside its files is too long";
             return Err(io::Error::new(ErrorKind::InvalidData, text));
         }
@@ -840,7 +843,6 @@ impl<R: Read> Read for Metered<'_, R> {
             .min(usize::try_from(allowed).unwrap_or(usize::MAX));
         let read = self.inner.read(&mut buffer[..most])?;
         self.allowed.set(allowed - read as u64);
-        self.ended.set(read == 0 && most > 0);
         Ok(read)
     }
 }
@@ -1566,6 +1568,11 @@ pub(crate) mod tests {
             (tar_gz(&[wrong_header]), "a wrong checksum in a header"),
             (gzip(&program[..515]), "a file cut short"),
             (gzip(&program), "no end"),
+            (gzip(&[&program[..], &[0; 512]].concat()), "half of its end"),
+            (
+                gzip(&[&program[..], &[0; 1023]].concat()),
+                "all but a byte of its end",
+            ),
             (
                 gzip(&[&program[..], &[0; 1024], &program].concat()),
                 "more after the end",
@@ -1621,5 +1628,14 @@ pub(crate) mod tests {
             let error = refused(&archive, UNPACKED);
             assert!(error.contains("is too long"), "{error}");
         }
+        // This one fills its block, so that only what follows it counts.
+        let full = tar_file("python/a", &"a".repeat(512));
+        let ends_after = |zeros| gzip(&[&full[..], &vec![0; zeros]].concat());
+        let most = TAR_HEADERS as usize;
+        let archive = ends_after(most);
+        let tools = tempfile::tempdir().unwrap();
+        installed(&python(&archive), &archive, tools.path(), UNPACKED).unwrap();
+        let error = refused(&ends_after(most + 1), UNPACKED);
+        assert!(error.contains("is too long"), "{error}");
     }
 }

@@ -350,11 +350,17 @@ fn sandbox_policy(
         readable.extend(rust.granted(named, &denied));
         readable.dedup();
     }
+    sandbox_granting(readable, deny_secrets.then_some(denied))
+}
+
+/// The sandbox whose commands may read and run `readable` and not read `denied`, if it can deny
+/// paths.
+fn sandbox_granting(readable: Vec<PathBuf>, denied: Option<Vec<PathBuf>>) -> SandboxConfig {
     let mut filesystem = serde_json::Map::new();
     if !readable.is_empty() {
         filesystem.insert("readonlyPaths".to_owned(), json!(readable));
     }
-    if deny_secrets {
+    if let Some(denied) = denied {
         filesystem.insert("deniedPaths".to_owned(), json!(denied));
     }
     let mut policy = json!({
@@ -3874,6 +3880,38 @@ mod tests {
         }
         assert!(PrivateOutputs::make(&home, &private, workspace.path(), &[profiles]).is_err());
         assert!(!private.exists());
+    }
+
+    /// Issue #4894: the checks tool and a server of the user's run with the machine's own Python,
+    /// as the CLI is told when a session starts.
+    #[tokio::test]
+    async fn a_session_has_the_cli_start_each_mcp_server_with_the_machines_python() {
+        let workspace = tempfile::tempdir().unwrap();
+        let github = fake_cli::GitHub::default();
+        let mut fake = fake_cli::FakeCli::signed_in(workspace.path().to_owned(), "token", &github);
+        let machines = [("PATH", "the machine's"), (cli::PYTHON_HOME, "ann's")];
+        fake.backend.servers_env = machines.map(|(name, is)| (name, is.to_owned())).to_vec();
+        let plain = McpServer::local("server", Vec::new());
+        let mut sets = plain.clone();
+        sets.env.insert("PATH".to_owned(), "its own".to_owned());
+        let checks = crate::checks_mcp::SERVER;
+        let mcp = [(checks, plain.clone()), ("docs", plain), ("sets", sets)];
+        let mcp = mcp.map(|(name, server)| (name.to_owned(), server)).into();
+        let task = LlmTask::new(Provider::Copilot, "fix it");
+        let (access, dir) = (Access::ReadOnly, workspace.path());
+        let ran = (fake.backend).run(&task, access, dir, &mcp, &[], None, None, None);
+        assert_eq!(ran.await.unwrap().output, "done");
+
+        let told = github.saves().remove(0).servers;
+        for (name, path) in [
+            (checks, "the machine's"),
+            ("docs", "the machine's"),
+            ("sets", "its own"),
+        ] {
+            let env = &told[session_server(name)]["env"];
+            assert_eq!(env["PATH"], path, "{name}: {told}");
+            assert_eq!(env[cli::PYTHON_HOME], "ann's", "{name}: {told}");
+        }
     }
 
     /// Issue #4836: a step's model may read an output saved in its session's private folder. One

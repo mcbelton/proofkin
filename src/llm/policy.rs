@@ -1787,13 +1787,22 @@ impl Workspace {
     /// long outputs ([`Self::in_outputs`]), by its whole path, spaces and all, as
     /// `& 'C:\Rust Tools\…\bin\rustfmt.exe'` does: the shell reads it as one word, so the words
     /// it splits into at its spaces aren't paths of their own. Only a quoted word that stands
-    /// alone, with nothing a shell expands in it.
+    /// alone, with nothing a shell expands in it. PowerShell expands nothing in single quotes, and
+    /// reads two in them as one.
     fn quoted_paths(&self, text: &str) -> Vec<std::ops::Range<usize>> {
         let mut found = Vec::new();
-        let mut chars = text.char_indices();
+        let mut chars = text.char_indices().peekable();
         while let Some((open, quote)) = chars.find(|&(_, c)| c == '\'' || c == '"') {
-            let Some((close, _)) = chars.find(|&(_, c)| c == quote) else {
-                break;
+            let literal = cfg!(windows) && quote == '\'';
+            let mut doubled = false;
+            let close = loop {
+                let Some((close, _)) = chars.find(|&(_, c)| c == quote) else {
+                    return found;
+                };
+                if !literal || chars.next_if(|&(_, c)| c == quote).is_none() {
+                    break close;
+                }
+                doubled = true;
             };
             let word = &text[open + 1..close];
             let before = text[..open].chars().next_back();
@@ -1807,7 +1816,13 @@ impl Workspace {
                 "$`%"
             };
             let plain = !word.contains(|c| escapes.contains(c));
-            if alone && plain && (self.is_program(word) || self.in_outputs(word)) {
+            let names = |word: &str| self.is_program(word) || self.in_outputs(word);
+            let is_path = match (plain && !doubled, literal) {
+                (true, _) => names(word),
+                (false, true) => unquoted(word).is_some_and(|word| self.is_program(&word)),
+                (false, false) => false,
+            };
+            if alone && is_path {
                 found.push(open..close + 1);
             }
         }
@@ -1831,6 +1846,21 @@ impl Workspace {
             .map_err(|_| outside())?;
         Ok((resolved, rel))
     }
+}
+
+/// What PowerShell makes of `word`, the inside of a string in single quotes: each apostrophe in it,
+/// a curly one too, is there twice. `None` if one isn't, which ends the string.
+fn unquoted(word: &str) -> Option<String> {
+    let apostrophe = |c: &char| matches!(c, '\'' | '\u{2018}'..='\u{201b}');
+    let mut text = String::new();
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        if apostrophe(&c) && !chars.next().as_ref().is_some_and(apostrophe) {
+            return None;
+        }
+        text.push(c);
+    }
+    Some(text)
 }
 
 /// The words of the shell command `text`, slices of it, each with where it starts.
