@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "LISTING-UNTRANSLATED-5217",
+      "area": "worktree",
+      "claim": "A worktree listing runs git with LC_ALL=C, so the error that has it run again is recognized whatever the computer's language. Other git commands keep the locale they inherit (#5217).",
+      "tests": [
+        "lib::worktree::only_a_listing_has_git_leave_its_messages_untranslated"
+      ]
+    }
+  ]
+}

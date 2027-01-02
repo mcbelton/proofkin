@@ -1,0 +1,20 @@
+{
+  "claims": [
+    {
+      "id": "LISTING-OWN-WORKTREE-RELATIVE-5217",
+      "area": "worktree",
+      "claim": "A worktree listing run in `.`, in a subfolder of a linked worktree, knows which worktree that is: one that fails because a file of its metadata went is not run again (#5217).",
+      "tests": [
+        "lib::worktree::a_listing_in_the_current_folder_knows_the_worktree_around_it"
+      ]
+    },
+    {
+      "id": "LISTING-OWN-WORKTREE-SPACE-5217",
+      "area": "worktree",
+      "claim": "A worktree listing tells its own worktree, whose metadata folder's name ends with a space, from another whose name differs only in that: one that fails because a file of the other's metadata went is run again (#5217).",
+      "tests": [
+        "lib::worktree::a_listing_tells_a_worktree_whose_name_ends_with_a_space_from_one_without"
+      ]
+    }
+  ]
+}
