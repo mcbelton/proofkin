@@ -290,7 +290,7 @@ function taskClearFocused(list) {
 function taskClearRefocus(list, key) {
   if (key == null) return;
   const box = [...list.querySelectorAll("input[data-clear]")].find((n) => n.getAttribute("data-clear") === key);
-  if (box && document.activeElement !== box) box.focus();
+  if (box && document.activeElement !== box) box.focus({ preventScroll: true });
 }
 
 /** Sets `node`'s text to `text` unless it says it already. */
@@ -308,7 +308,7 @@ function renderTaskClearBar() {
   const bar = $("#task-clear-bar");
   const n = taskClearPicked.size;
   const hide = !n && !taskClearBusy;
-  if (hide && !bar.hidden && bar.contains(document.activeElement)) $("#tasks-h").focus();
+  if (hide && !bar.hidden && bar.contains(document.activeElement)) $("#tasks-h").focus({ preventScroll: true });
   bar.hidden = hide;
   const button = $("#clear-selected-btn");
   // While it clears, it is busy and says so (busyButton).

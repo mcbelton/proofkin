@@ -1698,27 +1698,100 @@ pub fn e2e_readiness(node: Option<&str>, browsers: Option<&Path>) -> (bool, Stri
     )
 }
 
+/// Whether the `e2e` check of the folder `share` can run here when it runs the script for a
+/// change's browser tests (#5195), with the Playwright version its lockfile asks for and what
+/// is missing; `None` for any other command. Besides [`e2e_readiness`], that check needs the
+/// script, the lockfile, npm, Cargo and Chromium. `path` is the PATH its tools are looked for
+/// on. It installs nothing and doesn't use the network.
+fn changed_e2e_readiness(
+    share: &Share,
+    node: Option<&str>,
+    browsers: Option<&Path>,
+    path: &std::ffi::OsStr,
+) -> Option<(bool, String)> {
+    use crate::check_tools::{Tool, check_tools, find_program};
+    let script = crate::e2e::changed_script(share.checks.get(crate::e2e::CHECK)?)?;
+    let locked = crate::e2e::locked_playwright(&share.path);
+    let mut problems = Vec::new();
+    if !share.path.join(script).is_file() {
+        problems.push(format!("{script} is missing"));
+    }
+    if let Err(e) = &locked {
+        problems.push(format!("{e:#}"));
+    }
+    let install = BTreeMap::from([(crate::e2e::CHECK.to_owned(), "npm ci".to_owned())]);
+    problems.extend(
+        check_tools(&share.name, &share.path.join("e2e"), &install, path)
+            .into_iter()
+            // The line starts with a missing Node.js.
+            .filter(|check| node.is_some() || check.tool != Tool::Node)
+            .flat_map(|check| check.problems),
+    );
+    if find_program(path, "cargo").is_none() {
+        problems.push(
+            "Cargo isn't installed (not on PATH) and the check builds its test agent with it; \
+             fix: install Rust with rustup (https://rustup.rs)"
+                .to_owned(),
+        );
+    }
+    if let (Ok(version), Some(dir)) = (&locked, browsers)
+        && !playwright_browsers(dir)
+            .iter()
+            .any(|browser| browser.starts_with("chromium-"))
+    {
+        problems.push(format!(
+            "no Chromium for it; fix: npx playwright@{version} install --with-deps chromium"
+        ));
+    }
+    let asks = locked
+        .map(|version| format!("{} asks for Playwright {version}", crate::e2e::LOCKFILE))
+        .ok();
+    let ok = problems.is_empty();
+    let said: Vec<String> = asks.into_iter().chain(problems).collect();
+    Some((ok, format!("{}: {}", share.name, said.join("; "))))
+}
+
+/// Doctor's `e2e` detail for the folders `shares` that have an `e2e` check, and whether those
+/// checks can run: [`e2e_readiness`], then each folder's [`changed_e2e_readiness`].
+fn e2e_detail(
+    shares: &[Share],
+    node: Option<&str>,
+    browsers: Option<&Path>,
+    path: &std::ffi::OsStr,
+) -> (bool, String) {
+    let (mut ok, mut detail) = e2e_readiness(node, browsers);
+    for share in shares {
+        if let Some((can_run, said)) = changed_e2e_readiness(share, node, browsers, path) {
+            ok &= can_run;
+            detail.push_str("; ");
+            detail.push_str(&said);
+        }
+    }
+    (ok, detail)
+}
+
 /// Reports whether `e2e` checks (Playwright tests) can run here. Optional unless a folder of
 /// `profile` (or of any profile, without one) has an `e2e` check.
 fn e2e_ready(profile: Option<&Profile>) -> bool {
-    let has_e2e = |profile: &Profile| {
-        profile.shares().is_ok_and(|store| {
-            store
-                .shares
-                .iter()
-                .any(|s| s.checks.contains_key(crate::e2e::CHECK))
-        })
+    let with_e2e = |profile: &Profile| -> Vec<Share> {
+        let mut shares = profile.shares().map(|s| s.shares).unwrap_or_default();
+        shares.retain(|s| s.checks.contains_key(crate::e2e::CHECK));
+        shares
     };
-    let needed = match profile {
-        Some(profile) => has_e2e(profile),
+    let shares = match profile {
+        Some(profile) => with_e2e(profile),
         None => Profile::list()
             .unwrap_or_default()
             .iter()
-            .any(|name| Profile::open(name).is_ok_and(|p| has_e2e(&p))),
+            .filter_map(|name| Profile::open(name).ok())
+            .flat_map(|profile| with_e2e(&profile))
+            .collect(),
     };
+    let needed = !shares.is_empty();
     let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
     let browsers = playwright_browsers_dir(|name| std::env::var(name).ok());
-    let (ok, detail) = e2e_readiness(node.as_deref(), browsers.as_deref());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let (ok, detail) = e2e_detail(&shares, node.as_deref(), browsers.as_deref(), &path);
     let detail = if ok || needed {
         detail
     } else {
@@ -2160,6 +2233,7 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check_tools::tests::fake_path;
     use crate::gh_auth::expiring_gh::ExpiringGh;
     use crate::llm::policy::{RustToolchain, tests::link_dir};
     use crate::repo_account::{Connected, RepoAccounts, RepoRef};
@@ -3239,6 +3313,108 @@ mod tests {
         assert!(ok, "{said}");
         assert_eq!(said, "node v20.11.1; browsers: chromium-1140");
         assert!(e2e_readiness(Some("v20.11.1"), None).0);
+    }
+
+    /// A folder whose `e2e` check is `command`, with the script for a change's browser tests,
+    /// a manifest that takes any Playwright from 1.55.0 and a lockfile that pins 1.58.2.
+    fn e2e_folder(dir: &Path, command: &str) -> Share {
+        for folder in ["scripts", "e2e"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+        }
+        let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+        write("scripts/e2e-changed.mjs", "");
+        write(
+            "e2e/package.json",
+            r#"{"engines": {"node": ">=20"}, "devDependencies": {"@playwright/test": "^1.55.0"}}"#,
+        );
+        write(
+            crate::e2e::LOCKFILE,
+            r#"{"lockfileVersion": 3, "packages": {
+                "": {"devDependencies": {"@playwright/test": "^1.55.0"}},
+                "node_modules/@playwright/test": {"version": "1.58.2"}}}"#,
+        );
+        share(dir, &[("e2e", command)], true)
+    }
+
+    const E2E_CHANGED: &str = "node scripts/e2e-changed.mjs";
+
+    #[test]
+    fn doctor_shows_the_playwright_version_an_e2e_checks_lockfile_asks_for() {
+        let home = tempfile::tempdir().unwrap();
+        let tools = fake_path(&[("node", "v22.1.0"), ("npm", "10.7.0"), ("cargo", "cargo 1")]);
+        let browsers = home.path().join("ms-playwright");
+        std::fs::create_dir_all(browsers.join("chromium-1140")).unwrap();
+        let said = |shares: &[Share]| {
+            let path = tools.path().as_os_str();
+            e2e_detail(shares, Some("v22.1.0"), Some(&browsers), path)
+        };
+        let app = e2e_folder(&home.path().join("app"), E2E_CHANGED);
+        let today = "node v22.1.0; browsers: chromium-1140";
+        let asks = "app: e2e/package-lock.json asks for Playwright 1.58.2";
+        assert_eq!(said(&[app]), (true, format!("{today}; {asks}")));
+
+        // A bare check, or another command, has today's line, whatever its folder's e2e/ has.
+        for command in [crate::e2e::DEFAULT_COMMAND, "npm run e2e"] {
+            let other = e2e_folder(&home.path().join("other"), command);
+            std::fs::remove_file(other.path.join(crate::e2e::LOCKFILE)).unwrap();
+            assert_eq!(said(&[other]), (true, today.to_owned()));
+        }
+        assert_eq!(said(&[]), (true, today.to_owned()));
+    }
+
+    #[test]
+    fn doctor_says_what_an_e2e_check_of_a_changes_tests_lacks() {
+        let home = tempfile::tempdir().unwrap();
+        let all = fake_path(&[("node", "v22.1.0"), ("npm", "10.7.0"), ("cargo", "cargo 1")]);
+        let browsers = home.path().join("ms-playwright");
+        std::fs::create_dir_all(browsers.join("chromium-1140")).unwrap();
+        let app = e2e_folder(&home.path().join("app"), E2E_CHANGED);
+        let asks = "asks for Playwright 1.58.2";
+        let lacks = |tools: &Path, node: Option<&str>, browsers: &Path| {
+            let app = std::slice::from_ref(&app);
+            let (ok, said) = e2e_detail(app, node, Some(browsers), tools.as_os_str());
+            assert!(!ok, "{said}");
+            said
+        };
+
+        // Tools it needs, each with its fix; the version is still shown.
+        let old = fake_path(&[("node", "v18.19.0")]);
+        let said = lacks(old.path(), Some("v18.19.0"), &browsers);
+        for part in [
+            asks,
+            "Node 18.19.0 is older than",
+            "npm isn't installed",
+            "https://rustup.rs",
+        ] {
+            assert!(said.contains(part), "{part:?} in {said}");
+        }
+        let none = tempfile::tempdir().unwrap();
+        let said = lacks(none.path(), None, &browsers);
+        assert!(said.starts_with("Node.js 18+ is needed"), "{said}");
+        assert!(!said.contains("Node isn't installed"), "said once: {said}");
+
+        // Chromium, by the locked version: another browser doesn't do.
+        let firefox = home.path().join("firefox-only");
+        std::fs::create_dir_all(firefox.join("firefox-1400")).unwrap();
+        let said = lacks(all.path(), Some("v22.1.0"), &firefox);
+        let fix = "npx playwright@1.58.2 install --with-deps chromium";
+        assert!(said.contains(asks) && said.contains(fix), "{said}");
+
+        // The lockfile, malformed then missing, and the script.
+        let lockfile = app.path.join(crate::e2e::LOCKFILE);
+        std::fs::write(&lockfile, "{").unwrap();
+        let said = lacks(all.path(), Some("v22.1.0"), &browsers);
+        assert!(
+            said.contains("package-lock.json isn't valid JSON"),
+            "{said}"
+        );
+        std::fs::remove_file(&lockfile).unwrap();
+        std::fs::remove_file(app.path.join("scripts/e2e-changed.mjs")).unwrap();
+        assert_eq!(
+            lacks(all.path(), Some("v22.1.0"), &browsers),
+            "node v22.1.0; browsers: chromium-1140; app: scripts/e2e-changed.mjs is missing; \
+             e2e/package-lock.json is missing"
+        );
     }
 
     /// #2268: `proofkin doctor` checks a profile's work folders where the profile keeps its

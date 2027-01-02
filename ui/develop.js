@@ -2932,7 +2932,9 @@ async function loadDevelopAfter() {
     const { waiting } = await api("/api/develop/waiting");
     if (seq !== developState.waitingSeq) return;
     developState.waiting = waiting ?? [];
-    renderDevelopAfter();
+    // They are above Tasks: the card read there stays where it is (#5173).
+    if (typeof keepTasksPlace === "function") keepTasksPlace(renderDevelopAfter);
+    else renderDevelopAfter();
   } catch (err) {
     if (seq === developState.waitingSeq && !authLost) toast(err.message, "error");
   }

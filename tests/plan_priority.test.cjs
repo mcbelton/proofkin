@@ -200,7 +200,8 @@ async function cardCases() {
   assert.deepEqual([11, 12].map(menuButtonOf), [null, null]);
 
   // Open (its button pressed), its plan's priority has the focus; the list isn't drawn again under
-  // it (a task comes), only once it closes, the focus back on its Priority.
+  // it (a step of its plan and another plan's task come), only once it closes, the focus back on
+  // its Priority.
   const openMenu = (plan) => {
     menuButtonOf(plan).focus();
     menuOf(plan).showPopover();
@@ -209,7 +210,7 @@ async function cardCases() {
   assert.equal(menuButtonOf(9).getAttribute("aria-expanded"), "true");
   assert.equal(document.activeElement, item(9, "Normal"));
   const drawn = card(9);
-  show([...plans(), step(130, 13, "b", "running")]);
+  show([...plans(), step(91, 9, "b", "waiting"), step(130, 13, "b", "running")]);
   assert.equal(card(9), drawn, "not drawn under the open menu");
   assert.equal(card(13), null);
   menuOf(9).hidePopover();

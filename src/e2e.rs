@@ -27,6 +27,14 @@ pub const ACCESSIBILITY: &str = "accessibility";
 /// Where a saved run keeps the files, by hash.
 const FILES_DIR: &str = "e2e";
 
+/// The lockfile a check that runs [`CHANGED_SCRIPT`] installs Playwright by, in its folder.
+pub(crate) const LOCKFILE: &str = "e2e/package-lock.json";
+/// The script that runs only a change's browser tests (#5195).
+const CHANGED_SCRIPT: &str = "e2e-changed.mjs";
+/// The environment variable that tells [`CHANGED_SCRIPT`] the commit a step started from.
+const BASE_ENV: &str = "E2E_BASE";
+
+const MAX_LOCKFILE: u64 = 8 << 20;
 const MAX_SCREENSHOT: u64 = 2 << 20;
 const MAX_RECORDING: u64 = 8 << 20;
 /// All of a report's files together, so the result stays a reasonable message.
@@ -197,6 +205,75 @@ impl E2eReport {
         }
         text
     }
+}
+
+/// The path of [`CHANGED_SCRIPT`] in `command`, if it runs it.
+pub(crate) fn changed_script(command: &str) -> Option<&str> {
+    command
+        .split_whitespace()
+        .map(|word| word.trim_matches(['"', '\'']))
+        .find(|word| word.rsplit(['/', '\\']).next() == Some(CHANGED_SCRIPT))
+}
+
+/// What a step's check `command` runs with when the step started from commit `start`: a run of
+/// [`CHANGED_SCRIPT`] is told it, so that it runs the browser tests of the step's own change, not
+/// those of the steps it continues too. Any other check gets nothing, as its own tests may run
+/// that script in other repositories.
+pub(crate) fn step_environment(command: &str, start: Option<&str>) -> Vec<(String, String)> {
+    start
+        .filter(|_| changed_script(command).is_some())
+        .map(|start| (BASE_ENV.to_owned(), start.to_owned()))
+        .into_iter()
+        .collect()
+}
+
+/// The exact Playwright version [`LOCKFILE`] of `folder` asks for, or what is wrong with the
+/// file. It only reads the file.
+pub(crate) fn locked_playwright(folder: &Path) -> Result<String> {
+    let path = folder.join(LOCKFILE);
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{LOCKFILE} is missing"),
+        Err(e) => bail!("{LOCKFILE} can't be read: {e}"),
+    };
+    if !meta.is_file() {
+        bail!("{LOCKFILE} isn't a file");
+    }
+    if meta.len() > MAX_LOCKFILE {
+        bail!("{LOCKFILE} is over {} MiB", MAX_LOCKFILE >> 20);
+    }
+    let bytes = std::fs::read(&path).with_context(|| format!("{LOCKFILE} can't be read"))?;
+    let lock: Value =
+        serde_json::from_slice(&bytes).with_context(|| format!("{LOCKFILE} isn't valid JSON"))?;
+    // npm 7 and later list packages by folder; npm 6 listed dependencies by name.
+    let package = lock["packages"]
+        .get("node_modules/@playwright/test")
+        .or_else(|| lock["dependencies"].get("@playwright/test"))
+        .with_context(|| format!("{LOCKFILE} doesn't lock @playwright/test"))?;
+    package["version"]
+        .as_str()
+        .filter(|version| is_exact_version(version))
+        .map(str::to_owned)
+        .with_context(|| format!("{LOCKFILE} gives no exact version of @playwright/test"))
+}
+
+/// Whether `version` is one version (`1.55.0`, `1.56.0-beta-1`), not a range.
+fn is_exact_version(version: &str) -> bool {
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let numbers: Vec<&str> = core.split('.').collect();
+    numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        && pre.is_none_or(|pre| {
+            !pre.is_empty()
+                && pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        })
 }
 
 /// Runs check `name` (`command`) in `dir` as [`crate::evidence::run_check_live`] does, sending
@@ -628,6 +705,40 @@ mod tests {
             "{:?}",
             report.files
         );
+    }
+
+    #[test]
+    fn the_locked_playwright_version_is_read_or_what_is_wrong_with_the_lockfile_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = || locked_playwright(dir.path()).map_err(|e| format!("{e:#}"));
+        assert_eq!(said().unwrap_err(), format!("{LOCKFILE} is missing"));
+
+        std::fs::create_dir(dir.path().join("e2e")).unwrap();
+        let locked = |text: &str| {
+            std::fs::write(dir.path().join(LOCKFILE), text).unwrap();
+            said()
+        };
+        let v3 = |version: &str| {
+            format!(
+                r#"{{"packages": {{"": {{"devDependencies": {{"@playwright/test": "^1.55.0"}}}},
+                    "node_modules/@playwright/test": {{"version": "{version}"}}}}}}"#
+            )
+        };
+        assert_eq!(locked(&v3("1.58.2")).unwrap(), "1.58.2");
+        assert_eq!(locked(&v3("1.59.0-alpha.1")).unwrap(), "1.59.0-alpha.1");
+        let v1 = r#"{"dependencies": {"@playwright/test": {"version": "1.56.1"}}}"#;
+        assert_eq!(locked(v1).unwrap(), "1.56.1");
+
+        for version in ["^1.55.0", "1.55", "1.55.0-", "latest", "1.55.0\\u001b[2J"] {
+            let wrong = locked(&v3(version)).unwrap_err();
+            assert!(wrong.contains("gives no exact version"), "{wrong}");
+        }
+        let wrong = locked("{").unwrap_err();
+        assert!(wrong.contains("isn't valid JSON"), "{wrong}");
+        for text in ["[]", r#"{"packages": {"": {}}}"#] {
+            let wrong = locked(text).unwrap_err();
+            assert!(wrong.contains("doesn't lock @playwright/test"), "{wrong}");
+        }
     }
 
     #[test]

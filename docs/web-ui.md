@@ -142,6 +142,14 @@ searches, every card is drawn, so it finds what the others hold. A running task'
 its own card again, and only it: the other cards stay as they are, and so do the focus and
 where the list is scrolled.
 
+**Tasks keeps your place** ([#5173](https://github.com/mcbelton/proofkin/issues/5173)). When you
+have scrolled down, the first card in view stays where it is on the screen as cards above it
+come, go or grow. At the very top, new cards show as they come, unless the focus or text you
+selected is in a card.
+The focus stays on the control
+you were on, or goes to the card's heading if that control is gone. Changes elsewhere, such as
+to a peer, leave the cards as they are, with the text you selected and what you opened.
+
 **A change redraws only its own row** ([#3184](https://github.com/mcbelton/proofkin/issues/3184)).
 The Inbox, the feed and the Lead conversation keep each row's element while what it shows stays
 the same. When one request or message changes, only its row is drawn again; the others, the
@@ -1808,7 +1816,11 @@ reads the list again, so a skill saved from a terminal shows without a page relo
 Other reads don't wait, except those of a digital worker's New worker and Edit… dialogs.
 The page's `seq`, task changes and `ETag` refer to the same snapshot, even during a
 refresh. Its version doesn't advance just because a refresh checked the same data again.
-If a refresh finds a change without a live event, it notifies open pages. A page keeps
+If a refresh finds a change without a live event, it notifies open pages: the `state`
+`collection` event lists the tasks that changed in `changes`, and in `parts` the other fields
+of `GET /api/state` whose shown content did, such as `peers`, `me`, `approvals` or `releases`
+(#5173). `parts` is empty when only tasks changed. An agent from before `parts` leaves it out:
+any field may have changed then. A change to nothing the page shows sends no notice. A page keeps
 newer live updates when a cached reply arrives late, and reads the state again, up to six
 times with growing waits, until the reply is as new as those updates. After the sixth it stops
 until a later read catches up. A hidden tab doesn't read: it makes the read that came due once
@@ -2939,12 +2951,12 @@ its output and attaches them as `console-errors`. Rule 8's confirmations are rea
 files each bundle's source map holds. The node tests (`tests/*.test.cjs`) still load the
 separate files of `ui/`.
 
-To run it locally (Node 20 or later):
+To run it locally (Node 22.12 or later):
 
 ```sh
 cargo build --locked --features test-peers  # the test agent, with its stand-in peers, is target/debug/proofkin (or PROOFKIN_BIN)
 cd e2e
-npm install
+npm ci --ignore-scripts
 npx playwright install chromium     # once; on Linux add --with-deps
 npx playwright test                 # all: the self-test and every screen in both themes
 npx playwright test --project self-test
@@ -2965,6 +2977,15 @@ npx playwright show-report ux-report/html
 node agent/start.mjs                # the test agent alone, with its link, until Ctrl+C
 ```
 
+Several runs can overlap on one machine, beside its real agents: each test agent has a temporary
+profile and a port of its own, takes no `PROOFKIN_*` setting from the shell except
+`PROOFKIN_BIN` and those that only restrict, and ends and removes only what it started, also
+when it fails or is cancelled. Only a run killed outright can leave its temporary
+`proofkin-ux-…` folder behind. Two runs in one checkout also need an output folder each, or they
+empty each other's: set `E2E_OUTPUT_DIR` to one, relative to `e2e/`, and its `test-results` and
+`ux-report` go there
+(`overlapping_ux_check_runs_each_have_their_own_agent_and_end_only_that_one`).
+
 Tests: `test_peers_connect_with_their_shares_and_machine_readings_and_offline_ones_stay_away`,
 `a_test_peer_answers_each_step_as_its_file_says`,
 `the_ux_checks_stand_ins_say_valid_hellos_messages_and_answers` and
@@ -2974,6 +2995,96 @@ Tests: `test_peers_connect_with_their_shares_and_machine_readings_and_offline_on
 [e2e/tests/self-test.spec.mjs](../e2e/tests/self-test.spec.mjs).
 `the_ux_checks_fake_github_takes_back_a_lock_left_behind_and_writes_its_state_whole`
 (tests/ux_fake_gh.test.cjs) for the fake GitHub CLI's state lock and writes.
+
+### Giving a worker the UX check
+
+A step that changes the web UI can't run the browser tests it writes inside the model's
+sandbox. Issue [#5195](https://github.com/mcbelton/proofkin/issues/5195) adds a folder check
+for this repository that runs them on the worker, outside that sandbox, as an
+[`e2e` check](commands.md#end-to-end-ux-tests-e2e) does. It doesn't change the UX check above,
+which CI still runs in full. This describes what the check does once a release has it: a
+worker gets it only when its owner adds it, and a worker that hasn't got it runs no browser
+tests for a step.
+
+**Adding it.** The check is the folder's own `e2e` check, with a command instead of the bare
+`e2e`, in the checks' usual `NAME=COMMAND` form. Add it to this repository's folder on each
+worker, next to its other checks; the script is
+[scripts/e2e-changed.mjs](../scripts/e2e-changed.mjs):
+
+```powershell
+proofkin share add proofkin D:\src\proofkin --access full --worktrees `
+  --check test="cargo test --locked" --check e2e="node scripts/e2e-changed.mjs" --profile alice
+```
+
+For a repository linked by `proofkin repo link`, the same `--check e2e="node scripts/e2e-changed.mjs"`
+does it; for a folder already shared, add the line `e2e=node scripts/e2e-changed.mjs` under
+**Settings > Shared folders and checks**. Checks run with the folder's `full` access, as the
+folder's own code does. Then ask the folder's steps for it yourself: `verify=test,e2e`. A plan's
+draft doesn't add it yet.
+
+**What the worker needs.** Node.js 22.12 or later with `npm`, `git`, and the Rust toolchain that
+builds the test agent. The first run needs the network, to install the packages and download
+Chromium; a machine that can't reach the registry or Playwright's download host (no network, or
+a proxy that refuses) can't get them, and every later run on it works from what it keeps. The
+checkout of a run without `E2E_BASE` (below) needs the history it shares with `origin`'s default
+branch: in a shallow clone without it, the check can't tell what changed, so it fails and says
+which `git fetch` gets it.
+
+**What it does**, in the worktree of the step, for what the step changed since the commit it
+started from, which the worker gives it in `E2E_BASE`. So a step that continues another's work
+runs the specs for its own change, not that step's. Run on demand or in a shell, without
+`E2E_BASE`, it takes what differs from the commit the checkout shares with `origin`'s default
+branch:
+
+1. **Chooses the specs.** It takes each spec file in `e2e/tests/` that the change adds or
+   edits. For a changed file of `ui/`, it adds the specs that a small table in the script
+   names for that file, at most 6 from the table in all. A deleted spec isn't run, and a
+   changed file with no entry adds nothing. If no spec is chosen, it says so and passes at once,
+   without installing or building anything.
+   `E2E_ONLY=page-scroll.spec.mjs` runs just that spec instead of the chosen ones.
+2. **Makes ready what is missing:** the packages, installed by the lockfile,
+   `e2e/package-lock.json`, with `npm ci --ignore-scripts --include=dev` in `e2e/` (CI's `ux` workflow installs
+   by it too, so both get the same Playwright); Chromium, for the version the lockfile asks for,
+   once for the machine (`playwright install chromium`, kept in Playwright's own browser folder
+   or `PLAYWRIGHT_BROWSERS_PATH`); and the test agent
+   (`cargo build --features test-peers`), into the worktree's own build folder. The packages are
+   installed again when one the lockfile names is missing or has another version.
+3. **Runs the specs** headless, and writes Playwright's JSON report where the worker asks for
+   it, or else where `E2E_OUTPUT_DIR` says, as for the UX check, and ends with the result.
+
+**Its own agent.** The test agent has a profile and ports of its own, in a folder of the run.
+It never touches the worker's own agent, nor the test agent of another step on the machine,
+so two steps can run it at once.
+
+**Limits.** The check has 10 minutes beside the build, and one browser worker for each 4
+processors. It always takes one check slot, also when its last runs had no spec to run. What
+runs past the limit is stopped with what it started.
+
+**Machine failures.** When it can't get something (no network, a proxy, a download refused, no
+shared history), its last line starts with *Missing on this worker* and says that no spec ran.
+What the check writes, its tools' output too, is without the passwords of proxies. The check still
+fails, with status 75, so a step that asks for it fails too: whether the change is right is for
+the pull request's CI, which runs every spec.
+
+**Failures without the change.** When another check fails, the worker runs it on the commit the
+step started from too, to tell whether the change broke it. It can't do that for this one, which
+would find no change there and choose no spec, so the step's result says that it could not check.
+
+**Seeing the result.** A check run on demand (**Run checks…**, or `proofkin checks run`) keeps
+each test's result, screenshots and trace as an `e2e` check's
+([commands](commands.md#end-to-end-ux-tests-e2e)): open the run from **Runs**, and its
+**End-to-end tests** section lists failures first, with their screenshots. For now, a step's
+checks and a model's `run_check` keep only the end of the check's output, which has the failed
+assertions. `run_check` can't name one spec yet: `E2E_ONLY` is for a shell.
+
+**Doctor.** `proofkin doctor` says whether the check can run on the machine: Node.js, the
+browser and the test agent's tools, with the Playwright version the lockfile asks for. It only
+checks, and installs nothing.
+
+**By hand, after the release.** To try it, give one of your workers the check, then run
+`proofkin checks run alice:proofkin e2e --branch <branch> --profile bob` on a branch that edits a
+spec known to fail. The run should show that spec as failed and keep its screenshots, in its
+**End-to-end tests** section.
 
 ### The performance fixture
 
