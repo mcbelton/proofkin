@@ -876,6 +876,7 @@ function statusCases() {
 /// doesn't list too, shows as passed or failed like any other.
 function unaffectedCases() {
   const md = "Markdown only";
+  const warning = "Not run: the tests in `tests/x/y.rs`, which no Cargo target is known to hold.";
   const tasks = [
     task(51, "docs", "done", {
       shape: { checks: ["clippy", "changed"] }, finished_ms: ago(1),
@@ -910,6 +911,20 @@ function unaffectedCases() {
         left_to_ci: ["claims"],
       },
     }),
+    task(55, "partial", "done", {
+      shape: { checks: ["changed"] }, finished_ms: ago(1),
+      card: {
+        kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(2),
+        checks: [{ name: "changed", passed: true, millis: 1000, warning }],
+      },
+    }),
+    task(56, "unrun", "done", {
+      shape: { checks: ["changed"] }, finished_ms: ago(1),
+      card: {
+        kind: "model", who: "@w1:app", peer: "w1", started_ms: ago(2),
+        left_to_ci: ["changed"], left_to_ci_warning: warning,
+      },
+    }),
   ];
   const { box, laid, card, said } = liveBox(tasks);
   assert.deepEqual(tasks.map((t) => [said(t.step, "checks"), said(t.step, "unaffected")]), [
@@ -918,6 +933,8 @@ function unaffectedCases() {
     ["Checks: clippy passed (4.0 s)", "changed: not affected (Markdown only)"],
     ["Checks: fmt passed (1.0 s) · rustc 1.100.1, clippy failed (5.0 s) · rustc 1.100.1, clippy 0.1.100, test left to CI", ""],
     ["Checks: changed timed out on this worker; CI decides (30 min), claims timed out on this worker; CI decides (30 min) · rustc 1.100.1", ""],
+    [`Checks: changed passed; ${warning} (1.0 s)`, ""],
+    [`Checks: changed left to CI; ${warning}`, ""],
   ]);
   const line = card("forced").querySelector('text[data-role="unaffected"]');
   assert.equal(line.getAttribute("class"), "pg-line pg-unaffected");

@@ -300,9 +300,19 @@ impl CheckResult {
         )
     }
 
+    /// A changed-check warning is not worker output: a file name can even
+    /// contain a machine error like "out of memory".
+    fn worker_output(&self) -> &str {
+        let output = self.output.trim();
+        match crate::changed_tests::unmapped_note(self) {
+            Some(note) => output.trim_end_matches(note).trim_end(),
+            None => output,
+        }
+    }
+
     /// The worker's one-line timeout, without the separate claims timing measurements.
     fn timeout_message(&self) -> Option<&str> {
-        let output = self.output.trim();
+        let output = self.worker_output();
         if self.passed || self.exit_code.is_some() || output.contains('\n') {
             return None;
         }
@@ -324,7 +334,7 @@ impl CheckResult {
         if let Some(timeout) = self.timeout_message() {
             return Some(format!("check {} {timeout}", self.name));
         }
-        let output = self.output.trim().to_ascii_lowercase();
+        let output = self.worker_output().to_ascii_lowercase();
         let why = if [
             "no space left on device",
             "not enough space on the disk",
@@ -539,6 +549,12 @@ pub struct Evidence {
     /// whose build timed out. Absent when there were none, so other records sign as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_to_ci: Vec<String>,
+    /// For a check changed in [`Evidence::left_to_ci`]: the files whose tests it couldn't leave
+    /// to that CI by name, as no Cargo target is known to hold them. Only for requesters that
+    /// know it ([`crate::llm::LlmTask::left_to_ci_warnings`]); absent when there were none, so
+    /// other records sign as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_to_ci_warning: Option<String>,
     /// Checks the worker didn't run because the step's change touches none of their files
     /// (#2884, see [`crate::llm::LlmTask::skips_unaffected`]); absent when there were none, so
     /// other records sign as before.
@@ -620,6 +636,7 @@ impl Evidence {
             attempts: 0,
             checks: Vec::new(),
             left_to_ci: Vec::new(),
+            left_to_ci_warning: None,
             not_affected: Vec::new(),
             git: None,
             approved: None,
