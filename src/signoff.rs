@@ -479,6 +479,14 @@ struct PromptDecline<'a> {
 }
 
 impl<'a> Decline<'a> {
+    /// It with about `room` bytes of the comments its thread needn't keep.
+    fn for_prompt(&self, room: usize) -> PromptDecline<'_> {
+        PromptDecline {
+            thread: self.thread.for_prompt(room),
+            policy: self.policy.as_deref(),
+        }
+    }
+
     pub(crate) fn confirmed(
         thread: &'a ReviewThread,
         report: &DeclinedReview,
@@ -655,11 +663,18 @@ fn decline_prompt(
         1_000,
         1,
     );
-    let most = (THREADS_EXCERPT / threads.len().max(1)).min(MAX_THREAD_TEXT_CHARS);
-    let threads: Vec<_> = (threads.iter())
-        .map(|decline| PromptDecline {
-            thread: decline.thread.for_prompt(most),
-            policy: decline.policy.as_deref(),
+    // What every thread must keep comes first: their other comments share only what it leaves.
+    let mut required = Vec::with_capacity(threads.len());
+    let mut cut = 0;
+    for decline in threads {
+        let least = decline.for_prompt(0);
+        cut += usize::from(least.thread.comments_left_out.is_some());
+        required.push(serde_json::to_string_pretty(&least)?.len());
+    }
+    let share = THREADS_EXCERPT.saturating_sub(required.iter().sum()) / cut.max(1);
+    let threads: Vec<_> = (threads.iter().zip(required))
+        .map(|(decline, size)| {
+            decline.for_prompt(share.min(MAX_THREAD_TEXT_CHARS.saturating_sub(size)))
         })
         .collect();
     let comments = crate::redact::redact(&serde_json::to_string_pretty(&threads)?).0;
@@ -1500,6 +1515,49 @@ mod tests {
                 assert_eq!(kept[1..], bodies[1 + left_out..]);
                 assert_eq!(thread["code"], "+commented();");
             }
+        }
+    }
+
+    /// Issue #5216: when one thread must keep more than an equal share, the others' optional
+    /// comments make room for it, so the model is still asked, with the diff whole if it fits.
+    #[test]
+    fn a_declined_thread_over_its_share_takes_the_room_of_optional_comments() {
+        use crate::pulls::reviews::sample;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kb = crate::knowledge::KnowledgeBase::new(dir.path());
+        let diff = format!("{}\n+the_diffs_end();", "+a();\n".repeat(3_000));
+        let reply = "Not changed: it can't.\n\n<!-- proofkin-review-reply -->";
+        let optional = "o".repeat(6_500);
+        let short = [
+            ("ada", "It panics."),
+            ("ada", optional.as_str()),
+            ("ada", "It still does."),
+            ("worker", reply),
+        ];
+        let short = sample::thread(&short, "+commented();");
+        for (size, diff_fits) in [(9_500, true), (15_000, false)] {
+            let long = "m".repeat(size);
+            let long_reply = format!("{long}{reply}");
+            let said = [
+                ("ada", long.as_str()),
+                ("ada", long.as_str()),
+                ("worker", long_reply.as_str()),
+            ];
+            let long_thread = sample::thread(&said, "+commented();");
+            let declines = [&long_thread, &short, &short, &short].map(|thread| Decline {
+                thread,
+                policy: None,
+            });
+            let asked = decline_prompt(&kb, "GitHub", "Fix it", &diff, "Fix it", &declines)
+                .unwrap_or_else(|error| panic!("{size}: {error:#}"));
+            assert!(asked.len() <= MAX_PROMPT_BYTES, "{size}");
+            assert_eq!(asked.contains("the_diffs_end();"), diff_fits, "{size}");
+            assert_eq!(asked.matches(&long).count(), 3, "{size}");
+            assert_eq!(asked.matches("It still does.").count(), 3, "{size}");
+            assert!(!asked.contains(&optional), "{size}");
+            let left_out = asked.matches("\"commentsLeftOut\": 1").count();
+            assert_eq!(left_out, 3, "{size}");
         }
     }
 

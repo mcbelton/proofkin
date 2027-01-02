@@ -749,11 +749,11 @@ impl ReviewThread {
     }
 
     /// The thread as a prompt that lists threads as JSON writes it: its comments in order, then
-    /// its [code](code_excerpt), once. Of a thread over about `max` bytes it keeps the first
-    /// comment, the last, a person's latest, a round's reply that still stands and the code, all
-    /// whole, and of the others only the newest that fit, saying how many it leaves out. So it
-    /// may still be over `max`.
-    pub(crate) fn for_prompt(&self, max: usize) -> PromptThread<'_> {
+    /// its [code](code_excerpt), once. It always keeps the first comment, the last, a person's
+    /// latest, a round's reply that still stands and the code, all whole. Of the others it keeps
+    /// those that fit in about `room` bytes, trying the newest first, and says how many it
+    /// leaves out.
+    pub(crate) fn for_prompt(&self, mut room: usize) -> PromptThread<'_> {
         let hunk = self.comments.first().map_or("", |first| &first.diff_hunk);
         let code = code_excerpt(hunk);
         let must = [
@@ -770,13 +770,12 @@ impl ReviewThread {
                 .expect("a review comment serializes")
                 .len()
         };
-        let ends: usize = (self.comments.iter().filter(|c| must(c))).map(size).sum();
-        let mut room = Some(max.saturating_sub(ends + code.len()));
         let mut comments: Vec<_> = (self.comments.iter().rev())
             .filter(|comment| {
                 must(comment) || {
-                    room = room.and_then(|left| left.checked_sub(size(comment)));
-                    room.is_some()
+                    let left = room.checked_sub(size(comment));
+                    room = left.unwrap_or(room);
+                    left.is_some()
                 }
             })
             .map(PromptComment::of)
@@ -2224,7 +2223,7 @@ pub(crate) struct PromptThread<'a> {
     is_outdated: bool,
     copilot: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    comments_left_out: Option<usize>,
+    pub(crate) comments_left_out: Option<usize>,
     comments: Vec<PromptComment<'a>>,
     #[serde(skip_serializing_if = "String::is_empty")]
     code: String,
@@ -4361,7 +4360,7 @@ mod tests {
             requests: vec!["C3".to_owned()],
             unanswered: None,
         });
-        let listed = |max| serde_json::to_value(thread.for_prompt(max)).unwrap();
+        let listed = |room| serde_json::to_value(thread.for_prompt(room)).unwrap();
         let cut = listed(4000);
         let kept: Vec<_> = (cut["comments"].as_array().unwrap().iter())
             .map(|comment| comment["id"].as_str().unwrap())
@@ -4371,6 +4370,27 @@ mod tests {
         let whole = listed(usize::MAX);
         assert_eq!(whole["comments"].as_array().unwrap().len(), said.len());
         assert!(whole.get("commentsLeftOut").is_none(), "{whole}");
+    }
+
+    /// Issue #5216: a comment too long for the room left is the only one left out: the shorter
+    /// ones before it still go in.
+    #[test]
+    fn a_long_comment_left_out_of_a_prompt_keeps_the_shorter_ones_before_it() {
+        let log = "x".repeat(5000);
+        let said = [
+            ("ada", "It panics."),
+            ("ada", "To reproduce: parse an empty file."),
+            ("scanner", log.as_str()),
+            ("ada", "On Windows too."),
+            ("ada", "Any news?"),
+        ];
+        let thread = sample::thread(&said, "+commented();");
+        let cut = serde_json::to_value(thread.for_prompt(1000)).unwrap();
+        let kept: Vec<_> = (cut["comments"].as_array().unwrap().iter())
+            .map(|comment| comment["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(kept, ["C1", "C2", "C4", "C5"]);
+        assert_eq!(cut["commentsLeftOut"], 1);
     }
 
     /// Issue #5216: once the reviewer looked at a head, whatever it said of the fix, the thread

@@ -2144,9 +2144,10 @@ ship after ok pr @alice:shop
   comments from people that the worker declined. It reads
   [your decisions](owner-decisions.md) first, as external content, and is told that a
   comment that asks for what one rules out doesn't hold. Of a long thread it reads the first
-  comment, the last, a person's latest and the worker's reply, always whole, with the newest of
-  the others that fit in about 8,000 bytes (less with more than four threads), and how many are
-  left out. It either replies with a reason and
+  comment, the last, a person's latest and the worker's reply, always whole. Of the others,
+  newest first, it reads those that fit when the thread is held to about 8,000 bytes, or to less
+  when the threads together are long, and it is told how many are left out. It either replies
+  with a reason and
   resolves the thread, or asks the worker to address it in the next review round. The
   boss reviews each thread once per run and records the decision and reason in its audit
   log. A redo waits for a person if the worker declines it again or the round limit is

@@ -3,9 +3,11 @@
     {
       "id": "DECLINED-THREADS-LIMIT-5216",
       "area": "pull-requests",
-      "claim": "The boss's model is asked about declined review threads also when their discussions are long: each keeps whole its first comment, its last, a person's latest and the worker's reply, with the newest of the others that fit its part of the prompt, and its code, and says how many comments are left out (issue #5216).",
+      "claim": "The boss's model is asked about declined review threads also when their discussions are long: each keeps whole its first comment, its last, a person's latest and the worker's reply, with those of the others, newest first, that fit in its part of the room this leaves, and its code, and says how many comments are left out (issue #5216).",
       "tests": [
         "lib::signoff::declines_in_long_discussions_fit_the_prompt_with_their_ends_and_the_diff",
+        "lib::signoff::a_declined_thread_over_its_share_takes_the_room_of_optional_comments",
+        "lib::pulls::reviews::a_long_comment_left_out_of_a_prompt_keeps_the_shorter_ones_before_it",
         "lib::pulls::reviews::a_bots_thread_cut_for_a_prompt_keeps_the_request_and_the_reply_to_it"
       ]
     }
