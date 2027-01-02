@@ -745,7 +745,7 @@ async fn an_invalid_value_for_messages_to_code_owners_changes_nothing() {
         ),
         (
             json!({ "on": true, "mention_channel": false }),
-            "messages to code owners need a Teams channel while they are on",
+            "messages to code owners need a Teams channel or mail while they are on",
             json!("channel"),
         ),
     ] {
