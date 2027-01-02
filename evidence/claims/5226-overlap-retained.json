@@ -1,0 +1,29 @@
+{
+  "claims": [
+    {
+      "id": "PLAN-OVERLAP-STEP-FILES",
+      "area": "plans",
+      "claim": "A file that an overlap keeps only for a step left, after the pull request that changed it closed, leaves the overlap as that step ends or is skipped, also while another open pull request of the plan keeps the overlap in another file, and also when only GitHub said that the pull request closed.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_step_that_ends_takes_its_file_off_beside_another_open_pull_request",
+        "lib::ui::plan_overlaps::a_closing_only_github_told_of_counts_as_a_later_step_ends"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-OPENED-SINCE",
+      "area": "plans",
+      "claim": "A pull request a plan opens after an overlap with it was found keeps the overlap with its files as an earlier pull request of the plan closes, until it ends too.",
+      "tests": [
+        "lib::ui::plan_overlaps::a_pull_request_opened_since_keeps_the_overlap_as_the_first_closes"
+      ]
+    },
+    {
+      "id": "PLAN-OVERLAP-PULL-WAIT",
+      "area": "plans",
+      "claim": "Once an overlap is left with a plan's open pull request alone, it offers to wait for that pull request, where the plan can wait for pull requests of that repository.",
+      "tests": [
+        "lib::plan::waits::an_overlap_left_with_a_pull_request_alone_offers_to_wait_for_it"
+      ]
+    }
+  ]
+}

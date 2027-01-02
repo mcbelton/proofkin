@@ -208,6 +208,7 @@ fn show(s: &AppState, id: &str, steps: &HashMap<String, u64>) {
             s.update_task(*task, |t| t.retry = retry);
         }
     }
+    plan_controls::show_actions_of_run(s, id);
 }
 
 /// How often the boss looks for a change to its owner's settings, as `proofkin plan

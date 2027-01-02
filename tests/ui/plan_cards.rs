@@ -129,6 +129,24 @@ fn several_overlaps_show_as_one_line_and_details_list_each_with_run_after_it() {
     plan_card_case("overlaps");
 }
 
+/// Issue #5226: a running plan's card offers each action only while the boss says it changes
+/// something (two steps left or one, a pull request step or another that runs, one that may wait
+/// for room again, a plan that waits, is paused or ended), and each step keeps its own Move….
+/// As its last step starts, its overlaps become one line naming what its pull request may
+/// conflict with, gone with the last of them.
+#[test]
+fn a_plans_card_offers_only_the_actions_that_change_something_now() {
+    plan_card_case("actions");
+}
+
+/// Issue #5226: when the action that has the focus goes from a plan's card, also while its request
+/// is being sent, the card's heading has it; a control that stays, or one the person went on to,
+/// keeps it, and with no focus on the card none is taken.
+#[test]
+fn an_action_that_goes_from_a_plans_card_gives_the_focus_to_its_heading() {
+    plan_card_case("focus");
+}
+
 /// Issue #1171: a plan card's Issue button names the plan's own issue (a step's `issue=`), and
 /// the issue the boss keeps its record in (`track:`) shows apart as Plan record #N.
 #[test]

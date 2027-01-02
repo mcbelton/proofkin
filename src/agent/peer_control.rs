@@ -1637,6 +1637,7 @@ mod tests {
             opening_warning: None,
             conflicts: None,
             patch_refused: None,
+            withdrawn: false,
             log: None,
             reporter: Default::default(),
             time_left: None,

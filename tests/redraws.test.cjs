@@ -834,7 +834,9 @@ async function tasksPlaceCases() {
     },
   });
   const plan = (id, more = {}) => task(id * 10, "running", {
-    plan: id, step: "build", paused: { overlaps: [{ plan: 900, message: "Plan 900 changes it too", files: ["a.rs"] }] }, ...more,
+    plan: id, step: "build", paused: { overlaps: [{ plan: 900, message: "Plan 900 changes it too", files: ["a.rs"] }] },
+    // What the agent says the plan can be told now (#5226).
+    plan_run: { actions: ["pause", "cancel"] }, ...more,
   });
   const plans = Array.from({ length: 60 }, (_, i) => plan(100 + i));
   sandbox.state.tasks = plans;
