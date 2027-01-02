@@ -635,6 +635,8 @@ one line, and a `MISS` ends with the command or the sentence that helps:
 | `16.20.2 is too old: it needs 18.0.0 or later` | The first one on `PATH` is too old. | Update it. |
 | `it didn't answer in 60 seconds and was stopped` | It hangs in the sandbox. | Try again when the machine is less busy, then install it again. |
 | `it said no version` | Another program of that name answered, or the tool failed. | Install the tool as the line says, or install it again. |
+| ``it starts in the sandbox, but `python3` doesn't run it`` | The chosen Python works by its full path, but a model that types `python3` gets another program or none. Until both names run it, a Python that worked before stays in use. | Let Proofkin write in `tools\python3` beside the program or in `%LOCALAPPDATA%\proofkin\tools\python3`, with no link or credential store there, and have your security program allow the `python3` in it. |
+| ``it starts in the sandbox, but `python` doesn't run it`` | The same of `python`. | Remove any other `python` from the folders of PowerShell 7 and Node.js, which come first on the shell's `PATH`, or install Python for all users again. |
 | `it said its version but failed` | The tool starts but is broken. | Install it again. |
 | `it said its version, but not whether its command succeeded` | The Copilot CLI didn't say how the command ended, so the tool isn't known to work. While the machine has a PowerShell 7 that will do, the worker still takes steps with a shell. | Update the Copilot CLI. |
 | `7.8.0-rc.1 is a preview: it needs a release` | The shell is a preview of PowerShell, which never counts. | The line's command, which installs a release for all users. |
@@ -658,6 +660,7 @@ written, it tries once an hour. Else it tries at its next start; `proofkin setup
 | `wrong checksum: …` | The download isn't the file this release names, so it wasn't unpacked. Try again, or on another network. Never work around it: if it goes on, [say so](https://github.com/mcbelton/proofkin/issues). |
 | `the disk is full`, `its folder can't be written` | Free some space; check that you may write in `tools` beside the program, and that nothing else is in the place of the tool's folder there: a link, a file or a folder that Proofkin didn't make. |
 | `its program is gone from its folder: a security program may have removed it` | Remove that version's folder, have the security program allow it, and try again. |
+| `its folder can't be used, as with a credential store in it: …` | Don't remove that version's folder: it may hold credentials. Look at what is in it, move what isn't the tool's elsewhere, and try again. |
 | `another Proofkin process kept its folder busy` | Try again. If it goes on, restart the process that hangs. |
 
 Nothing comes while [`bring_tools`](settings.md#bringing-the-tools-a-models-shell-needs-bring_tools)

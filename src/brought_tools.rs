@@ -109,6 +109,8 @@ pub enum Reason {
     Busy,
     /// Its folder is there without its program.
     NoProgram,
+    /// Its folder is there but can't be used, and may hold what isn't the tool's.
+    Unusable,
 }
 
 /// How soon a running worker tries again to bring a tool that couldn't be brought.
@@ -127,7 +129,11 @@ impl Reason {
                 Some(Again::Soon)
             }
             Self::NoSpace | Self::NotWritable => Some(Again::Seldom),
-            Self::TooLarge | Self::WrongChecksum | Self::BadArchive | Self::NoProgram => None,
+            Self::TooLarge
+            | Self::WrongChecksum
+            | Self::BadArchive
+            | Self::NoProgram
+            | Self::Unusable => None,
         }
     }
 }
@@ -158,6 +164,10 @@ impl BringError {
             Reason::Busy => "another Proofkin process kept its folder busy",
             Reason::NoProgram => {
                 "its program is gone from its folder: a security program may have removed it"
+            }
+            Reason::Unusable => {
+                "its folder can't be used, as with a credential store in it: look at what is in it, \
+                 and don't remove it"
             }
             _ => &self.text,
         };
@@ -246,21 +256,33 @@ pub fn remove_older(name: &str, version: &str, tools: &Path) -> io::Result<Older
         return Ok(older);
     };
     place.remove_leftovers();
-    for entry in fs::read_dir(&place.dir)? {
-        let Some(found) = entry?.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !found.starts_with(|c: char| c.is_ascii_digit())
-            || numbers(&found) >= numbers(version)
-            || !place.has(&found)
-        {
-            continue;
-        }
+    for found in older_there(name, version, tools)? {
         match place.remove(&found) {
             Ok(true) => older.removed.push(found),
             Ok(false) => older.kept.push((found, "in use".to_owned())),
             // On Windows, also a program that still runs from it without holding it.
             Err(error) => older.kept.push((found, error.to_string())),
+        }
+    }
+    Ok(older)
+}
+
+/// The versions of the tool `name` in the folder `tools` that [`remove_older`] would remove.
+pub(crate) fn older_there(name: &str, version: &str, tools: &Path) -> io::Result<Vec<String>> {
+    let place = Place::new(name, tools);
+    let mut older = Vec::new();
+    if !is_folder(&place.dir) {
+        return Ok(older);
+    }
+    for entry in fs::read_dir(&place.dir)? {
+        let Some(found) = entry?.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if found.starts_with(|c: char| c.is_ascii_digit())
+            && numbers(&found) < numbers(version)
+            && place.has(&found)
+        {
+            older.push(found);
         }
     }
     Ok(older)

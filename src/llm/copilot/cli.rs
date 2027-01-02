@@ -398,7 +398,8 @@ pub(super) const PYTHON_HOME: &str = "PYTHONHOME";
 /// The `PATH` and the machine's own `PYTHONHOME`, `python_home`, of the MCP servers the Copilot CLI
 /// starts, the checks tool among them, where `tools` put a Python first on its `PATH`: they run
 /// outside the sandbox, and there `python` stays the machine's, as in the checks after the model,
-/// with the packages it may have (#4894). Empty: they have the CLI's own.
+/// with the packages it may have (#4894). Empty: they have the CLI's own. One that isn't Unicode,
+/// which the CLI can't be told, is an error: left out, they would have the shell's.
 pub(super) async fn servers_env(
     tools: &BuildTools,
     rust: &RustToolchain,
@@ -417,8 +418,18 @@ pub(super) async fn servers_env(
     let theirs = env.into_iter().find(|(name, _)| name == "PATH");
     let path = theirs.map(|(_, path)| path).or(path);
     let values = [("PATH", path), (PYTHON_HOME, python_home)];
-    let text = |(name, value): (_, Option<OsString>)| Some((name, value?.into_string().ok()?));
-    Ok(values.into_iter().filter_map(text).collect())
+    let mut servers = Vec::new();
+    for (name, value) in values {
+        match value.map(OsString::into_string) {
+            Some(Ok(value)) => servers.push((name, value)),
+            Some(Err(_)) => bail!(
+                "{name} has characters that aren't valid Unicode, so MCP servers can't be given \
+                 it: correct it, then start Proofkin again"
+            ),
+            None => {}
+        }
+    }
+    Ok(servers)
 }
 
 /// `mcp`, with each of the variables `env` ([`servers_env`]) for each server that doesn't set it
@@ -1233,6 +1244,27 @@ mod tests {
         assert_eq!(env_with_overrides(inherited.clone(), &env), inherited);
         let servers = servers_env(&none, &rust, Some(path), home).await.unwrap();
         assert_eq!(with_env(&mcp, &servers), mcp);
+    }
+
+    /// Issue #4894: left out, the servers would run the shell's Python without a word.
+    #[tokio::test]
+    async fn a_path_or_pythonhome_mcp_servers_cant_be_given_is_an_error_that_names_it() {
+        use crate::llm::policy::tools::{PYTHON, tests::FakeMachine};
+
+        #[cfg(windows)]
+        let odd: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x43, 0xD800]);
+        #[cfg(not(windows))]
+        let odd: OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0x43, 0xFF]);
+        let machine = FakeMachine::new();
+        machine.bring(&PYTHON);
+        let tools = BuildTools::locate(None, Some(&machine.search(true)));
+        let (rust, fine) = (RustToolchain::default(), OsString::from("fine"));
+        for (path, home, named) in [(&odd, &fine, "PATH"), (&fine, &odd, PYTHON_HOME)] {
+            let (path, home) = (Some(path.clone()), Some(home.clone()));
+            let error = servers_env(&tools, &rust, path, home).await.unwrap_err();
+            let says = format!("{named} has characters that aren't valid Unicode");
+            assert!(error.to_string().starts_with(&says), "{error:#}");
+        }
     }
 
     #[tokio::test]

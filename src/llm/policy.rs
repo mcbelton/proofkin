@@ -961,6 +961,16 @@ impl BuildTools {
         folders
     }
 
+    /// `granted` without the folders of Python and its `python3` that have a credential store now:
+    /// one may have come since those were granted.
+    pub(super) fn without_credentials(&self, mut granted: Vec<PathBuf>) -> Vec<PathBuf> {
+        let now = (PYTHON.folders)(&RustToolchain::default(), self);
+        let python = self.python.iter().map(|found| &found.folder);
+        let own: Vec<_> = python.chain(&self.python3).collect();
+        granted.retain(|folder| !own.contains(&folder) || now.contains(folder));
+        granted
+    }
+
     /// The Python the shell has, if its folder is among `granted`, what the sandbox may read and
     /// run.
     pub(super) fn granted_python(&self, granted: &[PathBuf]) -> Option<&FoundTool> {

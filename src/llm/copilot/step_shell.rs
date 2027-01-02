@@ -2,6 +2,7 @@
 //! with a step's sandbox, environment and permission checks, in which Proofkin runs commands of
 //! its own ([`crate::tool_check`]). It is signed in as nobody and asks no model anything.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,14 +90,12 @@ impl StepShell {
     pub(crate) async fn open() -> Result<Self> {
         let started = crate::awake::timeout(START_LIMIT, async {
             let scratch = Scratch::new()?;
-            let mut env = vec![("COPILOT_HOME".to_owned(), scratch.home().into_os_string())];
             let (tools, held) = BuildTools::held(BuildTools::to_check).await?;
-            // Looked up once: what may be granted can change while the CLI starts.
-            let granted = granted_folders(&tools);
-            let (rust, path) = (RustToolchain::from_env(), std::env::var_os("PATH"));
-            env.extend(shell_env_granted(&tools, &rust, path, &granted).await?);
-            let started = start_client(|program| client_options(program, &env, None)).await?;
-            let shell = Self::on(started.client, scratch, &tools, &granted).await?;
+            let start = |env: Vec<_>| async move {
+                let started = start_client(|program| client_options(program, &env, None)).await?;
+                Ok(started.client)
+            };
+            let shell = Self::with_cli(scratch, &tools, granted_folders, start).await?;
             Ok(Self {
                 _held: held,
                 ..shell
@@ -106,6 +105,24 @@ impl StepShell {
             let limit = START_LIMIT.as_secs();
             format!("the Copilot CLI didn't start a shell in {limit} seconds")
         })?
+    }
+
+    /// One of the CLI that `start` starts with the environment it is given. What may be `granted`
+    /// of `tools` is looked up once, before: it can change while the CLI starts. A credential store
+    /// that comes meanwhile still takes its folder out.
+    async fn with_cli<S: Future<Output = Result<Client>>>(
+        scratch: Scratch,
+        tools: &BuildTools,
+        granted: impl Fn(&BuildTools) -> Vec<PathBuf>,
+        start: impl FnOnce(Vec<(String, OsString)>) -> S,
+    ) -> Result<Self> {
+        let granted = granted(tools);
+        let (rust, path) = (RustToolchain::from_env(), std::env::var_os("PATH"));
+        let mut env = vec![("COPILOT_HOME".to_owned(), scratch.home().into_os_string())];
+        env.extend(shell_env_granted(tools, &rust, path, &granted).await?);
+        let client = start(env).await?;
+        let granted = tools.without_credentials(granted);
+        Self::on(client, scratch, tools, &granted).await
     }
 
     /// One of `client`, whose CLI started with `tools`, and with those among `granted` on its
@@ -446,25 +463,29 @@ mod tests {
             python: Some(python.clone()),
             ..BuildTools::default()
         };
-        let now = granted_folders(&tools);
-        assert!(now.contains(&folder));
-        let without: Vec<_> = now
-            .iter()
-            .filter(|path| **path != folder)
-            .cloned()
-            .collect();
-        for (granted, is_granted) in [(now, true), (without, false)] {
-            let rust = RustToolchain::default();
-            let env = shell_env_granted(&tools, &rust, None, &granted).await;
-            let on_path = env.unwrap().into_iter().any(|(name, value)| {
+        for is_granted in [true, false] {
+            let now = std::cell::Cell::new(is_granted);
+            let granted = |tools: &BuildTools| {
+                let mut granted = granted_folders(tools);
+                assert!(granted.contains(&folder));
+                granted.retain(|path| now.get() || *path != folder);
+                granted
+            };
+            let (client, asked) = fake_cli(true, |_| None);
+            let mut started_with = Vec::new();
+            let start = |env| {
+                started_with = env;
+                now.set(!is_granted);
+                async { Ok(client) }
+            };
+            let shell = StepShell::with_cli(Scratch::new().unwrap(), &tools, granted, start);
+            let shell = shell.await.unwrap();
+            assert_ne!(now.get(), is_granted, "it changed as the CLI started");
+
+            let on_path = started_with.into_iter().any(|(name, value)| {
                 name == "PATH" && std::env::split_paths(&value).any(|path| path == folder)
             });
             assert_eq!(on_path, is_granted);
-
-            let (client, asked) = fake_cli(true, |_| None);
-            let scratch = Scratch::new().unwrap();
-            let shell = StepShell::on(client, scratch, &tools, &granted);
-            let shell = shell.await.unwrap();
             assert_eq!(shell.python(), is_granted.then_some(&python));
             let created = requests(&asked, "session.create").remove(0);
             let sandbox = &created["permissions"]["sandbox"]["userPolicy"]["filesystem"];
@@ -472,6 +493,39 @@ mod tests {
             let reads = reads.is_some_and(|reads| reads.contains(&json!(folder)));
             assert_eq!(reads, is_granted);
         }
+    }
+
+    /// Issue #4894: the sandbox would read the store with the rest of the folder.
+    #[tokio::test]
+    async fn a_python_isnt_granted_when_a_credential_store_came_as_its_cli_started() {
+        use crate::llm::policy::tools::tests::FakeMachine;
+        let machine = FakeMachine::new();
+        let folder = machine.install("Program Files/Python313", "python.exe", "");
+        let python = FoundTool {
+            folder: folder.clone(),
+            version: [3, 13, 1],
+            brought: false,
+        };
+        let tools = BuildTools {
+            python: Some(python),
+            ..BuildTools::default()
+        };
+        let (client, asked) = fake_cli(true, |_| None);
+        let granted = |tools: &BuildTools| {
+            let granted = granted_folders(tools);
+            assert!(granted.contains(&folder));
+            granted
+        };
+        let start = |_| {
+            std::fs::create_dir(folder.join(".aws")).unwrap();
+            async { Ok(client) }
+        };
+        let shell = StepShell::with_cli(Scratch::new().unwrap(), &tools, granted, start);
+        assert_eq!(shell.await.unwrap().python(), None);
+        let created = requests(&asked, "session.create").remove(0);
+        let sandbox = &created["permissions"]["sandbox"]["userPolicy"]["filesystem"];
+        let reads = sandbox["readonlyPaths"].as_array();
+        assert!(!reads.is_some_and(|reads| reads.contains(&json!(folder))));
     }
 
     #[tokio::test]

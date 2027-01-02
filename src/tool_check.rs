@@ -127,7 +127,16 @@ impl Why {
                 "install Bubblewrap (bwrap), e.g. sudo apt install bubblewrap"
             }
             Why::NoSandbox | Why::NotSandboxed | Why::NoEnd => UPDATE_CLI,
-            Why::NoShell | Why::NotBy(_) => "run `proofkin doctor` on it: it says why",
+            Why::NoShell => "run `proofkin doctor` on it: it says why",
+            Why::NotBy("python3") => {
+                "let Proofkin write in `tools\\python3` beside its program or in \
+                 `%LOCALAPPDATA%\\proofkin\\tools\\python3`, and have your security program allow \
+                 the `python3` there"
+            }
+            Why::NotBy(_) => {
+                "remove any other `python` from the folders of PowerShell 7 and Node.js, which come \
+                 first on the shell's `PATH`, or install Python for all users again"
+            }
             _ => tool.help,
         }
     }
@@ -253,6 +262,8 @@ async fn ask<F: Future<Output = Answer>>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Seen {
     Started,
+    /// It started, but the shell's `python` or `python3` isn't known to run it.
+    NotByName,
     NotStarted,
     /// It gave no answer, while another tool did.
     Hung,
@@ -318,6 +329,8 @@ async fn note_python<N: Future<Output = Option<FoundTool>>>(
             PYTHON.note_start(&asked, true);
             false
         }
+        // It doesn't take the place of one that is known to work.
+        Seen::NotByName => false,
         Seen::NotStarted => {
             PYTHON.note_start(&asked, false);
             !asked.found.brought && next().await.is_some()
@@ -406,11 +419,12 @@ async fn check_in<F: Future<Output = Answer>>(
 const WHICH_PYTHON: &str = "-c \"import os, sys; print('Python', sys.version); \
                             print(ascii(os.path.normcase(os.path.abspath(sys.base_prefix))))\"";
 
-/// The line on its installation in what a Python `said` to [`WHICH_PYTHON`].
+/// The line on its installation in what a Python `said` to [`WHICH_PYTHON`]. None without one:
+/// nothing says then which Python answered.
 fn installation(said: &str) -> Option<&str> {
     let mut lines = said.lines().map(str::trim);
     lines.find(|line| line.starts_with(PYTHON.before_version))?;
-    lines.next()
+    lines.next().filter(|line| !line.is_empty())
 }
 
 /// Asks the very `python` a shell was granted for its version with `run`, and `python` and
@@ -448,14 +462,20 @@ async fn ask_python<F: Future<Output = Answer>>(
         }
     };
     let wrong = NAMES.into_iter().zip(&named).find_map(|(name, answer)| {
-        let same = || installation(&answer.said) == installation(&own.said);
+        let same = || {
+            let own = installation(&own.said);
+            own.is_some() && installation(&answer.said) == own
+        };
         match judge(&PYTHON, answer, on_machine) {
             Ok(theirs) if theirs == version && same() => None,
             Err(why) if why.no_answer() => Some(why),
             _ => Some(Why::NotBy(name)),
         }
     });
-    (wrong.map_or(Ok(version), Err), Seen::Started)
+    match wrong {
+        Some(why) => (Err(why), Seen::NotByName),
+        None => (Ok(version), Seen::Started),
+    }
 }
 
 /// `program` as PowerShell takes it literally: in its quotes, of which it knows these. With an
@@ -578,6 +598,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+    use crate::llm::policy::BuildTools;
     use crate::llm::policy::tools::{
         GIT, MSVC, NODE, POWERSHELL, WINDOWS_SDK, no_powershell, tests::FakeMachine,
     };
@@ -845,10 +866,15 @@ mod tests {
         (reports.remove(1), checks.get())
     }
 
+    /// What a Python of this `version` answers, by whichever name.
+    fn works(version: &str) -> Answer {
+        said(&format!("Python {version}\r\n'c:\\\\python'\r\n"), 0)
+    }
+
     /// The machine's own Python answers `own`, Proofkin's copy that it works.
     fn or_copy(own: Answer) -> impl Fn(&str, Option<&FoundTool>) -> Answer {
         move |_, python| match python.is_some_and(|python| python.brought) {
-            true => said("Python 3.13.18", 0),
+            true => works("3.13.18"),
             false => own.clone(),
         }
     }
@@ -873,7 +899,7 @@ mod tests {
             let found = PYTHON.search(&machine.search(true));
             found.map(|found| (found.folder, found.brought))
         };
-        let starts = or_copy(said("Python 3.13.1", 0));
+        let starts = or_copy(works("3.13.1"));
         let (line, checks) = python_line(&machine, None, starts).await;
         assert!(line.ok && checks == 1, "{line:?}");
         assert_eq!(of(&machine), Some((own, false)));
@@ -911,7 +937,7 @@ mod tests {
             asked.borrow_mut().push(command.to_owned());
             match python == Some(&older) {
                 true => denied(),
-                false => said("Python 3.13.1", 0),
+                false => works("3.13.1"),
             }
         };
         let (line, checks) = python_line(&machine, Some(&older), answers).await;
@@ -940,7 +966,7 @@ mod tests {
         let once = |_: &str, _: Option<&FoundTool>| {
             times.set(times.get() + 1);
             match times.get() > 3 {
-                true => said("Python 3.13.1", 0),
+                true => works("3.13.1"),
                 false => hung(),
             }
         };
@@ -960,8 +986,8 @@ mod tests {
         let own = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
         let found = PYTHON.search(&machine.search(true)).unwrap();
         for (minutes, before, after) in [
-            (1, denied(), said("Python 3.13.1", 0)),
-            (2, said("Python 3.13.1", 0), denied()),
+            (1, denied(), works("3.13.1")),
+            (2, works("3.13.1"), denied()),
         ] {
             let asked = Cell::new(0);
             let answers = |_: &str, _: Option<&FoundTool>| {
@@ -1011,6 +1037,7 @@ mod tests {
             said(store, 1),
             said("Python 3.12.1\r\n'c:\\\\python313'\r\n", 0),
             said("Python 3.13.1\r\n'c:\\\\another'\r\n", 0),
+            said("Python 3.13.1\r\n", 0),
         ] {
             let answers =
                 |command: &str, _: Option<&FoundTool>| match command.starts_with("python3") {
@@ -1023,6 +1050,45 @@ mod tests {
             assert_eq!(line.why.as_deref(), Some(why));
             assert!(PYTHON.starts(&found), "the install itself is fine");
         }
+        let (line, _) = python_line(&machine, None, |_, _| said("Python 3.13.1", 0)).await;
+        assert!(!line.ok, "none says which one it is: {line:?}");
+    }
+
+    /// Issue #4894: doctor mustn't send its reader to doctor, nor a boss get only a part.
+    #[test]
+    fn what_helps_a_python_that_its_names_dont_run_is_something_to_do() {
+        for (name, part) in [("python", "PATH"), ("python3", "%LOCALAPPDATA%")] {
+            let line = report(&PYTHON, Err(Why::NotBy(name)), Outside::default());
+            let help = line.help.clone().unwrap();
+            assert!(help.contains(part) && !help.contains("doctor"), "{help}");
+            assert_eq!(cleaned(vec![line.clone()]), [line]);
+        }
+    }
+
+    /// Issue #4894: a model's `python3` works with the copy, and wouldn't with the new one.
+    #[tokio::test]
+    async fn a_python_that_its_names_dont_run_doesnt_take_the_place_of_one_that_works() {
+        let machine = FakeMachine::new();
+        let copy = machine.bring(&PYTHON);
+        let (line, _) = python_line(&machine, None, or_copy(denied())).await;
+        assert!(line.ok && line.brought, "{line:?}");
+        machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let used = || {
+            let tools = BuildTools::locate(None, Some(&machine.search(true)));
+            tools.python.unwrap().folder
+        };
+        for other in [denied(), hung()] {
+            let answers =
+                |command: &str, _: Option<&FoundTool>| match command.starts_with("python3") {
+                    true => other.clone(),
+                    false => works("3.13.1"),
+                };
+            let (line, checks) = python_line(&machine, None, answers).await;
+            assert!(!line.ok && !line.brought && checks == 1, "{line:?}");
+            assert_eq!(used(), copy);
+        }
+        python_line(&machine, None, or_copy(works("3.13.1"))).await;
+        assert_ne!(used(), copy, "both names run it now");
     }
 
     /// One that the shell check refused would never answer.

@@ -270,8 +270,9 @@ administrator rights:
   `tools\python\<version>` beside the installed
   program (`%LOCALAPPDATA%\proofkin\bin\tools\…` with the installer's default folder), one copy
   for all profiles, each with its own license. After an upgrade an older version that will do is
-  used until the new one is there, and goes once no run uses it. Proofkin removes only versions
-  it brought itself.
+  used until the new one is there, and goes once no run uses it. Where the machine has a Python of
+  its own, an older copy of Python stays until that one started in the model's sandbox. Proofkin
+  removes only versions it brought itself.
 - **If a download fails,** the agent starts all the same and says why. When the reason may pass
   (no network, a broken, refused or blocked download, a busy folder), it tries again while it
   runs: after 5 minutes, then after twice as long each time, up to an hour, unless `bring_tools`
@@ -316,14 +317,15 @@ the only one, Proofkin brings its copy meanwhile.
 Python for Windows has no `python3`, so Proofkin makes one in `tools\python3` beside the program,
 or in `%LOCALAPPDATA%\proofkin\tools\python3` where it can't write there. It is the launcher that
 Python's own `venv` module puts in a virtual environment, or two small scripts for a Python without
-that module. A `python3.exe` beside the chosen Python is used only if it is the same program, not a
-link to one in another folder.
+that module or whose launcher is a link to another folder. A `python3.exe` beside the chosen Python
+is used only if it is the same program, not a link to one in another folder.
 
 - **What it is for:** the standard library only, such as running a script the model wrote to a
   file. There is no `pip install`, as the sandbox has no network. Proofkin doesn't set up
   project packages or virtual environments.
 - **The sandbox:** may read and run the chosen Python's own folder, and that of the `python3` made
-  for it, never write them, and never a folder that is or holds a credential store.
+  for it, never write them. A folder with a home folder's credential store at its top is never
+  used. Proofkin doesn't look for stores deeper in it, so keep no credentials there.
   The command check lets that program through by its full path, and no other file in its folder.
 - **Your own Python stays** where it was on the `PATH` of what runs outside the sandbox: your MCP
   servers and the checks, also those a model runs while it works. They keep your `PYTHONHOME` too.

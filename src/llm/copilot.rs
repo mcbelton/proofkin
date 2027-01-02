@@ -42,7 +42,9 @@ use crate::protocol::{ActivityCheck, ActivityCheckStatus};
 
 pub(crate) use cli::UPDATE_CLI;
 pub use cli::{CliCheck, check_cli, find_copilot_cli};
-use cli::{client_options, first_powershell, servers_env, shell_env, start_client, with_env};
+use cli::{
+    client_options, first_powershell, servers_env, shell_env_granted, start_client, with_env,
+};
 use outputs::{PrivateOutputs, SHOWN, cut_to, shared_folders, was_cut};
 use permissions::{
     AccessPolicy, TaskHooks, mcp_servers, mcp_tool_allowlist, patch_text, session_server,
@@ -464,6 +466,9 @@ pub struct CopilotBackend {
     /// started: its `PATH` is fixed since, so its sessions' sandboxes let them read these. A run
     /// on a machine that has others by now needs another one ([`renewal`]).
     tools: BuildTools,
+    /// The folders of `tools` its `PATH` starts with ([`BuildTools::first_on_path`]): those its
+    /// models' sandbox could be granted when it started. It needs another one once they change.
+    on_path: Vec<PathBuf>,
     /// The variables of its sessions' MCP servers that aren't its own ([`servers_env`]).
     servers_env: Vec<(&'static str, String)>,
     /// On Windows, the PowerShell 7 its `PATH` starts with, which is its models' shell. Without
@@ -507,7 +512,9 @@ impl CopilotBackend {
         // Held before it starts, so that nothing removes them in between.
         let (tools, held) = BuildTools::held(BuildTools::from_env).await?;
         let (rust, path) = (RustToolchain::from_env(), std::env::var_os("PATH"));
-        let shell = shell_env(&tools, &rust, path.clone()).await?;
+        let granted = granted_folders(&tools);
+        let shell = shell_env_granted(&tools, &rust, path.clone(), &granted).await?;
+        let on_path = tools.first_on_path(&granted);
         let python_home = std::env::var_os(cli::PYTHON_HOME);
         let servers_env = servers_env(&tools, &rust, path, python_home).await?;
         let powershell = first_powershell(&shell, &tools);
@@ -531,6 +538,7 @@ impl CopilotBackend {
             signed_in_with: (creds.token, creds.host),
             signed_out: AtomicBool::new(false),
             tools,
+            on_path,
             servers_env,
             powershell,
             needs_powershell: cfg!(windows),
@@ -555,14 +563,19 @@ impl CopilotBackend {
     }
 
     /// Whether its models' shells have the tools in `folders`, the PowerShell 7, Node.js and
-    /// Python the machine has now.
+    /// Python the machine has now, and its `PATH` has those of them that their sandbox may be
+    /// granted now.
     pub(super) fn has_tools(&self, folders: &[PathBuf]) -> bool {
-        self.tools.shell_folders() == folders
+        let on_path = || self.tools.first_on_path(&granted_folders(&self.tools));
+        self.tools.shell_folders() == folders && self.on_path == on_path()
     }
 
-    /// Whether `python` runs in its models' shells ([`BuildTools::runs_python`]).
+    /// Whether `python` runs in its models' shells: it is on its `PATH`, and the sandbox of a
+    /// session that starts now may run it ([`BuildTools::runs_python`]).
     fn runs_python(&self) -> bool {
-        self.tools.runs_python(&granted_folders(&self.tools))
+        let python = self.tools.python.as_ref();
+        python.is_some_and(|python| self.on_path.contains(&python.folder))
+            && self.tools.runs_python(&granted_folders(&self.tools))
     }
 
     /// Whether its models' shell would be Windows PowerShell 5.1: it started without a
@@ -5088,7 +5101,7 @@ mod tests {
         let msvc = FakeMsvc::new(root.path());
         let tools = BuildTools::locate(Some(msvc.found()), None);
         assert_eq!(tools.compiler, Some(msvc.bin.join("cl.exe")));
-        let env = shell_env(&tools, &RustToolchain::default(), std::env::var_os("PATH"))
+        let env = cli::shell_env(&tools, &RustToolchain::default(), std::env::var_os("PATH"))
             .await
             .unwrap();
         let options = client_options(Path::new("copilot"), &env, None);

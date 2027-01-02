@@ -1300,7 +1300,8 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   the newest other one Proofkin brought that will do. A folder the sandbox refuses isn't put on
   `PATH` either.
   Proofkin looks for these folders before each Copilot run. When they aren't the ones the CLI
-  started with, new runs get another CLI, and the runs under way keep theirs; if no other one
+  started with, or the sandbox may now run others of them than the CLI has on its `PATH`, new runs
+  get another CLI, and the runs under way keep theirs; if no other one
   starts, new runs go on on the one there is, with the tools it started with: so the `PATH` of a
   model's shell and what its sandbox may run are always of the same tools. A CLI holds the copies
   it started with, which keeps them from being removed, and never starts with one that is being
@@ -1326,15 +1327,18 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
   Store's shortcut and a link to either never count, nor does a link to any folder but another
   `Python3…` one, as it may hold more than Python. One whose folder has a home folder's credential
   store at its top doesn't count either, Proofkin's copy and the `python3`'s folder included;
-  deeper ones aren't looked for. A Python installed while the agent runs is used
-  once a check saw it start, when another one did before. The sandbox may read and run, never write,
-  that Python's own folder and the one that holds only the `python3` made for it
+  deeper ones aren't looked for. Each session's grants look again, so one that came since the
+  Python was found keeps its folder out. A Python installed while the agent runs is used
+  once a check saw it start, by `python` and `python3` too, when another one did before. The
+  sandbox may read and run, never write, that Python's own folder and the one that holds only the `python3` made for it
   (`tools\python3\…` beside the program, or in `%LOCALAPPDATA%\proofkin` where that can't be
   written to), on the terms above; both come after PowerShell's and a brought Node.js's on `PATH`.
-  Proofkin makes no `python3` where a link leads elsewhere. A command may name that `python.exe` by
+  Proofkin makes no `python3` where a link leads elsewhere, nor from a launcher that a link has
+  outside that Python's folder. A command may name that `python.exe` by
   its full path, and no other file in its folder. The shell has no `PYTHONHOME`. What runs outside
   the sandbox, the MCP servers and the checks a model runs through `run_check`, is given the
-  machine's own `PATH`, without that Python first, and its `PYTHONHOME`.
+  machine's own `PATH`, without that Python first, and its `PYTHONHOME`. Where one of them isn't
+  valid Unicode, they can't be given it: the CLI doesn't start, and the error names the variable.
 - **A developer prompt's MSVC environment** (Copilot on Windows, issue #1524): in the
   sandbox, rustc and the `cc` crate in build scripts can't search for Visual Studio (its
   setup API, `vswhere` and the registry fail there), so a model's builds still stopped at

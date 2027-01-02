@@ -5,9 +5,9 @@
 
 use std::path::Path;
 
-use super::{BringError, Downloads, Older, Reason, bring_with, remove_older};
+use super::{BringError, Downloads, Older, Reason, bring_with, older_there, remove_older};
 use crate::housekeeping::size_text;
-use crate::llm::policy::tools::{Brought, FoundTool, Search, TOOLS, Tool};
+use crate::llm::policy::tools::{Brought, FoundTool, Search, TOOLS, Tool, has_credentials};
 use crate::resources::folder_size;
 
 /// What became of a tool ([`Machine::provide`]).
@@ -110,9 +110,7 @@ impl Machine {
             Err(error) => return State::Failed(error),
         };
         match self.look(tool, true).await {
-            state if lacks(&state) => {
-                State::Failed(without_program(brought, held.dir()).about(&copy))
-            }
+            state if lacks(&state) => State::Failed(wont_do(brought, held.dir()).about(&copy)),
             state => state,
         }
     }
@@ -131,31 +129,48 @@ impl Machine {
 
     /// Removes the older copies of each tool this machine has now, once nothing uses them, and
     /// says for each tool what became of them. They stay while one of them is the copy in use,
-    /// as the version this release names isn't there. It blocks.
+    /// as the version this release names isn't there, and while the machine's own may yet turn
+    /// out not to start in the sandbox ([`Tool::may_not_start`]): one of them would then take its
+    /// place. It blocks.
     pub fn remove_older(&self) -> Vec<(&'static Tool, Older)> {
         let Some(tools) = self.search.tools.as_deref() else {
             return Vec::new();
         };
         self.tools()
-            .filter(|(tool, brought)| {
-                let found = tool.search(&self.search);
-                found.is_some_and(|found| !brought.is_other(&found))
-            })
             .filter_map(|(tool, brought)| {
-                let older = remove_older(brought.name, brought.version, tools).ok()?;
+                let found = tool.search(&self.search);
+                let found = found.filter(|found| !brought.is_other(found))?;
+                let (name, version) = (brought.name, brought.version);
+                if !tool.may_not_start(&found) {
+                    return Some((tool, remove_older(name, version, tools).ok()?));
+                }
+                let why = "the machine's own isn't known to start in the sandbox";
+                let kept = older_there(name, version, tools).ok()?.into_iter();
+                let older = Older {
+                    kept: kept.map(|version| (version, why.to_owned())).collect(),
+                    ..Older::default()
+                };
                 Some((tool, older))
             })
             .collect()
     }
 }
 
-fn without_program(brought: &Brought, folder: &Path) -> BringError {
+/// Why the copy of `brought` in `folder` won't do. Only one without its program, and without a
+/// credential store, is to be removed.
+fn wont_do(brought: &Brought, folder: &Path) -> BringError {
     let (program, shown) = (brought.program, folder.display());
-    let why = match folder.join(program).is_file() {
-        true => format!("{shown} can't be used, as with a credential store in it"),
-        false => format!("{program} isn't in {shown}: a security program may have removed it"),
-    };
-    let text = format!("{why}. Remove that folder, then try again");
+    if folder.join(program).is_file() || has_credentials(folder) {
+        let text = format!(
+            "{shown} can't be used, as with a credential store in it. Don't remove it: look at \
+             what is in it, move what isn't the tool's elsewhere, then try again"
+        );
+        return BringError::new(Reason::Unusable, text);
+    }
+    let text = format!(
+        "{program} isn't in {shown}: a security program may have removed it. Remove that folder, \
+         then try again"
+    );
     BringError::new(Reason::NoProgram, text)
 }
 
@@ -348,6 +363,31 @@ pub(crate) mod tests {
         assert_eq!(removed(), ["7.5.0"]);
     }
 
+    /// Issue #4894: with no network, the older copy is all there is if the machine's own fails.
+    #[tokio::test]
+    async fn an_older_python_stays_until_the_machines_own_started_in_the_sandbox() {
+        let fixture = Fixture::python(false).await;
+        let fake = &fixture.fake;
+        let older = fake.bring_version(&PYTHON, "3.12.1");
+        fake.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let machine = fixture.machine(true);
+        let find = || PYTHON.search(&fake.search(true)).unwrap();
+        let own = PYTHON.asked(&find());
+        assert!(!own.found.brought);
+
+        // It is left to look at again.
+        let unchecked = machine.remove_older().remove(0).1;
+        assert!(unchecked.removed.is_empty());
+        assert_eq!(unchecked.kept[0].0, "3.12.1");
+        PYTHON.note_start(&own, false);
+        assert!(machine.remove_older().is_empty());
+        assert_eq!(find().folder, older);
+
+        PYTHON.note_start(&own, true);
+        assert_eq!(machine.remove_older()[0].1.removed, ["3.12.1"]);
+        assert!(!older.exists());
+    }
+
     #[tokio::test]
     async fn nothing_is_brought_when_turned_off_nor_on_linux_and_macos() {
         let fixture = Fixture::new(true).await;
@@ -373,6 +413,32 @@ pub(crate) mod tests {
         assert_eq!(error.reason, Reason::NoProgram);
         let shown = folder.display().to_string();
         assert!(error.to_string().contains(&shown), "{error}");
+        assert!(error.to_string().contains("Remove that folder"), "{error}");
         assert!(!error.for_peers().contains(&shown), "{error:?}");
+    }
+
+    /// Issue #4894: whoever does what it says must not lose credentials.
+    #[tokio::test]
+    async fn a_copy_with_a_credential_store_in_it_is_never_to_be_removed() {
+        let fixture = Fixture::python(true).await;
+        let folder = fixture.fake.bring(&PYTHON);
+        std::fs::create_dir(folder.join(".aws")).unwrap();
+        for has_program in [true, false] {
+            if !has_program {
+                std::fs::remove_file(folder.join("python.exe")).unwrap();
+            }
+            let states = fixture.provide(true, true).await;
+            let State::Failed(error) = &states[0].1 else {
+                panic!("{:?}", states[0]);
+            };
+            assert_eq!(error.reason, Reason::Unusable);
+            let shown = folder.display().to_string();
+            assert!(error.to_string().contains(&shown), "{error}");
+            assert!(!error.for_peers().contains(&shown), "{error:?}");
+            for said in [error.to_string(), error.for_peers()] {
+                assert!(said.to_lowercase().contains("don't remove it"), "{said}");
+                assert!(!said.contains("Remove that folder"), "{said}");
+            }
+        }
     }
 }

@@ -266,9 +266,13 @@ pub static PYTHON: Tool = Tool {
             },
         ],
     }),
+    // A credential store may have come since they were found.
     folders: |_, tools| {
         let python = tools.python.iter().map(|tool| &tool.folder);
-        python.chain(&tools.python3).cloned().collect()
+        let python = python.filter(|folder| !has_credentials(folder));
+        let python3 = tools.python3.iter();
+        let python3 = python3.filter(|folder| !python3_has_credentials(folder));
+        python.chain(python3).cloned().collect()
     },
     first_on_path: |tools| tools.python.as_ref(),
     // `python --version` answers without the standard library, which every script needs.
@@ -487,7 +491,7 @@ fn python3_in(python: &FoundTool, tools: &Path) -> std::io::Result<PathBuf> {
     };
     let folder = real_folder(real_folder(tools.join("python3"))?.join(key))?;
     let on_path = real_folder(folder.join(PYTHON3_ON_PATH))?;
-    if has_credentials(&folder) || has_credentials(&on_path) {
+    if python3_has_credentials(&folder) {
         let text = format!("{} has a credential store", folder.display());
         return Err(std::io::Error::new(ErrorKind::InvalidInput, text));
     }
@@ -501,6 +505,11 @@ fn python3_in(python: &FoundTool, tools: &Path) -> std::io::Result<PathBuf> {
         return Err(std::io::Error::new(ErrorKind::InvalidInput, text));
     }
     Ok(real)
+}
+
+/// Whether `folder`, one of [`python3_for`], has a credential store ([`has_credentials`]).
+fn python3_has_credentials(folder: &Path) -> bool {
+    has_credentials(folder) || has_credentials(&folder.join(PYTHON3_ON_PATH))
 }
 
 /// Has the file `name` in `folder` hold `holds`, and be no link.
@@ -527,13 +536,17 @@ fn put_file(folder: &Path, name: &str, holds: &[u8]) -> std::io::Result<()> {
 
 /// The `python3` of a virtual environment of `python`, which its own `venv` module makes of the
 /// same two files: a signed program that passes every argument on as it is, and a file that names
-/// `python`'s folder, in UTF-8. None when `python` came without that module.
+/// `python`'s folder, in UTF-8. None when `python` came without that module, or a link leads to
+/// them from outside `python`'s folder: that program is another's.
 fn venv_launcher(python: &FoundTool) -> Option<Vec<Python3File>> {
     let programs = python.folder.join("Lib/venv/scripts/nt");
+    let own = std::fs::canonicalize(&python.folder).ok()?;
+    let read = |name: &&str| {
+        let real = std::fs::canonicalize(programs.join(name)).ok()?;
+        is_within(&real, &own).then(|| std::fs::read(&real).ok())?
+    };
     // Python 3.13 gave it a name of its own.
-    let launcher = ["venvlauncher.exe", "python.exe"]
-        .iter()
-        .find_map(|name| std::fs::read(programs.join(name)).ok())?;
+    let launcher = ["venvlauncher.exe", "python.exe"].iter().find_map(read)?;
     let home = python.folder.to_str()?;
     let says = format!("home = {home}\r\ninclude-system-site-packages = true\r\n");
     Some(vec![
@@ -833,6 +846,13 @@ impl Tool {
         matches!(self.start_of(found), Some(Start::Hung(_)))
     }
 
+    /// Whether `found` is the machine's own Python, the one tool whose start is noted, and no check
+    /// saw it start in the sandbox: Proofkin's copy may have to take its place.
+    pub(crate) fn may_not_start(&self, found: &FoundTool) -> bool {
+        let is_noted = self.name == PYTHON.name && !found.brought;
+        is_noted && self.start_of(found) != Some(Start::Started)
+    }
+
     /// Whether the machine's own `found` hung in the last check in the sandbox, and no copy of
     /// Proofkin's is there to come before it.
     pub(crate) fn needs_copy(&self, found: &FoundTool, search: &Search) -> bool {
@@ -988,7 +1008,7 @@ fn for_all_users(program_files: &Path, folder: &str, named: &str, program: &str)
 }
 
 /// Whether `folder` has one of a home folder's credential stores at its top, or a link there.
-fn has_credentials(folder: &Path) -> bool {
+pub(crate) fn has_credentials(folder: &Path) -> bool {
     let there = |name: &&str| std::fs::symlink_metadata(folder.join(name)).is_ok();
     super::HOME_SECRETS.iter().any(there)
 }
@@ -1666,6 +1686,30 @@ pub(crate) mod tests {
         assert_eq!(located(&machine).python.unwrap().folder, older);
     }
 
+    /// Issue #4894: as between a run's look for its tools and its session.
+    #[test]
+    fn a_python_found_before_a_credential_store_came_is_granted_no_more() {
+        use crate::llm::policy::HOME_SECRETS;
+        let machine = FakeMachine::new();
+        let folder = machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let tools = located(&machine);
+        let python3 = tools.python3.clone().unwrap();
+        let both = [folder.clone(), python3.clone()];
+        for (at, left) in [
+            (folder.clone(), &both[1..]),
+            (python3.clone(), &both[..1]),
+            (python3.join(PYTHON3_ON_PATH), &both[..1]),
+        ] {
+            assert_eq!(tools.readable(&[]), both);
+            let store = at.join(HOME_SECRETS[0]);
+            std::fs::create_dir(&store).unwrap();
+            let granted = tools.readable(&[]);
+            assert_eq!(granted, left, "{at:?}");
+            assert_eq!(tools.python_program(&granted).is_some(), at != folder);
+            std::fs::remove_dir(&store).unwrap();
+        }
+    }
+
     /// Issue #4894: by its own path or one through a link, but not what a link beside it leads to.
     #[test]
     fn a_command_may_name_the_python_by_its_full_path_but_nothing_beside_it() {
@@ -1765,6 +1809,39 @@ pub(crate) mod tests {
         }
         // A running shell may use the first.
         assert!(made[0] != made[1] && made[0].is_dir(), "{made:?}");
+    }
+
+    /// Issue #4894: a model's `python3` would else be a program that somebody else may write.
+    #[test]
+    fn a_venv_launcher_that_a_link_has_elsewhere_is_never_the_python3() {
+        use crate::llm::policy::tests::link_dir;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as link_file;
+
+        let machine = FakeMachine::new();
+        machine.install("Program Files/Python313", "python.exe", "Python 3.13.1");
+        let theirs = machine.install("Users/ann/nt", "venvlauncher.exe", "theirs");
+        let venv = machine.install("Program Files/Python313/Lib/venv/scripts", "notes", "");
+        let is_script = || {
+            let on_path = located(&machine).python3.unwrap().join(PYTHON3_ON_PATH);
+            on_path.join("python3.ps1").is_file() && !on_path.join("python3.exe").exists()
+        };
+        link_dir(&theirs, &venv.join("nt"));
+        assert!(is_script(), "its folder is a link");
+
+        std::fs::rename(venv.join("nt"), venv.join("linked")).unwrap();
+        std::fs::create_dir(venv.join("nt")).unwrap();
+        let launcher = venv.join("nt/venvlauncher.exe");
+        if let Err(error) = link_file(theirs.join("venvlauncher.exe"), launcher) {
+            if cfg!(unix) {
+                panic!("{error}");
+            }
+            eprintln!("skipped: this user may not link to a file: {error}");
+            return;
+        }
+        assert!(is_script(), "it is a link itself");
     }
 
     /// Issue #4894: as beside a program that all users share. Nothing is made where a link leads.
