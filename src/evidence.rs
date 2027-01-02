@@ -23,6 +23,7 @@ use crate::check_cost::Meter;
 use crate::check_slots::{CheckSlots, SlotWait};
 use crate::factory::routing::Fallback;
 use crate::llm::Provider;
+use crate::plan::on_heap;
 use crate::profile::{INHERITED_CREDENTIAL_VARS, MODEL_SHELL_VAR};
 
 /// Most model attempts a task may ask for (each failed check run starts another).
@@ -1199,16 +1200,18 @@ pub(crate) async fn run_check_options(
     options: &CheckOptions,
     progress: impl FnMut(CheckProgress),
 ) -> (CheckResult, Option<Duration>) {
-    run_check_with_output(
-        slots,
-        name,
-        command,
-        dir,
-        timeout,
-        output_tail,
-        options,
-        progress,
-    )
+    on_heap(|| {
+        run_check_with_output(
+            slots,
+            name,
+            command,
+            dir,
+            timeout,
+            output_tail,
+            options,
+            progress,
+        )
+    })
     .await
 }
 
@@ -1222,16 +1225,18 @@ pub(crate) async fn run_check_live(
     progress: impl FnMut(CheckProgress),
 ) -> CheckResult {
     let slots = CheckSlots::for_user();
-    run_check_with_output(
-        slots.as_ref(),
-        name,
-        command,
-        dir,
-        timeout,
-        output_tail,
-        options,
-        progress,
-    )
+    on_heap(|| {
+        run_check_with_output(
+            slots.as_ref(),
+            name,
+            command,
+            dir,
+            timeout,
+            output_tail,
+            options,
+            progress,
+        )
+    })
     .await
     .0
 }

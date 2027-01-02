@@ -20,6 +20,7 @@ use crate::evidence::{
     run_built_in_reporting, run_check_live, sha256_hex,
 };
 use crate::llm::LlmTask;
+use crate::plan::on_heap;
 use crate::protocol::{Origin, Phase, Progress};
 use crate::shares::Share;
 use crate::worktree::Worktree;
@@ -73,7 +74,7 @@ impl StepChecks<'_> {
         {
             return result;
         }
-        crate::changed_tests::run(self.dir, start, ci, self.timeout, &[], report).await
+        on_heap(|| crate::changed_tests::run(self.dir, start, ci, self.timeout, &[], report)).await
     }
 }
 

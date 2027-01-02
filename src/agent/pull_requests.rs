@@ -2062,18 +2062,20 @@ impl Inner {
             let green = now.ci_started && !now.checks_pending_or_failed;
             if green
                 && let Some(left) = rounds.left_failing(&head).cloned()
-                && Box::pin(self.review_failures_fixed(
-                    pulls,
-                    id,
-                    share,
-                    opened.number,
-                    &head,
-                    &now,
-                    (ask.labels.as_slice(), closes),
-                    Vec::new(),
-                    (&left, ci_waited),
-                    &mut left_ci,
-                ))
+                && on_heap(|| {
+                    self.review_failures_fixed(
+                        pulls,
+                        id,
+                        share,
+                        opened.number,
+                        &head,
+                        &now,
+                        (ask.labels.as_slice(), closes),
+                        Vec::new(),
+                        (&left, ci_waited),
+                        &mut left_ci,
+                    )
+                })
                 .await
             {
                 rounds.ci_had_its_turn();
@@ -2216,23 +2218,25 @@ impl Inner {
                         if !retry.done {
                             last_wait.clear();
                             let what = format!("Merge {} into {}", conflict.base, conflict.branch);
-                            let round = Box::pin(self.update_pull_branch(
-                                pulls,
-                                id,
-                                task_id,
-                                share,
-                                opened,
-                                conflict,
-                                requested.is_some(),
-                                update_asked,
-                                base,
-                                &ask.commit,
-                                signed,
-                                retry,
-                                boss,
-                                merger,
-                                &mut statuses,
-                            ));
+                            let round = on_heap(|| {
+                                self.update_pull_branch(
+                                    pulls,
+                                    id,
+                                    task_id,
+                                    share,
+                                    opened,
+                                    conflict,
+                                    requested.is_some(),
+                                    update_asked,
+                                    base,
+                                    &ask.commit,
+                                    signed,
+                                    retry,
+                                    boss,
+                                    merger,
+                                    &mut statuses,
+                                )
+                            });
                             let round = async {
                                 if update_asked {
                                     asks.answer();
@@ -2336,18 +2340,20 @@ impl Inner {
                 let labels = (ask.labels.as_slice(), closes);
                 // A green head's checks were read above.
                 let fixed = !green
-                    && Box::pin(self.review_failures_fixed(
-                        pulls,
-                        id,
-                        share,
-                        opened.number,
-                        &head,
-                        &now,
-                        labels,
-                        reruns,
-                        (&left, ci_waited),
-                        &mut left_ci,
-                    ))
+                    && on_heap(|| {
+                        self.review_failures_fixed(
+                            pulls,
+                            id,
+                            share,
+                            opened.number,
+                            &head,
+                            &now,
+                            labels,
+                            reruns,
+                            (&left, ci_waited),
+                            &mut left_ci,
+                        )
+                    })
                     .await;
                 if fixed {
                     rounds.ci_had_its_turn();
@@ -4843,16 +4849,18 @@ impl Inner {
             && let Some((labels, closes)) = ci
         {
             review_ci = Some(
-                Box::pin(self.read_review_ci(
-                    pulls,
-                    id,
-                    share,
-                    (opened.number, &tip.commit),
-                    &status,
-                    (labels, closes),
-                    earlier,
-                    works.then_some(&mut retry.review_ci),
-                ))
+                on_heap(|| {
+                    self.read_review_ci(
+                        pulls,
+                        id,
+                        share,
+                        (opened.number, &tip.commit),
+                        &status,
+                        (labels, closes),
+                        earlier,
+                        works.then_some(&mut retry.review_ci),
+                    )
+                })
                 .await,
             );
             if works {
@@ -5541,22 +5549,24 @@ impl Inner {
             {
                 // The base's latest commit goes in right before the push (#2804): a later try,
                 // after a push that failed, merges it again if it moved on.
-                let late = Box::pin(self.merge_base_before_push(
-                    id,
-                    task_id,
-                    Push::Review(opened, original, &mut retry.loaded),
-                    kept.access,
-                    &active,
-                    &mut wt,
-                    signed,
-                    (&repo, &creds),
-                    base,
-                    &commit,
-                    kept.late.take(),
-                    None,
-                    &mut retry.passed_trees,
-                    pulls.maintenance_check_timeout(),
-                ))
+                let late = on_heap(|| {
+                    self.merge_base_before_push(
+                        id,
+                        task_id,
+                        Push::Review(opened, original, &mut retry.loaded),
+                        kept.access,
+                        &active,
+                        &mut wt,
+                        signed,
+                        (&repo, &creds),
+                        base,
+                        &commit,
+                        kept.late.take(),
+                        None,
+                        &mut retry.passed_trees,
+                        pulls.maintenance_check_timeout(),
+                    )
+                })
                 .await;
                 let late = match late {
                     Ok(late) => late,
@@ -5594,17 +5604,19 @@ impl Inner {
                 && (!retry.review.head_moved || status.base.as_deref() == base)
                 && kept.retargeted(status.base.as_deref()).is_none()
             {
-                let late = Box::pin(self.run_late_failures(
-                    id,
-                    task_id,
-                    watch,
-                    (access, &active),
-                    &mut wt,
-                    (&verified.commit, &status),
-                    kept,
-                    (&mut retry.review_ci, retry.failing_splits),
-                    pulls.maintenance_check_timeout(),
-                ));
+                let late = on_heap(|| {
+                    self.run_late_failures(
+                        id,
+                        task_id,
+                        watch,
+                        (access, &active),
+                        &mut wt,
+                        (&verified.commit, &status),
+                        kept,
+                        (&mut retry.review_ci, retry.failing_splits),
+                        pulls.maintenance_check_timeout(),
+                    )
+                });
                 match late.await? {
                     LateFailures::None => break,
                     LateFailures::Ran => status = read().await?,
@@ -5704,18 +5716,20 @@ impl Inner {
                     .kept
                     .as_mut()
                     .expect("the round's checked work is kept");
-                let Some((merged, timed_out)) = Box::pin(self.review_on_new_head(
-                    id,
-                    task_id,
-                    &active,
-                    &mut wt,
-                    signed,
-                    &head,
-                    kept,
-                    &mut retry.loaded,
-                    &mut retry.passed_trees,
-                    pulls.maintenance_check_timeout(),
-                ))
+                let Some((merged, timed_out)) = on_heap(|| {
+                    self.review_on_new_head(
+                        id,
+                        task_id,
+                        &active,
+                        &mut wt,
+                        signed,
+                        &head,
+                        kept,
+                        &mut retry.loaded,
+                        &mut retry.passed_trees,
+                        pulls.maintenance_check_timeout(),
+                    )
+                })
                 .await?
                 else {
                     return Ok(ReviewEnd::BaseMerged);
