@@ -36,6 +36,8 @@ pub(super) struct StepChecks<'a> {
     pub(super) runs: Option<&'a TaskRuns>,
     pub(super) dir: &'a Path,
     pub(super) timeout: Duration,
+    /// The commit the step started from, if known.
+    pub(super) start: Option<&'a str>,
     /// Where a command's output also goes as it comes.
     pub(super) live: Option<mpsc::UnboundedSender<String>>,
 }
@@ -50,12 +52,13 @@ impl StepChecks<'_> {
         if let Some(runs) = self.runs
             && self.timeout == crate::checks_mcp::RUN_TIMEOUT
             && let Some(result) = runs
-                .reuse(self.dir, ToolCheck::Command(name, command))
+                .reuse(self.dir, ToolCheck::Command(name, command, self.start))
                 .await
         {
             return result;
         }
         let options = CheckOptions {
+            env: crate::e2e::step_environment(command, self.start),
             live: self.live.clone(),
             ..CheckOptions::default()
         };

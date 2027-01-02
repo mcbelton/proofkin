@@ -423,6 +423,17 @@ impl CheckBaseline<'_> {
                 note: format!("{name} wasn't run without the change: {why}"),
             });
         }
+        // On the starting commit nothing has changed, so it would choose no browser test and pass:
+        // that says nothing about the ones that failed.
+        if crate::e2e::changed_script(command).is_some() {
+            return entry.insert(CheckComparison {
+                fails_without_change: false,
+                note: format!(
+                    "could not check whether {name} fails without the change: it chooses its \
+                     browser tests by what the change touches"
+                ),
+            });
+        }
         let timeout = if self.limit_from_history {
             baseline_limit(worker_check_millis(name, command), timeout)
         } else {
@@ -5535,6 +5546,12 @@ Try again: `proofkin pr retry {} --profile {boss}`",
             let root = self.worktrees_dir.join(&share.name);
             offers =
                 crate::checks_mcp::Offers::full_access(start, &share.path, &root, &share.checks);
+            // The commit its checks after the model compare with, where they have one (below).
+            offers.step_base = match update {
+                Some(update) => Some(update.base.clone()),
+                None => matches!(work, PullTask::Ci(..) | PullTask::Reviews(..))
+                    .then(|| wt.base.clone()),
+            };
             if let Some(against) = &against {
                 claims_tests
                     .insert(crate::checks_mcp::ClaimsTests::new(against)?)
@@ -9314,6 +9331,75 @@ mod tests {
         assert!(result.line(true).contains("timed out running the tests"));
         let (build, run) = crate::llm::timing::check_split(&result.output, result.millis).unwrap();
         assert!(build > 0 && run > 0, "{result:?}");
+    }
+
+    /// A step's check of its change's browser tests is told the commit the step started from, so
+    /// that it doesn't count what an earlier step changed. The test it chooses for the changed
+    /// page file fails with and without the change; on the starting commit it would choose none
+    /// and pass, which mustn't be taken for passing without the change.
+    #[tokio::test]
+    async fn a_steps_e2e_check_is_told_the_steps_start_and_isnt_said_to_pass_without_the_change() {
+        let repo = crate::worktree::tests::repo().await;
+        let dir = repo.path();
+        let base = "console.log(`base ${process.env.E2E_BASE ?? \"none\"}`);\n";
+        let chooses = "import { readFileSync } from \"node:fs\";\n\
+            process.exit(readFileSync(\"page.js\", \"utf8\") === \"start\" ? 0 : 1);\n";
+        std::fs::write(dir.join("e2e-changed.mjs"), format!("{base}{chooses}")).unwrap();
+        std::fs::write(dir.join("other.mjs"), format!("{base}process.exit(1);\n")).unwrap();
+        std::fs::write(dir.join("page.js"), "start").unwrap();
+        crate::worktree::tests::commit_all(dir, &dir.join("hooks"), "an earlier step").await;
+        std::fs::write(dir.join("page.js"), "changed").unwrap();
+        let (base, prefix) = Worktree::check_base(dir).await.unwrap();
+        let mut share = ci_share(&[]);
+        share.path = dir.to_owned();
+        let (agent, _events) = crate::agent::Agent::bind(crate::agent::tests::local_peer("w1"))
+            .await
+            .unwrap();
+        let commands =
+            ["e2e-changed", "other"].map(|name| (name.to_owned(), format!("node {name}.mjs")));
+        let checks = commands
+            .each_ref()
+            .map(|(name, command)| (name, Some(command)));
+        let (results, notes) = agent
+            .inner
+            .run_task_checks(
+                &SecretKey::generate().public(),
+                1,
+                dir,
+                &checks,
+                (1, 1),
+                CHECK_TIMEOUT,
+                None,
+                Some(CheckBaseline {
+                    share: &share,
+                    start: Some((&base, &prefix)),
+                    passed: None,
+                    defer_to_ci: false,
+                    pull_request_ci: false,
+                    tests_in_ci: false,
+                    timeouts_to_ci: false,
+                    comparisons: &mut CheckComparisons::default(),
+                    caused: None,
+                    limit_from_history: false,
+                    message: None,
+                }),
+            )
+            .await;
+        agent.shutdown().await;
+        for (i, said) in [format!("base {base}"), "base none".to_owned()]
+            .iter()
+            .enumerate()
+        {
+            assert!(!results[i].passed, "{:?}", results[i]);
+            assert!(results[i].output.contains(said), "{:?}", results[i]);
+        }
+        assert!(!results[0].fails_without_change && results[1].fails_without_change);
+        assert_eq!(
+            notes[0],
+            "could not check whether e2e-changed fails without the change: it chooses its \
+             browser tests by what the change touches"
+        );
+        assert!(notes[1].ends_with("base none"), "{notes:?}");
     }
 
     /// A review round on `PRRT_1` whose only check is `changed`, running the test it added. This

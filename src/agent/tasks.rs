@@ -1570,6 +1570,10 @@ impl Inner {
             runs,
             dir: workspace,
             timeout,
+            start: baseline
+                .as_ref()
+                .and_then(|b| b.start)
+                .map(|(commit, _)| commit),
             live,
         };
         let (used, attempts) = attempt;
@@ -2006,15 +2010,15 @@ impl Inner {
             .iter()
             .filter_map(|(name, command)| command.map(|c| ((*name).clone(), c.clone())))
             .collect();
-        let offers = if full && !checks.is_empty() {
-            let start = worktree
-                .as_ref()
-                .map(|wt| (wt.base.as_str(), Path::new("")))
-                .or_else(|| {
-                    direct_base
-                        .as_ref()
-                        .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
-                });
+        let start = worktree
+            .as_ref()
+            .map(|wt| (wt.base.as_str(), Path::new("")))
+            .or_else(|| {
+                direct_base
+                    .as_ref()
+                    .map(|(head, prefix)| (head.as_str(), prefix.as_path()))
+            });
+        let mut offers = if full && !checks.is_empty() {
             let mut offers = crate::checks_mcp::Offers::full_access(
                 start,
                 &share.path,
@@ -2029,6 +2033,7 @@ impl Inner {
         } else {
             crate::checks_mcp::Offers::default()
         };
+        offers.step_base = start.map(|(commit, _)| commit.to_owned());
         let mut tool_guidance = None;
         let mut tool_left_out = Vec::new();
         // Kept until the task ends, which removes it: the tool's runs count across the task's
@@ -4506,6 +4511,7 @@ mod tests {
             runs: Some(&runs),
             dir,
             timeout: CHECK_TIMEOUT,
+            start: None,
             live: None,
         };
         for (file, name) in [("tracked", "fmt"), ("new file", "clippy")] {

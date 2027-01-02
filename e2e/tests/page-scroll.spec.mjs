@@ -10,6 +10,7 @@
 import { test, expect } from "../ux/fixtures.mjs";
 import { PAGED, servePages } from "../ux/pages.mjs";
 import { call } from "../ux/standin-setup.mjs";
+import { READ, drawn, expectPlaceKept, look, openPlans, planTasks, readInTheMiddle, send, sendAndRead } from "../ux/tasks-place.mjs";
 
 // Playwright hides the scrollbars of a headless browser, and hidden ones take no space: a page
 // that moves as its scrollbar goes would look still.
@@ -103,6 +104,93 @@ test.describe("on a wide window", () => {
     expect.soft(await scrolledTo(page), "after a jump to Evidence runs").toBe(0);
     await expect(page.locator("#runs-h")).toBeInViewport();
     expect(await pane.evaluate((el) => el.scrollTop), "the Tasks pane scrolled to it").toBeGreaterThan(0);
+  });
+});
+
+// Reading in the middle of 60 plans while the boss sends news (#5173): the card in view stays at
+// its height, and the focus, the selection and what was opened stay, whatever came.
+test.describe("in the middle of Tasks", () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+  const NOTICE = { type: "collection", collection: "state", changes: [] };
+
+  test("a state notice that changes nothing leaves the clicked disclosure its focus and moves nothing", async ({ page, agent }) => {
+    const boss = await openPlans(page, agent);
+    const was = await readInTheMiddle(page);
+    expect(was.scrolled, "the reader is far down the list").toBeGreaterThan(2000);
+    await sendAndRead(page, boss, NOTICE);
+    const now = await look(page);
+    console.log(`state notice: scrolled ${was.scrolled} -> ${now.scrolled}, focus on ${now.focus}, `
+      + `${Object.keys(now.made).length} cards made, ${now.replaced.length} replaced`);
+    expectPlaceKept(was, now, "after the notice");
+    // The keyboard goes on from there: Enter folds the disclosure again.
+    await page.keyboard.press("Enter");
+    await expect(page.locator(`#plan-${READ} .plan-overlaps-details`)).not.toHaveAttribute("open");
+  });
+
+  test("an event of each collection and a state read leave the place as it was", async ({ page, agent }) => {
+    // Seven updates on a page of 60 plans, each waited for at most 15 s (drawn).
+    test.setTimeout(240000);
+    const boss = await openPlans(page, agent);
+    const was = await readInTheMiddle(page);
+    for (const collection of ["state", "inbox", "feed", "standin-log", "standin-queue", "standin-digest"]) {
+      await send(page, { type: "collection", collection, changes: [] });
+      await drawn(page, `a ${collection} event`);
+      expectPlaceKept(was, await look(page), `after a ${collection} event`);
+    }
+    const reads = boss.reads;
+    await page.evaluate(() => loadState());
+    await drawn(page, "a state read");
+    expect(boss.reads).toBeGreaterThan(reads);
+    expectPlaceKept(was, await look(page), "after a state read");
+  });
+
+  test("Tasks drawn whole keeps each card that says the same", async ({ page, agent }) => {
+    await openPlans(page, agent);
+    const was = await readInTheMiddle(page);
+    await page.evaluate(() => renderTasks());
+    await drawn(page, "a whole draw");
+    // Each card is made to see what it says; none takes the place of the one on the page.
+    expectPlaceKept(was, { ...await look(page), made: {} }, "after a whole draw");
+  });
+
+  for (const { what, change, changed } of [
+    { what: "comes", changed: 51999, change: (boss) => boss.tasks.push(...planTasks(51999, boss.now)) },
+    { what: "goes", changed: 51789, change: (boss) => { boss.tasks = boss.tasks.filter((t) => t.plan !== 51789); } },
+    {
+      what: "grows", changed: 51788,
+      change: (boss) => {
+        const grown = planTasks(51788, boss.now, "It reads each file of the sign-in page in turn. ".repeat(30));
+        boss.tasks = boss.tasks.map((t) => grown.find((g) => g.id === t.id) ?? t);
+      },
+    },
+  ]) {
+    test(`a card above that ${what} moves nothing in view`, async ({ page, agent }) => {
+      const boss = await openPlans(page, agent);
+      const was = await readInTheMiddle(page);
+      const height = () => page.locator("#task-list").evaluate((list) => list.getBoundingClientRect().height);
+      const tall = await height();
+      change(boss);
+      await sendAndRead(page, boss, NOTICE);
+      const now = await look(page);
+      console.log(`a card above ${what}: the list ${tall} -> ${await height()} px, the card in view moved ${now.offset - was.offset} px`);
+      expect(await height(), "the list's height changed above the reader").not.toBe(tall);
+      expectPlaceKept(was, now, `a card above ${what}`, [changed]);
+    });
+  }
+
+  test("a card that is drawn again gives the focus to the same disclosure, never to the page", async ({ page, agent }) => {
+    const boss = await openPlans(page, agent);
+    const was = await readInTheMiddle(page);
+    const next = planTasks(READ, boss.now, "Running the checks");
+    boss.tasks = boss.tasks.map((t) => next.find((n) => n.id === t.id) ?? t);
+    await sendAndRead(page, boss, NOTICE);
+    const shared = page.locator(`#plan-${READ} summary`, { hasText: "View shared files" });
+    await expect(shared).toBeFocused();
+    expect(Math.abs(Math.round((await look(page)).offset - was.offset)), "px the card in view moved").toBe(0);
+    // Without its overlap the disclosure is gone: the focus goes to the card's heading.
+    boss.tasks = boss.tasks.map((t) => (t.plan === READ ? { ...t, paused: undefined } : t));
+    await sendAndRead(page, boss, NOTICE);
+    await expect(page.locator(`#plan-${READ} .task-title`).first()).toBeFocused();
   });
 });
 

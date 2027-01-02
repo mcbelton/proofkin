@@ -1269,7 +1269,9 @@ async fn run_check_with_output(
     let admission: Result<_> = async {
         let slots = slots.map_err(|e| anyhow!("{:#}", e))?;
         let history = slots.history(name, command);
-        let slot = if !options.exclusive && history.is_quick() {
+        // Changes without browser tests pass at once: they don't say what the next one takes.
+        let varies = crate::e2e::changed_script(command).is_some();
+        let slot = if !options.exclusive && !varies && history.is_quick() {
             None
         } else {
             Some(
