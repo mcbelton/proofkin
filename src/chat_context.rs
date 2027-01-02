@@ -165,7 +165,8 @@ fn file_name(name: &str) -> bool {
         && crate::redact::redact(name).1 == 0
 }
 
-fn plain(meta: &Metadata) -> bool {
+/// Whether it is neither a link nor, on Windows, any other reparse point, such as a junction.
+pub(crate) fn plain(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -177,7 +178,8 @@ fn plain(meta: &Metadata) -> bool {
     !meta.file_type().is_symlink()
 }
 
-fn open_note(path: &Path) -> Option<File> {
+/// Opens `path` to read it, or the link itself where it is one.
+pub(crate) fn open_unfollowed(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -192,7 +194,11 @@ fn open_note(path: &Path) -> Option<File> {
         const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(OPEN_REPARSE_POINT);
     }
-    let file = options.open(path).ok()?;
+    options.open(path)
+}
+
+fn open_note(path: &Path) -> Option<File> {
+    let file = open_unfollowed(path).ok()?;
     file.metadata()
         .is_ok_and(|meta| plain(&meta) && meta.is_file() && meta.len() <= MAX_FILE)
         .then_some(file)
