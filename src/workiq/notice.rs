@@ -16,10 +16,11 @@
 //! and counts of work that might stop.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use regex::Regex;
 use serde_json::{Value, json};
 
 use super::audit::{Audit, CallContext, Purpose};
@@ -134,6 +135,15 @@ pub fn clean_to(text: &str, max: usize) -> String {
     cut
 }
 
+/// `text` without the email addresses in it, also as a URL encodes them: Work IQ's words for a
+/// failure can name whom a mail was for.
+pub(crate) fn without_addresses(text: &str) -> String {
+    static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[\w.%+'-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+").expect("valid regex")
+    });
+    ADDRESS.replace_all(text, "(an address)").into_owned()
+}
+
 /// Zero-width and bidirectional formatting characters.
 fn invisible(c: char) -> bool {
     matches!(
@@ -151,7 +161,7 @@ pub fn change(setting: &WorkIqNotices, address: &str, sign_off: &SignOff) -> Cha
 
 fn message_change(setting: &WorkIqNotices, address: &str, subject: &str, content: &str) -> Change {
     match setting {
-        WorkIqNotices::Mail => mail(address, subject, "Text", content),
+        WorkIqNotices::Mail => mail(&[address], subject, "Text", content, false),
         WorkIqNotices::Teams { chat } => Change {
             tool: "create_entity".to_owned(),
             path: format!("/chats/{chat}/messages"),
@@ -162,8 +172,12 @@ fn message_change(setting: &WorkIqNotices, address: &str, subject: &str, content
 }
 
 /// The change that mails `content`, whose content type is `kind` (`Text` or `HTML`), to
-/// `address` alone, not kept in Sent Items.
-fn mail(address: &str, subject: &str, kind: &str, content: &str) -> Change {
+/// `addresses` alone, and `keep`s it in Sent Items or not.
+fn mail(addresses: &[&str], subject: &str, kind: &str, content: &str, keep: bool) -> Change {
+    let to: Vec<Value> = addresses
+        .iter()
+        .map(|address| json!({ "emailAddress": { "address": address } }))
+        .collect();
     Change {
         tool: "do_action".to_owned(),
         path: "/me/sendMail".to_owned(),
@@ -171,9 +185,9 @@ fn mail(address: &str, subject: &str, kind: &str, content: &str) -> Change {
             "message": {
                 "subject": subject,
                 "body": { "contentType": kind, "content": content },
-                "toRecipients": [{ "emailAddress": { "address": address } }],
+                "toRecipients": to,
             },
-            "saveToSentItems": false,
+            "saveToSentItems": keep,
         })),
         if_match: None,
     }
@@ -197,20 +211,92 @@ pub(crate) async fn send_approval_test(
             fix: "sign in to Work IQ again with your account's address".to_owned(),
         });
     }
-    let change = mail(address, subject, "HTML", html);
-    changes::check(&change).map_err(|why| Answer::NotSent {
+    let change = mail(&[address], subject, "HTML", html, false);
+    changes::check(&change).map_err(unmailable)?;
+    send_mail(client, &change)
+        .await
+        .map_err(|(answer, _)| answer)
+}
+
+fn unmailable(why: impl fmt::Display) -> Answer {
+    Answer::NotSent {
         why: why.to_string(),
         fix: "report it as a Proofkin bug".to_owned(),
-    })?;
+    }
+}
+
+/// Makes the one call of a mail about approvals, `change`. An error is what Work IQ answered
+/// instead of that it was sent, and whether that passes (see [`write_check::passes`]).
+async fn send_mail(client: &Client, change: &Change) -> std::result::Result<(), (Answer, bool)> {
     let context = CallContext::local(Purpose::ApprovalMessage);
     let own = "your mailbox's own settings";
     match client
         .call_tool_in(&context, &change.tool, change.arguments())
         .await
     {
-        Ok(sent) => Answer::mailed(&change.tool, &sent, own),
-        Err(error) => Err(Answer::of_error(&error, own)),
+        Ok(sent) => Answer::mailed(&change.tool, &sent, own)
+            .map_err(|answer| (answer, write_check::passing(&change.tool, &sent))),
+        Err(error) => {
+            let failure = error.downcast_ref::<WorkIqError>();
+            let passes = failure.is_some_and(write_check::passes);
+            Err((Answer::of_error(&error, own), passes))
+        }
     }
+}
+
+/// Mails `html`, a message to code owners (see [`crate::approval_messages`]), to `addresses`,
+/// which the caller checked, as the account of `client`, and keeps it in its Sent Items. It is
+/// one call, audited with purpose `approval-message` and counted against the profile's budgets,
+/// and is never made again here. `still` is asked just before it, and the answers mean what they
+/// do for [`send_approval`]; a policy's refusal isn't put on record, and says so.
+pub(crate) async fn send_approval_mail(
+    client: &Client,
+    addresses: &[&str],
+    subject: &str,
+    html: &str,
+    still: impl FnOnce() -> std::result::Result<(), Answer>,
+) -> Answer {
+    let change = mail(addresses, subject, "HTML", html, true);
+    if let Err(why) = changes::check(&change) {
+        return unmailable(why);
+    }
+    if let Err(unreached) = reach(client).await {
+        return unreached;
+    }
+    if let Err(changed) = still() {
+        return changed;
+    }
+    match send_mail(client, &change).await {
+        Ok(()) => Answer::Posted {
+            message_id: None,
+            link: None,
+        },
+        Err((Answer::Refused { why, fix, .. }, true)) => Answer::NotSent { why, fix },
+        Err((Answer::Refused { why, who, fix, .. }, false)) => Answer::Refused {
+            why,
+            who,
+            fix,
+            policy: false,
+        },
+        Err((answer, _)) => answer,
+    }
+}
+
+/// Reaches Work IQ before a message to code owners: one that can't be reached, such as a CLI
+/// that doesn't start, got no message.
+async fn reach(client: &Client) -> std::result::Result<(), Answer> {
+    let why = match tokio::time::timeout(START_TIMEOUT, client.list_tools()).await {
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(_) => format!(
+            "it didn't start in {} minutes",
+            START_TIMEOUT.as_secs() / 60
+        ),
+    };
+    Err(Answer::NotSent {
+        why: format!("Work IQ can't be reached: {why}"),
+        fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
+    })
 }
 
 /// Posts `body`, a message to code owners (see [`crate::approval_messages`]), in the Teams
@@ -243,20 +329,8 @@ pub(crate) async fn send_approval(
         Ok(change) => change,
         Err(why) => return not_sent(format!("{why:#}")),
     };
-    // Reached first: one that can't be, such as a CLI that doesn't start, got no message.
-    let reached = match tokio::time::timeout(START_TIMEOUT, client.list_tools()).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(error)) => Err(format!("{error:#}")),
-        Err(_) => Err(format!(
-            "it didn't start in {} minutes",
-            START_TIMEOUT.as_secs() / 60
-        )),
-    };
-    if let Err(why) = reached {
-        return Answer::NotSent {
-            why: format!("Work IQ can't be reached: {why}"),
-            fix: "check the Work IQ account with `proofkin workiq doctor`".to_owned(),
-        };
+    if let Err(unreached) = reach(client).await {
+        return unreached;
     }
     if let Err(error) = channel_refusals::check_saves(holder) {
         return Answer::NotSent {

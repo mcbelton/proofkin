@@ -122,7 +122,8 @@ pub struct PullReviews {
     /// The account reading them: the step's own, which pushes its rounds.
     pub viewer: Option<String>,
     /// The account that committed the head (its committer's, else its author's), which
-    /// GitHub takes as its pusher when someone else pushed it.
+    /// GitHub takes as its pusher when someone else pushed it. Of a commit made on GitHub's
+    /// pages, such as Update branch's, it is the author: GitHub itself is its committer.
     pub head_committer: Option<String>,
     pub reviews: Vec<LatestReview>,
     /// Whose reviews are requested now.
@@ -911,23 +912,22 @@ async fn code_owned(
     Ok(owned)
 }
 
-/// [`code_owned`], without the teams' members.
-pub(super) async fn owned_paths(
+/// The rules of the CODEOWNERS at `revision`, or none when it has no such file.
+async fn codeowners(
     hub: &dyn Hub,
     owner: &str,
     name: &str,
-    number: u64,
-    base: &str,
-) -> Result<Vec<OwnedPaths>> {
+    revision: &str,
+) -> Result<Option<Vec<Rule>>> {
     let reply = hub
         .graphql(
             CODEOWNERS_QUERY,
             json!({
                 "owner": owner,
                 "name": name,
-                "github": format!("{base}:.github/CODEOWNERS"),
-                "root": format!("{base}:CODEOWNERS"),
-                "docs": format!("{base}:docs/CODEOWNERS"),
+                "github": format!("{revision}:.github/CODEOWNERS"),
+                "root": format!("{revision}:CODEOWNERS"),
+                "docs": format!("{revision}:docs/CODEOWNERS"),
             }),
         )
         .await?;
@@ -936,13 +936,41 @@ pub(super) async fn owned_paths(
         bail!("{}", first_error(&reply, "GitHub didn't answer"));
     }
     // GitHub uses the first of these it finds.
-    let Some(text) = ["github", "root", "docs"]
+    Ok(["github", "root", "docs"]
         .iter()
         .find_map(|key| repository[key]["text"].as_str())
-    else {
+        .map(parse_codeowners))
+}
+
+/// Everyone the CODEOWNERS of `slug`'s default branch names, each once, or none when it has no
+/// such file. Owners given by email are left out, as in [`parse_codeowners`].
+pub(crate) async fn all_owners(hub: &dyn Hub, slug: &str) -> Result<Option<Vec<Reviewer>>> {
+    let (owner, name) = slug
+        .split_once('/')
+        .context("expected a GitHub owner/repo")?;
+    let Some(rules) = codeowners(hub, owner, name, "HEAD").await? else {
+        return Ok(None);
+    };
+    let mut owners: Vec<Reviewer> = Vec::new();
+    for reviewer in rules.into_iter().flat_map(|rule| rule.owners) {
+        if !owners.iter().any(|known| known.is(&reviewer)) {
+            owners.push(reviewer);
+        }
+    }
+    Ok(Some(owners))
+}
+
+/// [`code_owned`], without the teams' members.
+pub(super) async fn owned_paths(
+    hub: &dyn Hub,
+    owner: &str,
+    name: &str,
+    number: u64,
+    base: &str,
+) -> Result<Vec<OwnedPaths>> {
+    let Some(rules) = codeowners(hub, owner, name, base).await? else {
         return Ok(Vec::new());
     };
-    let rules = parse_codeowners(text);
     let mut owned: Vec<OwnedPaths> = Vec::new();
     for path in changed_files(hub, owner, name, number).await? {
         let Some(rule) = rules.iter().rev().find(|rule| rule.matches(&path)) else {
@@ -1121,6 +1149,7 @@ pub(crate) async fn read_reviews(hub: &dyn Hub, slug: &str, number: u64) -> Resu
         author: text(&pr["author"]["login"]),
         viewer: text(&reply.data["viewer"]["login"]),
         head_committer: text(&head["committer"]["user"]["login"])
+            .filter(|login| login != "web-flow")
             .or_else(|| text(&head["author"]["user"]["login"])),
         reviews,
         requested,
@@ -1447,6 +1476,26 @@ mod tests {
         assert!(policy.unreadable.is_empty());
         // A branch name is escaped in the endpoint.
         assert_eq!(branch_path("release/1.0+x"), "release/1.0%2Bx");
+    }
+
+    /// #4783: a repository's owners are everyone its CODEOWNERS names, each once, without the
+    /// ones it gives by email.
+    #[tokio::test]
+    async fn all_owners_of_a_repository_are_read_once_each_without_email_entries() {
+        let team = |slug: &str| Reviewer::Team {
+            org: "acme".into(),
+            slug: slug.into(),
+        };
+        let owners = all_owners(&protected_repo(), "acme/app").await.unwrap();
+        assert_eq!(
+            owners.unwrap(),
+            [
+                team("everyone"),
+                Reviewer::User("alice".into()),
+                Reviewer::User("bob".into()),
+                team("writers"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1979,6 +2028,16 @@ mod tests {
     #[tokio::test]
     async fn the_pull_requests_reviews_are_read_with_its_requests_and_head_pusher() {
         let mut hub = FakeHub::default();
+        // Dave pressed Update branch: GitHub itself is the head's committer.
+        hub.graphql.insert(
+            "PullRequestApprovals".into(),
+            json!({"repository": {"pullRequest": {"commits": {"nodes": [{"commit": {
+                "committer": {"user": {"login": "web-flow"}},
+                "author": {"user": {"login": "dave"}},
+            }}]}}}}),
+        );
+        let updated = read_reviews(&hub, "acme/app", 7).await.unwrap();
+        assert_eq!(updated.head_committer.as_deref(), Some("dave"));
         hub.graphql.insert(
             "PullRequestApprovals".into(),
             json!({"viewer": {"login": "worker"}, "repository": {"pullRequest": {

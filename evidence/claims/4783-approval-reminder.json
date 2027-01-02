@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-REMINDER-4783",
+      "area": "integrations",
+      "claim": "Where the owner set a reminder, one follows a message that was sent, once that many working hours passed, and no second one for the same head. It goes within the working hours, and waits for a day with messages left. A reminder that certainly wasn't sent is tried again an hour later; one that may have been sent isn't, also after a restart. A message that may not have arrived is not reminded of.",
+      "tests": [
+        "lib::approval_messages::outbox::one_reminder_follows_after_its_working_hours_and_none_at_the_weekend",
+        "lib::approval_messages::outbox::a_reminder_waits_for_a_working_hour_of_a_day_with_messages_left",
+        "lib::approval_messages::outbox::a_reminder_that_wasnt_posted_is_tried_again_an_hour_later",
+        "lib::approval_messages::outbox::a_reminder_outlives_a_restart_and_one_that_may_have_been_sent_isnt_repeated",
+        "lib::plan::pull_requests::approval_tests::one_reminder_is_posted_but_not_of_a_merged_one_or_after_dont_remind"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-CANCEL-4783",
+      "area": "integrations",
+      "claim": "An approval, a merge or a close, reported or found by the last look, cancels a reminder that is due, and so do the owner's Not this one and Don't remind and turning the reminder off. Don't remind holds for that pull request only, also after a restart; a later head of it is still asked for.",
+      "tests": [
+        "lib::approval_messages::outbox::an_approval_a_merge_a_close_the_owner_or_the_setting_cancels_the_reminder",
+        "lib::approval_messages::outbox::dont_remind_holds_for_one_pull_request_and_its_later_heads_are_still_asked_for"
+      ]
+    },
+    {
+      "id": "APPROVAL-REMINDER-MAIL-4783",
+      "area": "integrations",
+      "claim": "A message sent in the channel and by mail is reminded of once in each, the mail's to the person who got the mail. One Don't remind stops both for its pull request.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::mail::a_reminder_goes_the_ways_its_message_went_and_dont_remind_stops_both"
+      ]
+    },
+    {
+      "id": "APPROVAL-WORKING-HOURS-4783",
+      "area": "integrations",
+      "claim": "Only working hours count towards a reminder, by the clock of their own time zone or else of the boss's computer, also across a change of clocks. A wrong reminder, day, time or time zone is refused with why. A time zone is found in any case, and a zoneinfo file, as Unix has them, is read for its listed changes and then its rule.",
+      "tests": [
+        "lib::approval_messages::reminder::only_working_hours_count_and_the_weekend_has_none",
+        "lib::approval_messages::reminder::a_change_of_clocks_moves_the_hours_and_counts_only_time_that_passed",
+        "lib::approval_messages::reminder::the_hours_are_those_of_their_own_time_zone",
+        "lib::approval_messages::reminder::a_late_reminder_goes_only_within_the_hours",
+        "lib::approval_messages::reminder::values_are_written_in_one_way_and_wrong_ones_refused_with_why",
+        "lib::approval_messages::zones::a_zone_is_found_in_any_case_and_goes_by_its_own_clock_changes",
+        "lib::approval_messages::zones::a_zoneinfo_file_gives_its_listed_changes_and_then_its_rule"
+      ]
+    }
+  ]
+}
