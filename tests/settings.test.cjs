@@ -405,11 +405,15 @@ answer("GET /api/approval-messages", {
   repos: [{
     repo: "github.com/octo/app", on: true, channel: { team: "Payments", channel: "Releases" },
     channel_shown: "Payments/Releases", mention_channel: false, agents: ["boss"], offline: [],
-    sends: true, limits: [], shown: "On, in Payments/Releases",
+    sends: true, limits: [], shown: "On, in Payments/Releases", mail: false,
+    remind: "off", working_hours: "mon-fri 09:00-17:00", working_hours_shown: "mon-fri 09:00-17:00",
+    working_hours_parts: { days: ["mon", "tue", "wed", "thu", "fri"], from: "09:00", to: "17:00", zone: null },
     origins: {
       on: { value: true, source: "set", level: "repository", fallback: false, modified: true, shown: "Set for this repository" },
       channel: { value: "Payments/Releases", source: "set", level: "repository", fallback: null, modified: true, shown: "Set for this repository" },
       mention_channel: { value: false, source: "default", fallback: false, modified: false, shown: "Default: off" },
+      remind: { value: "off", source: "default", fallback: "off", modified: false },
+      working_hours: { value: "mon-fri 09:00-17:00", source: "default", fallback: "mon-fri 09:00-17:00", modified: false },
     },
   }],
 });

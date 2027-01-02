@@ -1,0 +1,47 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-PEOPLE-4783",
+      "area": "integrations",
+      "claim": "The owner says who a code owner's login on a host is, once for the profile, and the same login on two hosts is two people. An address is saved only when the directory of the Work IQ account's organization has a member with it, not a guest or another organization's account, and only once the owner confirmed whom it found. Removing a person deletes every address they had from the store and the settings history, which doesn't restore people; on Azure Repos, where a login is an address, nothing of them stays there. Tested with the Work IQ fake, and with the owner's answer given by the test: no test types it at a real terminal.",
+      "tests": [
+        "bin::repo_notify::the_same_login_on_two_hosts_is_two_people_each_confirmed_by_the_owner",
+        "bin::repo_notify::an_address_outside_the_organization_is_refused_and_nothing_is_saved",
+        "bin::repo_notify::a_removed_persons_address_is_gone_also_from_the_settings_history",
+        "ui::a_code_owner_is_saved_once_confirmed_and_removed_with_their_address",
+        "lib::workiq::people::only_an_account_of_the_organization_itself_is_a_member",
+        "lib::approval_messages::people::removing_someone_of_azure_repos_leaves_no_address_of_theirs"
+      ]
+    },
+    {
+      "id": "APPROVAL-PEOPLE-MENTION-4783",
+      "area": "integrations",
+      "claim": "A message to code owners mentions someone who can approve only when the owner confirmed them on that host with an address in the Work IQ account's own organization. Everyone else is a plain name, and no message shows an address. Tested with the Work IQ fake: nothing was posted in a real channel.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::only_a_confirmed_person_is_mentioned_and_everyone_else_stays_a_plain_name",
+        "lib::approval_messages::people::only_someone_of_the_accounts_own_organization_is_mentioned"
+      ]
+    },
+    {
+      "id": "APPROVAL-PEOPLE-OWNER-4783",
+      "area": "integrations",
+      "claim": "Setting and removing people, and listing them with the command, as that shows addresses, is refused where Proofkin marks a process as a model's and for a digital worker. Setting and removing them is also refused without a terminal, as in a check, a repository's hook or an MCP server, and from a page opened through another address. A model's shell command that names it is refused before it runs. These are guards: code that runs as the owner outside a sandbox isn't stopped by them.",
+      "tests": [
+        "ui::messages_to_code_owners_are_changed_and_tested_only_by_the_owner_at_this_machine",
+        "ui::repo_notify_changes_and_tests_nothing_for_a_model_or_a_digital_worker",
+        "ui::repo_notify_shows_the_apis_values_and_without_a_terminal_only_turns_messages_off",
+        "lib::llm::policy::a_models_shell_cant_run_what_only_the_owner_may_about_messages_to_code_owners",
+        "bridge::claude_tool_policy_confines_paths_and_tools"
+      ]
+    },
+    {
+      "id": "APPROVAL-PEOPLE-OWNERS-4783",
+      "area": "integrations",
+      "claim": "For a repository, the API and proofkin repo notify people list say how many of the people its CODEOWNERS names are confirmed on its host, and which have no address or aren't confirmed. Teams are named apart and not expanded, and entries given by email aren't counted.",
+      "tests": [
+        "lib::approval_messages::people::a_repositorys_owners_are_counted_by_who_is_confirmed_on_its_host",
+        "lib::pulls::approvals::all_owners_of_a_repository_are_read_once_each_without_email_entries"
+      ]
+    }
+  ]
+}

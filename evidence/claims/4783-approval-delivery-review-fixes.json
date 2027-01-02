@@ -1,0 +1,31 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-POST-PEOPLE-CHANGED-4783",
+      "area": "integrations",
+      "claim": "A message to a channel isn't posted when someone it names as the owner confirmed them was removed, or their login was given to someone else, while Work IQ started. One of a pull request step goes an hour later with the people as they are confirmed then, and for one the owner asked for, they are told to ask again. Tested with the Work IQ fake.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::mail::a_person_changed_while_work_iq_starts_isnt_mentioned_by_the_post_on_its_way",
+        "lib::plan::pull_requests::approval_tests::mail::a_person_removed_while_the_owners_message_is_on_its_way_stops_it"
+      ]
+    },
+    {
+      "id": "APPROVAL-ASK-ONLY-THE-FAILED-4783",
+      "area": "integrations",
+      "claim": "After only one of the channel's message and its mail went for a head, Ask for approval doesn't offer the one that went again, also while the one that failed can't be sent because the day's limit is used up, and also when a reminder of the one that went failed. Tested with the Work IQ fake and made-up logs of what was sent.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::mail::while_the_one_that_failed_cant_go_asking_again_never_offers_the_one_that_went",
+        "lib::plan::pull_requests::approval_tests::mail::a_failed_reminder_doesnt_make_asking_again_post_what_was_posted"
+      ]
+    },
+    {
+      "id": "APPROVAL-DONT-REMIND-BLOCKED-4783",
+      "area": "integrations",
+      "claim": "A reminder that can't go now because its people couldn't be looked up, and would go once they can be, still has Don't remind on the step's card, which stops it for good. A reminder that was refused has no such button. Tested with the Work IQ fake and with the page's script in Node.js.",
+      "tests": [
+        "lib::plan::pull_requests::approval_tests::mail::dont_remind_stops_a_reminder_that_waits_for_a_failed_lookup",
+        "ui::a_steps_card_says_when_its_reminder_is_due_and_dont_remind_asks_first"
+      ]
+    }
+  ]
+}

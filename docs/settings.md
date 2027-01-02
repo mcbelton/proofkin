@@ -46,11 +46,18 @@ specific scope for a preference, the most restrictive for a safety limit
 **Settings › Merging › Ask code owners for approval**
 ([#4783](https://github.com/mcbelton/proofkin/issues/4783)) follows these rules for
 each repository, by host, owner and name: *Ask for approval* (on, off; default **Default:
-off**), its Teams channel (default none) and *Mention the whole channel* (on, off; default off).
-Each says where its value comes from, has its own **Reset** and is kept in the change history
-(`#settings/merging/approval-messages`). Turning it on, changing the channel while it is on, or
-mentioning the whole channel, asks first; turning it off, or a Reset, applies at once. The
-settings can also be read and changed with `proofkin repo notify`
+off**), its Teams channel (default none), *Mail the people who can approve* (on, off; default off, also when
+the channel is on), *Mention the whole channel* (on, off; default off), *Reminder* (off, or
+after 1 to 40 working hours; default off) and the *Working hours* it counts (days, from and to,
+time zone; default Monday to Friday, 9 to 17 in the boss's time zone). *On* needs a channel or
+mail. Each says where its value comes from, has its own **Reset** and is kept in the change
+history (`#settings/merging/approval-messages`). Turning it on, turning mail on, changing the
+channel while it is on, or mentioning the whole channel, asks first; turning any of them off, a
+Reset, and the reminder's values apply at once. The people that mail and mentions need (login,
+name and a confirmed address) are kept once for the profile, not for a repository: **Confirm
+people…** in a repository's dialog confirms them, and removing one deletes their address, also
+from the change history. The settings can also be read and
+changed with `proofkin repo notify`
 ([details](pull-request-steps.md#asking-code-owners-for-approval-4783),
 [trust](trust.md#asking-code-owners-in-a-teams-channel)).
 

@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "APPROVAL-ASK-ADDRESSES-4783",
+      "area": "integrations",
+      "claim": "proofkin repo notify ask, without --send, shows the owner the confirmed addresses a mail would go to, and shows a process that Proofkin marks as a model's, or a digital worker, the people's names and no address, in its text and in its --json. Tested with the Work IQ and GitHub fakes and a repository whose mail is on. This is a guard: code that runs as the owner outside a sandbox isn't stopped by it.",
+      "tests": [
+        "pull_reviews::repo_notify_ask_shows_a_models_step_no_address_of_a_mail"
+      ]
+    }
+  ]
+}
