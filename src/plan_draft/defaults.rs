@@ -8,8 +8,8 @@
 //!
 //! And that a step which changes the web UI or its browser tests is checked with `e2e`, where a
 //! peer it can go to offers that check (#5195): [`with_e2e`] writes it, [`without_costly_e2e`]
-//! takes out one the model wrote that would cost a step its fallback squad, and
-//! [`e2e_section`] tells the model.
+//! takes out one the model wrote that would leave a step's squad, or its fallback squad, unable
+//! to take it, and [`e2e_section`] tells the model.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -257,26 +257,68 @@ pub(super) fn with_e2e(text: &str, available: &Available) -> String {
     with_lines(text, &taken, |line| with_check(line, E2E))
 }
 
-/// Drafted plan `text` without the `e2e` the model wrote on a step whose fallback squad could
-/// take the step without that check, but not with it (#5195, [`fallback_takes`]). It comes
-/// before the plan conventions, whose own checks stay.
-pub(super) fn without_costly_e2e(text: &str, available: &Available) -> String {
+/// Drafted plan `text` as `conventions` makes it, without the `e2e` the model wrote on a step
+/// that could be taken without that check, but not with it (#5195): by its fallback squad
+/// ([`fallback_takes`]), or by its own squad where it has no fallback. What the step needs is
+/// known only once the conventions are applied, which can add checks and move it to a squad, and
+/// an `e2e` they ask for stays. They apply only to a plan that parses: a step left without
+/// checks loses its `attempts=` too.
+pub(super) fn without_costly_e2e(
+    text: &str,
+    available: &Available,
+    conventions: &dyn Fn(&str) -> String,
+) -> String {
     let plan = Plan::parse_lines(text).0;
+    let has_e2e = |step: &&Step| step.checks.iter().any(|check| check == E2E);
     let checked: BTreeSet<&str> = plan
         .steps
         .iter()
-        .filter(|step| step.fallback.is_some() && step.checks.iter().any(|c| c == E2E))
+        .filter(has_e2e)
         .map(|step| step.id.as_str())
         .collect();
+    let written = conventions(text);
     if checked.is_empty() {
-        return text.to_owned();
+        return written;
     }
-    let with = fallback_takes(&plan, &checked, available, &|_| {});
-    let mut costly = fallback_takes(&plan, &checked, available, &|step| {
-        step.checks.retain(|check| check != E2E);
+    let only: BTreeSet<&str> = plan
+        .steps
+        .iter()
+        .filter(|step| step.checks.iter().all(|check| check == E2E))
+        .map(|step| step.id.as_str())
+        .collect();
+    let without = |ids: &BTreeSet<&str>| {
+        conventions(&with_lines(text, ids, |line| {
+            let id = line.split_whitespace().next().unwrap_or_default();
+            without_check(line, E2E, only.contains(id))
+        }))
+    };
+    let taken = |plan: &Plan| {
+        let in_squad = |id: &&str| {
+            plan.steps.iter().any(|step| {
+                step.id == *id && step.fallback.is_none() && matches!(step.target, Target::Squad(_))
+            })
+        };
+        let squads: BTreeSet<&str> = checked.iter().copied().filter(in_squad).collect();
+        let mut taken = takes(plan, &squads, available, &available.peers, &|_| {});
+        taken.extend(fallback_takes(plan, &checked, available, &|_| {}));
+        taken
+    };
+    let plain = Plan::parse_lines(&without(&checked)).0;
+    let with = taken(&Plan::parse_lines(&written).0);
+    let mut costly = taken(&plain);
+    costly.retain(|id| {
+        let asked = plain
+            .steps
+            .iter()
+            .filter(has_e2e)
+            .any(|step| step.id == *id);
+        !asked && !with.contains(id)
     });
-    costly.retain(|id| !with.contains(id));
-    with_lines(text, &costly, |line| without_check(line, E2E))
+    if costly.is_empty() {
+        written
+    } else {
+        without(&costly)
+    }
 }
 
 /// The steps `ids` of `plan` that the plan check finds no error in, and one of `peers` that can

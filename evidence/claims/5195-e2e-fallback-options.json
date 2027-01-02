@@ -1,0 +1,38 @@
+{
+  "claims": [
+    {
+      "id": "DRAFT-E2E-FALLBACK-OPTIONS-5195",
+      "area": "plans",
+      "claim": "When the drafter takes e2e out of a step so its fallback squad can take the step (issue #5195), it takes it out of force= as well as verify=, keeping the step's other checks. A step this leaves without checks loses its attempts= too, so the plan can still be read.",
+      "tests": [
+        "lib::plan_draft::an_e2e_taken_out_for_a_fallback_squad_leaves_no_force_or_attempts_behind"
+      ]
+    },
+    {
+      "id": "CLONE-FETCH-REF-RACE-5195",
+      "area": "pull-requests",
+      "claim": "A fetch of a pull request's branch or base, or of a starting task's branch, that finds its ref moved or being written by another git in the same clone is run again, at most 5 times within about 3 seconds, so a task that starts there doesn't make a push leave out the base's latest commit. A fetch that fails for another reason isn't run again.",
+      "tests": [
+        "lib::github::git::a_fetch_that_loses_its_ref_to_another_git_is_tried_again",
+        "lib::github::git::a_clones_fetches_wait_out_another_git_that_writes_the_same_ref"
+      ]
+    },
+    {
+      "id": "DRAFT-E2E-MODEL-WRITTEN-5195",
+      "area": "plans",
+      "claim": "The drafter takes out an e2e the model wrote where, with the plan conventions' checks and squad applied, the step's fallback squad, or its own squad where it has no fallback, could take the step without that check but not with it (issue #5195). An e2e the conventions ask for stays.",
+      "tests": [
+        "lib::plan_draft::an_e2e_the_model_wrote_is_weighed_with_the_checks_of_the_plan_conventions",
+        "lib::plan_draft::an_e2e_the_model_wrote_never_leaves_a_squad_step_no_member_can_take"
+      ]
+    },
+    {
+      "id": "E2E-SPEC-ATTACHMENT-PATHS-5195",
+      "area": "checks",
+      "claim": "The answer on a single browser test spec gives the workspace path of every screenshot, trace and video file a failed test attached (issue #5195), also of a second trace or video, which the report doesn't keep, and of screenshots with the same bytes.",
+      "tests": [
+        "lib::e2e::a_specs_answer_gives_the_path_of_every_attachment_of_a_failed_test"
+      ]
+    }
+  ]
+}

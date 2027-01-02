@@ -2077,8 +2077,9 @@ pub(crate) async fn write(
         let mut named = named.lock().unwrap_or_else(PoisonError::into_inner);
         let (output, asked) = questions::split(output);
         let plan = in_project(without_header(&written_plan(&output)), project.as_deref());
-        let plan = defaults::without_costly_e2e(&plan, available);
-        let plan = available.with_conventions(plan, request).0;
+        let plan = defaults::without_costly_e2e(&plan, available, &|plan| {
+            available.with_conventions(plan.to_owned(), request).0
+        });
         let plan = crate::plan::conventions::with_measured_timeouts(plan, &history);
         // After the conventions, which can move a step to a squad and give it checks (#5195).
         let plan = defaults::with_e2e(&plan, available);
@@ -4251,6 +4252,105 @@ mod tests {
                     drafted.plan
                 );
             }
+        }
+    }
+
+    /// Issue #5195: `e2e` taken out for a fallback squad goes from `force=` too, with the other
+    /// forced checks kept, and a step this leaves without checks has no `attempts=`, which
+    /// would make the plan one that can't be read.
+    #[test]
+    fn an_e2e_taken_out_for_a_fallback_squad_leaves_no_force_or_attempts_behind() {
+        let mut f = browser();
+        add_peer(&mut f, "bob", &["test", "lint"]);
+        add_squad(&mut f, "backup", &["bob"]);
+        for (written, kept) in [
+            ("verify=e2e attempts=2 ", ""),
+            ("attempts=2 timeout=30m force=e2e ", "timeout=30m "),
+            ("verify=e2e force=e2e attempts=2 ", ""),
+            (
+                "verify=test force=e2e attempts=2 ",
+                "verify=test attempts=2 ",
+            ),
+            (
+                "verify=e2e force=lint,e2e attempts=2 ",
+                "force=lint attempts=2 ",
+            ),
+        ] {
+            let line = |options: &str| {
+                format!("a @alice:app or #backup {options}Change ui/app.css, not attempts=2")
+            };
+            Plan::parse(&line(written)).unwrap();
+            let plan = defaults::without_costly_e2e(&line(written), &f.available, &str::to_owned);
+            assert_eq!(plan, line(kept), "{written}");
+            Plan::parse(&plan).unwrap();
+            assert_eq!(defaults::with_e2e(&plan, &f.available), plan);
+        }
+    }
+
+    /// The checks of the one model step `line` once the whole drafting pass has read it, in
+    /// `f` with folder app's plan conventions `conventions`.
+    async fn drafted_checks(f: &mut Fixture, conventions: &str, line: &str) -> Vec<String> {
+        use crate::plan::conventions::{Conventions, RepoConventions};
+
+        f.available.conventions.repos = vec![RepoConventions {
+            folder: "app".into(),
+            repo: "acme/app".into(),
+            host: "github.com".into(),
+            conventions: Conventions::parse(&format!("---\n{conventions}\n---\n")).unwrap(),
+            missing_docs: Vec::new(),
+        }];
+        let written = format!(
+            "claim: C-1 New items stand out\n{line}\n\
+             ok after style approve @me claims=C-1 Do new items stand out?"
+        );
+        let model = Scripted::new(&vec![fenced(&written); 3]);
+        let ask = goal("Make new items stand out");
+        let drafted = write(&model, default_model(), &ask, &f.available, &|_| {})
+            .await
+            .unwrap();
+        let steps = Plan::parse(&drafted.plan).unwrap().steps;
+        let step = steps.into_iter().find(|step| step.id == "style").unwrap();
+        let mut checks = step.checks;
+        checks.sort();
+        checks
+    }
+
+    /// Issue #5195: whether the model's `e2e` costs a step its fallback squad is decided with the
+    /// checks the plan conventions add: Bob has `e2e` but not their `lint`, and Carol `lint` but
+    /// not `e2e`. An `e2e` the conventions ask for stays.
+    #[tokio::test]
+    async fn an_e2e_the_model_wrote_is_weighed_with_the_checks_of_the_plan_conventions() {
+        let mut f = browser();
+        add_peer(&mut f, "bob", &["test", "e2e"]);
+        add_peer(&mut f, "carol", &["test", "lint"]);
+        add_squad(&mut f, "backup", &["bob", "carol"]);
+        let line = "style @alice:app or #backup verify=test,e2e Change ui/app.css";
+        for (conventions, checks) in [
+            ("verify: test", &["e2e", "test"][..]),
+            ("verify: lint", &["lint", "test"]),
+            ("verify: lint, e2e", &["e2e", "lint", "test"]),
+        ] {
+            let drafted = drafted_checks(&mut f, conventions, line).await;
+            assert_eq!(drafted, checks, "{conventions}");
+        }
+    }
+
+    /// Issue #5195: an `e2e` the model wrote on a squad's step goes when no member can take the
+    /// step with it but one can without, also where the plan conventions move the step there.
+    #[tokio::test]
+    async fn an_e2e_the_model_wrote_never_leaves_a_squad_step_no_member_can_take() {
+        let mut f = checked();
+        add_peer(&mut f, "bob", &["test", "e2e"]);
+        add_squad(&mut f, "mixed", &["alice", "bob"]);
+        for (conventions, target) in [("verify: test", "#mixed"), ("squad: mixed", "@bob")] {
+            let line = format!("style {target}:app verify=test,e2e Change ui/app.css");
+            f.available.peers[1].offers = Default::default();
+            let drafted = drafted_checks(&mut f, conventions, &line).await;
+            assert_eq!(drafted, ["e2e", "test"], "{target}, bob can take it");
+            // Bob's model list is empty, so only alice, without the check, can take the step.
+            f.available.peers[1].offers = BTreeMap::from([(Provider::Copilot, Vec::new())]);
+            let drafted = drafted_checks(&mut f, conventions, &line).await;
+            assert_eq!(drafted, ["test"], "{target}, only alice can take it");
         }
     }
 

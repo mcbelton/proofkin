@@ -14,6 +14,10 @@ static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const PUSH_RETRY_DELAYS: &[u64] = &[5, 15, 45];
 
+/// How many milliseconds a fetch waits before each new try after another git in the same clone
+/// got to the ref it updates first ([`lost_ref_race`]).
+const REF_RACE_DELAYS: [u64; 5] = [100, 200, 400, 800, 1600];
+
 /// A transient push refusal that lasted through all the push's own retries.
 #[derive(Debug)]
 pub(crate) struct PushRefused {
@@ -507,8 +511,8 @@ impl GithubCredentials {
         if fetched.is_some_and(|age| age < max_age) {
             return Ok(false);
         }
-        self.git(dir, &["fetch", "-q", "origin", &repo.branch])
-            .await?;
+        let fetch = ["fetch", "-q", "origin", &repo.branch];
+        retry_ref_race(|| self.git(dir, &fetch)).await?;
         Ok(true)
     }
 
@@ -707,8 +711,8 @@ impl GithubCredentials {
         let dir = Some(repo.path.as_path());
         self.git(dir, &["check-ref-format", &source]).await?;
         let refspec = format!("+{source}:{target}");
-        self.git(dir, &["fetch", "-q", "--no-tags", "origin", &refspec])
-            .await?;
+        let fetch = ["fetch", "-q", "--no-tags", "origin", &refspec];
+        retry_ref_race(|| self.git(dir, &fetch)).await?;
         self.git(
             dir,
             &["rev-parse", "--verify", &format!("{target}^{{commit}}")],
@@ -1132,6 +1136,38 @@ fn git_token_refused(out: &std::process::Output) -> bool {
         .any(|refusal| said.contains(refusal))
 }
 
+/// Whether a fetch failed with `error` because another git in the same clone, such as the fetch
+/// of a task that starts there, moved the ref it was updating or was writing it.
+fn lost_ref_race(error: &anyhow::Error) -> bool {
+    let said = format!("{error:#}");
+    said.contains("cannot lock ref")
+        && [
+            "but expected",
+            ".lock': File exists",
+            "reference already exists",
+        ]
+        .iter()
+        .any(|why| said.contains(why))
+}
+
+/// What `fetch` answers, run again after each of [`REF_RACE_DELAYS`] while it loses its ref to
+/// another git ([`lost_ref_race`]).
+async fn retry_ref_race<F, Fut>(mut fetch: F) -> Result<String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<String>>,
+{
+    for millis in REF_RACE_DELAYS {
+        match fetch().await {
+            Err(error) if lost_ref_race(&error) => {
+                tokio::time::sleep(std::time::Duration::from_millis(millis)).await;
+            }
+            done => return done,
+        }
+    }
+    fetch().await
+}
+
 /// Runs git (`attempt`) with `args`, and runs it again after each refusal that passes
 /// ([`push_retry_reason`]), first waiting each of `retry_delays` seconds in turn; without
 /// `retry_delays`, it runs git once.
@@ -1502,6 +1538,99 @@ mod tests {
         let resolved = commit(&clashing, Some(&main), &[("main.txt", "two")]);
         assert!(!passes(&clashing, &main, &resolved, &resolved).await);
         assert!(!passes(&from, &main, &clean, &edited).await, "pushed since");
+    }
+
+    /// A fetch that loses its ref to another git in the clone is run again, a bounded number of
+    /// times. One that fails for another reason isn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_that_loses_its_ref_to_another_git_is_tried_again() {
+        let moved = "git fetch failed: error: cannot lock ref 'refs/remotes/origin/main': is at \
+                     b26d9bdff69060b5a85ce4b51bc2664222827f86 but expected \
+                     8f55de49f623df60cf5c3d7732c29fb47d4e8427";
+        let held = "git fetch failed: error: cannot lock ref 'refs/remotes/origin/main': Unable \
+                    to create '/c/.git/refs/remotes/origin/main.lock': File exists.";
+        let folder = "git fetch failed: error: cannot lock ref 'refs/remotes/origin/a/b': \
+                      'refs/remotes/origin/a' exists; cannot create 'refs/remotes/origin/a/b'";
+        let gone = "git fetch failed: fatal: couldn't find remote ref refs/heads/main";
+        // What the fetch fails with, how many times, how many times it runs and if it ends well.
+        for (said, fails, runs, ok) in [
+            (moved, 1, 2, true),
+            (held, 2, 3, true),
+            (moved, 9, 6, false),
+            (folder, 1, 1, false),
+            (gone, 1, 1, false),
+        ] {
+            let mut ran = 0;
+            let done = retry_ref_race(|| {
+                ran += 1;
+                let failed = ran <= fails;
+                async move {
+                    if failed {
+                        bail!("{said}");
+                    }
+                    Ok(String::new())
+                }
+            })
+            .await;
+            assert_eq!((ran, done.is_ok()), (runs, ok), "{said}");
+        }
+    }
+
+    /// The fetches of a pull request's base and of a starting task's branch wait out another
+    /// git that is writing the same ref of the clone.
+    #[tokio::test]
+    async fn a_clones_fetches_wait_out_another_git_that_writes_the_same_ref() {
+        let folder = tempfile::tempdir().unwrap();
+        let (origin, clone) = (folder.path().join("origin"), folder.path().join("clone"));
+        std::fs::create_dir(&origin).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let commit = || {
+            git(&["commit", "-q", "--allow-empty", "-m", "work"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q", "-b", "main"]);
+        commit();
+        let [origin_path, clone_path] = [&origin, &clone].map(|path| path.to_str().unwrap());
+        git(&["clone", "-q", origin_path, clone_path]);
+        let repo = Repo {
+            name: "app".into(),
+            slug: "acme/app".into(),
+            host: "github.com".into(),
+            path: clone.clone(),
+            branch: "main".into(),
+        };
+        let creds = GithubCredentials {
+            user: "octo".into(),
+            host: "github.com".into(),
+            token: "t0k3n".into(),
+        };
+        let refs = clone.join(".git").join("refs").join("remotes");
+        let lock = refs.join("origin").join("main.lock");
+        let held = async || {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            std::fs::remove_file(&lock).unwrap();
+        };
+
+        let latest = commit();
+        std::fs::write(&lock, "").unwrap();
+        let (fetched, ()) = tokio::join!(creds.fetch_pr_branch(&repo, "main"), held());
+        assert_eq!(fetched.unwrap(), latest);
+
+        let latest = commit();
+        std::fs::write(&lock, "").unwrap();
+        let (fetched, ()) = tokio::join!(creds.fetched_branch_head(&repo), held());
+        assert_eq!(fetched.unwrap(), latest);
     }
 
     /// A clone's history and its fast-forward to what was fetched need nothing of gh.

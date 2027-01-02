@@ -859,10 +859,16 @@ impl Parser {
             for attachment in list(&failing["attachments"]) {
                 let name = attachment["name"].as_str().unwrap_or_default();
                 let kind = attachment["contentType"].as_str().unwrap_or_default();
-                if entry.trace.is_none() && (name == "trace" || kind == "application/zip") {
+                let trace = name == "trace" || kind == "application/zip";
+                let video = kind.starts_with("video/");
+                if trace && entry.trace.is_none() {
                     entry.trace = self.attach("trace", attachment, MAX_RECORDING);
-                } else if entry.video.is_none() && kind.starts_with("video/") {
+                } else if video && entry.video.is_none() {
                     entry.video = self.attach("video", attachment, MAX_RECORDING);
+                } else if trace || video {
+                    // The report keeps one of each: of another, only where it is.
+                    let path = self.file(attachment).map(|(_, path)| path);
+                    self.locate(if trace { "trace" } else { "video" }, None, path);
                 }
             }
         }
@@ -911,16 +917,27 @@ impl Parser {
         let file = self.file(attachment);
         let hash = self.keep(attachment, file.as_ref(), max);
         let path = file.map(|(_, path)| path);
-        let places = self.locations.tests.last_mut()?;
-        let listed = places.iter().any(|place| {
-            place.what == what
-                && (hash.is_some() && place.hash == hash || path.is_some() && place.path == path)
-        });
-        if !listed && (hash.is_some() || path.is_some()) {
-            let hash = hash.clone();
-            places.push(Place { what, hash, path });
-        }
+        self.locate(what, hash.clone(), path);
         hash
+    }
+
+    /// Adds an attachment to the places of the test being read, once for each path, also of
+    /// files with the same bytes. One without a file is the same as another with its bytes.
+    fn locate(&mut self, what: &'static str, hash: Option<String>, path: Option<String>) {
+        let Some(places) = self.locations.tests.last_mut() else {
+            return;
+        };
+        let mut same = places.iter_mut().filter(|place| place.what == what);
+        let listed = if path.is_some() {
+            same.find(|p| p.path == path || p.path.is_none() && p.hash == hash)
+        } else {
+            same.find(|p| p.hash == hash)
+        };
+        match listed {
+            Some(place) => place.path = place.path.take().or(path),
+            None if hash.is_some() || path.is_some() => places.push(Place { what, hash, path }),
+            None => {}
+        }
     }
 
     fn keep(
@@ -1250,6 +1267,58 @@ mod tests {
             assert!(answer.contains(said), "{said:?} in {answer}");
         }
         assert!(!answer.contains("too large"), "{answer}");
+    }
+
+    /// Issue #5195: the answer on a spec gives the path of each recording and screenshot of a
+    /// failed test, also of a second video or trace, which the report doesn't keep, and of
+    /// screenshots with the same bytes, which it keeps once.
+    #[test]
+    fn a_specs_answer_gives_the_path_of_every_attachment_of_a_failed_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let attached = |name: &str, kind: &str, bytes: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            serde_json::json!({ "name": "it", "contentType": kind, "path": path })
+        };
+        let body = serde_json::json!({
+            "name": "it", "contentType": "image/png", "body": BASE64.encode(b"the page"),
+        });
+        let attachments = vec![
+            body,
+            attached("1.png", "image/png", "the page"),
+            attached("2.png", "image/png", "the page"),
+            attached("1.webm", "video/webm", "a page"),
+            attached("2.webm", "video/webm", "a popup"),
+            attached("1.zip", "application/zip", "a context"),
+            attached("2.zip", "application/zip", "another"),
+        ];
+        let json = serde_json::json!({ "suites": [{ "file": "a.spec.mjs", "specs": [{
+            "title": "one", "tests": [{
+                "status": "unexpected",
+                "results": [{ "status": "failed", "attachments": attachments }],
+            }],
+        }] }] });
+        let json = json.to_string();
+        let (report, locations) = parse_located(CHECK, json.as_bytes(), dir.path()).unwrap();
+        let kept: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(kept, ["it", "1.webm", "1.zip"]);
+        assert_eq!(report.tests[0].screenshots.len(), 1);
+        assert_eq!(report.omitted, 0);
+
+        let run = SpecRun {
+            result: serde_json::from_value(serde_json::json!({
+                "name": CHECK, "command": "", "exit_code": 1, "passed": false, "millis": 0,
+                "output": "",
+            }))
+            .unwrap(),
+            waited: None,
+            report: Some(report),
+            locations,
+        };
+        let answer = run.answer();
+        let said = "- failed: one, in a.spec.mjs\n  screenshot: 1.png\n  screenshot: 2.png\n  \
+                    video: 1.webm\n  video: 2.webm\n  trace: 1.zip\n  trace: 2.zip\n";
+        assert!(answer.contains(said), "{said:?} in {answer}");
     }
 
     #[test]
