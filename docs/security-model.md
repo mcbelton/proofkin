@@ -1193,7 +1193,11 @@ Claude's sandbox runtime (on Windows a separate low-rights user) for Claude:
     `/`: a `.rs` file of an integration test target (`tests/NAME.rs`, a file in
     `tests/NAME/` beside its `main.rs`, or a file under `tests/` that either root loads
     through `mod`, `#[path]` or `include!`) runs as that whole target. A shared module runs
-    in the first target by name; paths for the same target run it only once. A Node.js test file
+    in the first target by name; paths for the same target run it only once. Where only a
+    `cfg` the tool can't evaluate, such as a feature, decides which targets load the file, the
+    tool lists their tests and runs the first target that has the file's, and refuses the file
+    if none has any. `cargo nextest run` can't list them first, so it runs each of those
+    targets, and the file passes only if one of its tests ran. A Node.js test file
     (`.test.cjs` or `.test.mjs`) runs alone with `node --test`. Anything else is refused
     before anything runs, and the call isn't counted: a space, a shell character, a
     backslash, a `..` segment, an absolute path, a path outside `tests/` or to no file there,

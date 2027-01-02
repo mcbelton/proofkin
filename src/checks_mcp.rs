@@ -27,7 +27,9 @@ use tokio::io::{
 };
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::changed_tests::{Builds, Outcome, Start, Target, TestTargets, target_of};
+use crate::changed_tests::{
+    Builds, MayLoad, Outcome, Start, Target, TestTargets, may_load, target_of,
+};
 use crate::check_slots::{CheckSlots, QUICK_SECS_ENV, SLOTS_ENV};
 use crate::evidence::{CheckOptions, CheckProgress, CheckResult};
 use crate::mcp::McpServer;
@@ -1276,6 +1278,14 @@ impl TestCommand {
         self.with(&["--test", target])
     }
 
+    /// The command that runs each of the integration test targets `targets` whole.
+    fn targets(&self, targets: &[String]) -> Vec<String> {
+        let options: Vec<&str> = (targets.iter())
+            .flat_map(|target| ["--test", target])
+            .collect();
+        self.with(&options)
+    }
+
     /// Whether it runs tests named as `TARGET::NAME`: it lists a target's tests with the test
     /// harness's `--list`, which cargo nextest's runs don't take.
     fn by_target(&self) -> bool {
@@ -1349,6 +1359,9 @@ enum Named {
     Rust(String),
     /// An integration test file under tests/, which runs as its whole target, of this name.
     Target { path: String, target: String },
+    /// An integration test file under tests/ that each of these targets may load, as only a
+    /// `cfg` that can't be told decides it: it runs as the one whose list has its tests.
+    MayLoad { path: String, targets: Vec<MayLoad> },
     /// A Node.js test file under tests/.
     Node(String),
     /// A Rust test named `TARGET::NAME`, as the claims name it ([`in_target`]): it runs only
@@ -1367,9 +1380,30 @@ impl Named {
     fn text(&self) -> &str {
         match self {
             Self::Rust(name) | Self::InTarget { name, .. } => name,
-            Self::Target { path, .. } | Self::Node(path) => path,
+            Self::Target { path, .. } | Self::MayLoad { path, .. } | Self::Node(path) => path,
         }
     }
+
+    /// Whether a run that passed and printed `output` ran a test of this file, where no list
+    /// could tell before it: cargo nextest's runs give none.
+    fn ran_in(&self, rust: Option<&TestCommand>, output: &str) -> bool {
+        match (self, rust) {
+            (Self::MayLoad { targets, .. }, Some(rust)) if !rust.by_target() => {
+                let ran = rust.outcomes(output).into_keys().collect();
+                (targets.iter()).any(|at| at.tests.is_empty() || at.has_file(&ran).is_some())
+            }
+            _ => true,
+        }
+    }
+}
+
+/// What a test a model named runs as, once its targets' lists told.
+#[derive(Debug, Clone)]
+enum Found {
+    /// The test of this name in this target.
+    Test(Target, String),
+    /// These integration test targets, whole.
+    Targets(Vec<String>),
 }
 
 /// Where Rust test `name` (a test's full name, see [`is_test_name`]) is, when it is named as the
@@ -1503,18 +1537,24 @@ fn named_test(dir: &Path, item: &str, targets: &mut TestTargets) -> Result<Named
             }
             _ => None,
         };
-        let loaded = match target_of(dir, item, targets) {
-            Some((Target::Test(target), ..)) => Some(target),
-            _ => None,
-        };
-        let Some(target) = loaded.or_else(beside_main) else {
-            let why = "is in no test target: a target's file is tests/NAME.rs, one in \
-                       tests/NAME/ beside its main.rs, or one either loads by mod or include!";
-            return Err(why.to_owned());
-        };
-        Named::Target {
-            path: item.to_owned(),
-            target,
+        let path = item.to_owned();
+        let maybe = may_load(dir, item, targets);
+        if maybe.is_empty() {
+            let loaded = match target_of(dir, item, targets) {
+                Some((Target::Test(target), ..)) => Some(target),
+                _ => None,
+            };
+            let Some(target) = loaded.or_else(beside_main) else {
+                let why = "is in no test target: a target's file is tests/NAME.rs, one in \
+                           tests/NAME/ beside its main.rs, or one either loads by mod or include!";
+                return Err(why.to_owned());
+            };
+            Named::Target { path, target }
+        } else {
+            Named::MayLoad {
+                path,
+                targets: maybe,
+            }
         }
     } else {
         return Err("isn't a .test.cjs, .test.mjs or .rs file".to_owned());
@@ -1748,7 +1788,7 @@ impl Checks {
                 "Node.js test files under tests/ (.test.cjs, .test.mjs), each with node --test";
             let what = if rust {
                 format!(
-                    "Rust tests by their full names as the test harness prints them (shares::tests::keeps_ci_checks; a test in tests/NAME.rs by its name in that file), all in one run of the folder's test command (cargo test or cargo nextest run) with an exact filter; tests/NAME.rs files, each as its whole test target (a module or included file under tests/ also runs its first target); and {node}"
+                    "Rust tests by their full names as the test harness prints them (shares::tests::keeps_ci_checks; a test in tests/NAME.rs by its name in that file), all in one run of the folder's test command (cargo test or cargo nextest run) with an exact filter; tests/NAME.rs files, each as its whole test target (a module or included file under tests/ runs the first target that has it); and {node}"
                 )
             } else {
                 node.to_owned()
@@ -2345,8 +2385,65 @@ async fn list_tests(
     })
 }
 
-/// The target and the name its test harness lists of each test of `named` named as
-/// `TARGET::NAME` ([`Named::InTarget`]), by its place in `named` (None for the others): each
+/// The integration test targets to run for a file that each of `maybe` may load
+/// ([`Named::MayLoad`]), by the tests their harnesses list, in `lists` or listed now: the first
+/// that has a test only this file can give it, or else each that has one of a name this file
+/// shares with another. All of them where no list can tell: the file has no test function of its
+/// own, or the folder's test command lists none. Or why none runs, and whether that refuses it.
+#[allow(clippy::too_many_arguments)]
+async fn holding(
+    slots: Result<&CheckSlots, &anyhow::Error>,
+    dir: &Path,
+    env: &[(String, String)],
+    rust: &TestCommand,
+    maybe: &[MayLoad],
+    lists: &mut BTreeMap<Target, Result<BTreeSet<String>, String>>,
+    deadline: std::time::Instant,
+    progress: &mut impl FnMut(CheckProgress),
+    ran: &mut NamedRun,
+    builds: &mut Builds,
+) -> Result<Vec<String>, (String, bool)> {
+    let all = || maybe.iter().map(|at| at.target.clone());
+    if !rust.by_target() || maybe.iter().all(|at| at.tests.is_empty()) {
+        return Ok(all().collect());
+    }
+    let (mut shared, mut failed) = (Vec::new(), None);
+    for at in maybe {
+        let target = Target::Test(at.target.clone());
+        if !lists.contains_key(&target) {
+            let listed = list_tests(
+                slots, dir, env, rust, &target, deadline, progress, ran, builds,
+            )
+            .await;
+            lists.insert(target.clone(), listed);
+        }
+        match &lists[&target] {
+            Ok(list) => match at.has_file(list) {
+                Some(true) => return Ok(vec![at.target.clone()]),
+                Some(false) => shared.push(at.target.clone()),
+                None => {}
+            },
+            Err(error) => {
+                failed.get_or_insert_with(|| format!("didn't run: {error}"));
+            }
+        }
+    }
+    if let Some(error) = failed {
+        return Err((error, false));
+    }
+    if shared.is_empty() {
+        let why = format!(
+            "refused: no test target that may load it lists its tests ({})",
+            all().collect::<Vec<_>>().join(", ")
+        );
+        return Err((why, true));
+    }
+    Ok(shared)
+}
+
+/// What each test of `named` whose targets' lists tell runs as, by its place in `named` (None for
+/// the others): for a file that only some targets may load, those [`holding`] gives, and for one
+/// named as `TARGET::NAME` ([`Named::InTarget`]) the target and the name its harness lists: each
 /// target's tests are listed first ([`list_tests`]), the listings counted in `ran`, and a name
 /// runs only if its target lists it ([`find_listed`]). A name a test target doesn't list may be
 /// a unit test's full name as the test harness prints it (`ui::tests::name` beside a
@@ -2364,19 +2461,23 @@ async fn resolve_in_targets(
     progress: &mut impl FnMut(CheckProgress),
     ran: &mut NamedRun,
     builds: &mut Builds,
-) -> Result<Vec<Option<(Target, String)>>, Vec<String>> {
+) -> Result<Vec<Option<Found>>, Vec<String>> {
     // Listing the first target with Cargo would otherwise build it alone. An unqualified
     // name needs the default set, not just the other tests' explicitly named targets.
     if let Some(rust) = rust
         && named.iter().any(|test| !matches!(test, Named::Node(_)))
     {
         let mut targets = BTreeSet::new();
+        let mut listed_alone = false;
         for test in named {
             match test {
                 Named::Rust(_) => {
                     targets.clear();
+                    listed_alone = false;
                     break;
                 }
+                // One that doesn't build may not be the one that has the file.
+                Named::MayLoad { .. } => listed_alone = true,
                 Named::InTarget { target, .. } => {
                     targets.insert(target.clone());
                 }
@@ -2387,19 +2488,16 @@ async fn resolve_in_targets(
             }
         }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let result = builds
-            .build(
-                slots,
-                TESTS,
-                dir,
-                env,
-                &rust.words,
-                &targets.into_iter().collect::<Vec<_>>(),
-                left,
-                progress,
-            )
-            .await;
-        if !result.passed {
+        // No target here would build them all.
+        let result = if targets.is_empty() && listed_alone {
+            None
+        } else {
+            let targets: Vec<_> = targets.into_iter().collect();
+            let words = &rust.words;
+            let built = builds.build(slots, TESTS, dir, env, words, &targets, left, progress);
+            Some(built.await)
+        };
+        if let Some(result) = result.filter(|result| !result.passed) {
             ran.failed_runs.push(format!(
                 "$ {}\n{}",
                 result.command,
@@ -2419,11 +2517,28 @@ async fn resolve_in_targets(
         if why.iter().any(Option::is_some) {
             break;
         }
-        let Named::InTarget { name, target, test } = test else {
+        if !matches!(test, Named::InTarget { .. } | Named::MayLoad { .. }) {
             continue;
-        };
+        }
         let Some(rust) = rust else {
             why[i] = Some(format!("didn't run: {NO_TEST_COMMAND}"));
+            continue;
+        };
+        if let Named::MayLoad { targets, .. } = test {
+            match holding(
+                slots, dir, env, rust, targets, &mut lists, deadline, progress, ran, builds,
+            )
+            .await
+            {
+                Ok(targets) => found[i] = Some(Found::Targets(targets)),
+                Err((error, refused)) => {
+                    why[i] = Some(error);
+                    ran.refused |= refused;
+                }
+            }
+            continue;
+        }
+        let Named::InTarget { name, target, test } = test else {
             continue;
         };
         // Where to look, for which name, and whether it may leave out `tests` modules
@@ -2454,7 +2569,7 @@ async fn resolve_in_targets(
                         list.get(*asked).map(String::as_str)
                     };
                     if let Some(listed) = listed {
-                        result = Some(Ok((in_target.clone(), listed.to_owned())));
+                        result = Some(Ok(Found::Test(in_target.clone(), listed.to_owned())));
                         break;
                     }
                 }
@@ -2498,8 +2613,8 @@ async fn resolve_in_targets(
 /// run in a slot of `slots` and all of them in at most `timeout`, their progress going to
 /// `progress`: the Rust tests by name in one run of the folder's test command `rust`, each
 /// by its exact name, those named as `TARGET::NAME` once their targets list them, in one run of
-/// each target, each integration test file as its target with that command, and each Node.js
-/// test file with `node --test`. No shell reads a name: each is an argument.
+/// each target, each integration test file as its target with that command (the one that turns
+/// out to have it, where a `cfg` decides that), and each Node.js test file with `node --test`. No shell reads a name: each is an argument.
 #[allow(clippy::too_many_arguments)]
 async fn run_named(
     slots: Result<&CheckSlots, &anyhow::Error>,
@@ -2547,7 +2662,7 @@ async fn run_named(
     }
     let mut in_targets: BTreeMap<&Target, Vec<(usize, &str)>> = BTreeMap::new();
     for (i, at) in resolved.iter().enumerate() {
-        if let Some((target, name)) = at {
+        if let Some(Found::Test(target, name)) = at {
             in_targets.entry(target).or_default().push((i, name));
         }
     }
@@ -2562,9 +2677,13 @@ async fn run_named(
         }
     }
     for (i, test) in named.iter().enumerate() {
-        match (test, rust) {
-            (Named::Target { target, .. }, Some(rust)) => {
-                let argv = rust.target(target);
+        let argv = match (test, &resolved[i], rust) {
+            (Named::Target { target, .. }, _, Some(rust)) => Some(rust.target(target)),
+            (_, Some(Found::Targets(targets)), Some(rust)) => Some(rust.targets(targets)),
+            _ => None,
+        };
+        match (test, argv) {
+            (_, Some(argv)) => {
                 if let Some((_, tests)) = runs.iter_mut().find(|(args, _)| *args == argv) {
                     tests.push((i, None));
                 } else {
@@ -2600,6 +2719,9 @@ async fn run_named(
                 key.as_deref().map(|key| outcomes.get(key)),
             ) {
                 (None, _) => format!("no result: {}", crate::runs::one_line(&result.output)),
+                (_, None) if result.passed && !named[*i].ran_in(rust, &output) => {
+                    "not found: no test target that may load it ran its tests".to_owned()
+                }
                 (_, None) => if result.passed { "passed" } else { "failed" }.to_owned(),
                 (_, Some(Some(Outcome::Passed))) => "passed".to_owned(),
                 (_, Some(Some(Outcome::Failed))) => "failed".to_owned(),
@@ -2745,9 +2867,10 @@ async fn run_loop(
     // What each run runs, and the name its output says how the test went by (none: the run's
     // own result says).
     let (argv, key) = match (test, rust, resolved) {
-        (_, Some(rust), Some((target, name))) => {
+        (_, Some(rust), Some(Found::Test(target, name))) => {
             (rust.in_target(&target, [name.as_str()]), Some(name))
         }
+        (_, Some(rust), Some(Found::Targets(targets))) => (rust.targets(&targets), None),
         (Named::Rust(name), Some(rust), _) => (rust.exact([name.as_str()]), Some(name.clone())),
         (Named::Target { target, .. }, Some(rust), _) => (rust.target(target), None),
         (Named::Node(path), _, _) => (["node", "--test", path].map(str::to_owned).to_vec(), None),
@@ -2790,8 +2913,12 @@ async fn run_loop(
                     None => None,
                 }
             }
-            _ if result.passed => Some(Outcome::Passed),
-            _ => Some(Outcome::Failed),
+            _ if !result.passed => Some(Outcome::Failed),
+            _ if !test.ran_in(rust, &output) => {
+                run.stopped = Some(format!("run {k} ran no test of this file"));
+                break;
+            }
+            _ => Some(Outcome::Passed),
         };
         match outcome {
             Some(Outcome::Passed) => run.passes += 1,
@@ -4544,6 +4671,80 @@ pub(crate) mod tests {
         ] {
             assert!(text.contains(said), "{said}: {text}");
         }
+    }
+
+    /// Only a feature, which is off, decides which target loads the file: it runs as the one whose
+    /// harness lists its tests, also where the first has one of the same name from another file,
+    /// and is refused where none does, rather than passing with none of its tests run.
+    #[tokio::test]
+    async fn a_named_file_runs_as_the_target_whose_harness_has_its_tests() {
+        let (dir, target) = named_tests_workspace();
+        let root = dir.path();
+        let (on, off) = (
+            "#[cfg(feature = \"legacy\")]\n",
+            "#[cfg(not(feature = \"legacy\"))]\n",
+        );
+        let load = |file: &str| format!("#[path = \"common/{file}.rs\"]\nmod pages;\n");
+        let legacy = load("legacy");
+        let manifest = format!("{FIXTURE_MANIFEST}\n[features]\nlegacy = []\n");
+        let (enabled, disabled) = (format!("{on}{legacy}"), format!("{off}{legacy}"));
+        write_files(
+            root,
+            &[
+                ("Cargo.toml", &manifest),
+                ("tests/a.rs", &enabled),
+                ("tests/b.rs", &disabled),
+                ("tests/common/current.rs", "#[test]\nfn loads() {}\n"),
+                (
+                    "tests/common/legacy.rs",
+                    "#[test]\nfn loads() { panic!(\"legacy is off\") }\n",
+                ),
+            ],
+        );
+        let offers = Offers {
+            named_tests: true,
+            test_command: Some("cargo test".to_owned()),
+            ..Offers::default()
+        };
+        let mut server = Checks::new(root.to_path_buf(), BTreeMap::new()).with_offers(offers);
+        server.env = cargo_target(target.path());
+        let file = "tests/common/legacy.rs";
+        let same_name = format!("{off}{}{enabled}", load("current"));
+        for a in [&enabled, &same_name] {
+            write_files(root, &[("tests/a.rs", a)]);
+            let failed = call_with(&mut server, json!({ "tests": [file] })).await;
+            let text = text_of(&failed);
+            assert_eq!(failed["isError"], true, "{text}");
+            for said in [
+                format!("\n- `{file}`: failed\n"),
+                "\n$ cargo test --no-fail-fast --test b\n".to_owned(),
+                "legacy is off".to_owned(),
+            ] {
+                assert!(text.contains(&said), "{said}: {text}");
+            }
+        }
+        let looped = call_with(&mut server, json!({ "tests": [file], "repeat": 2 })).await;
+        let text = text_of(&looped);
+        assert!(
+            text.contains("2 of 2 runs, 0 passed, 2 failed") && text.contains("legacy is off"),
+            "{text}"
+        );
+
+        write_files(root, &[("tests/a.rs", &enabled), ("tests/b.rs", &enabled)]);
+        let refused = call_with(&mut server, json!({ "tests": [file] })).await;
+        let text = text_of(&refused);
+        assert_eq!(refused["isError"], true, "{text}");
+        assert!(
+            text.contains("refused: no test target that may load it lists its tests (a, b)"),
+            "{text}"
+        );
+
+        // Nextest's runs list nothing first: what one ran tells.
+        let nextest = TestCommand::parse("cargo nextest run");
+        let named = named_test(root, file, &mut TestTargets::default()).unwrap();
+        let ran = |name: &str| format!("PASS [   0.004s] named-fixture::b {name}\n");
+        assert!(named.ran_in(nextest.as_ref(), &ran("pages::loads")));
+        assert!(!named.ran_in(nextest.as_ref(), &ran("answers")));
     }
 
     /// Issue #1768: check changed runs through the tool on the workspace as it is now, as the

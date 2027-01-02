@@ -1129,12 +1129,54 @@ fn names(tokens: &[Toml]) -> Vec<String> {
     names.collect()
 }
 
+/// A folder that inline modules look for their modules' files in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Directory {
+    path: String,
+    /// It starts from the source file's own folder, as the outermost of the inline modules has
+    /// a `path` attribute, not from the folder of the file's modules.
+    beside: bool,
+}
+
+/// The most folders followed for one inline module.
+const MAX_DIRECTORIES: usize = 64;
+
+/// Each folder that the inline module `name` may have in those of the module it is in, by its
+/// `path` attributes `given`, each with whether it is conditional: the first that applies gives
+/// it, or else its name does.
+fn directories(parents: &[Directory], name: &str, given: &[(String, bool)]) -> Vec<Directory> {
+    let sure = given.iter().position(|(_, conditional)| !conditional);
+    let given = &given[..sure.map_or(given.len(), |at| at + 1)];
+    let own = sure.is_none().then_some((name, false));
+    let mut found = Vec::new();
+    for parent in parents {
+        let given = given.iter().map(|(dir, _)| (dir.as_str(), true));
+        for (dir, beside) in given.chain(own) {
+            let directory = if parent.path.is_empty() {
+                Directory {
+                    path: dir.to_owned(),
+                    beside,
+                }
+            } else {
+                Directory {
+                    path: format!("{}/{dir}", parent.path),
+                    beside: parent.beside,
+                }
+            };
+            if found.len() < MAX_DIRECTORIES && !found.contains(&directory) {
+                found.push(directory);
+            }
+        }
+    }
+    found
+}
+
 /// A module declared without its body: `mod name;`.
 #[derive(Debug, Clone)]
 struct Declared {
     scope: Vec<String>,
-    /// Inline modules may name a different folder with #[path].
-    directory: String,
+    /// Each folder the inline modules it is in may have.
+    directories: Vec<Directory>,
     name: String,
     /// The files its `path` attributes give.
     paths: Vec<String>,
@@ -1148,28 +1190,35 @@ impl Declared {
     /// Roots, explicit paths and mod.rs own their folder. An ordinary name.rs
     /// looks for its children in name/, but still reads #[path] beside itself.
     fn files(&self, file: &str, owner: bool) -> Vec<(String, bool)> {
-        let home = if owner {
-            folder(file)
-        } else {
-            file.strip_suffix(".rs").unwrap_or(file)
-        };
-        let Some(home) = module_file(home, &self.directory) else {
-            return Vec::new();
-        };
-        let from = if self.scope.is_empty() {
-            folder(file)
-        } else {
-            &home
-        };
-        let mut files: Vec<_> = self
-            .paths
-            .iter()
-            .filter_map(|path| Some((module_file(from, path)?, true)))
-            .collect();
-        if self.maybe {
-            let name = &self.name;
-            files.extend(resolved(&home, &format!("{name}.rs")).map(|file| (file, false)));
-            files.extend(resolved(&home, &format!("{name}/mod.rs")).map(|file| (file, true)));
+        let mut files: Vec<(String, bool)> = Vec::new();
+        for directory in &self.directories {
+            let home = if owner || directory.beside {
+                folder(file)
+            } else {
+                file.strip_suffix(".rs").unwrap_or(file)
+            };
+            let Some(home) = module_file(home, &directory.path) else {
+                continue;
+            };
+            let from = if self.scope.is_empty() {
+                folder(file)
+            } else {
+                &home
+            };
+            let paths = self.paths.iter();
+            let mut here: Vec<_> = paths
+                .filter_map(|path| Some((module_file(from, path)?, true)))
+                .collect();
+            if self.maybe {
+                let name = &self.name;
+                here.extend(resolved(&home, &format!("{name}.rs")).map(|file| (file, false)));
+                here.extend(resolved(&home, &format!("{name}/mod.rs")).map(|file| (file, true)));
+            }
+            for file in here {
+                if !files.contains(&file) {
+                    files.push(file);
+                }
+            }
         }
         files
     }
@@ -1239,7 +1288,7 @@ impl Source {
     fn of(text: &str, local_tests: bool) -> Self {
         let code = Code(tokens(text));
         let mut source = Self::default();
-        let mut mods: Vec<(String, usize, String)> = Vec::new();
+        let mut mods: Vec<(String, usize, Vec<Directory>)> = Vec::new();
         let mut depth = 0usize;
         // The `path` attributes before the next item, and whether each is conditional.
         let mut files: Vec<(String, bool)> = Vec::new();
@@ -1317,6 +1366,12 @@ impl Source {
                 Token::Text(text) => source.text(&code, at, text),
                 Token::Word(word) => {
                     let next = code.word(at + 1);
+                    let folders = || {
+                        mods.last().map_or_else(
+                            || vec![Directory::default()],
+                            |(_, _, folders)| folders.clone(),
+                        )
+                    };
                     match (word.as_str(), next) {
                         ("mod", Some(_)) if disabled && code.is(at + 2, '{') => {
                             at = code.closing(at + 2) + 1;
@@ -1325,14 +1380,17 @@ impl Source {
                             continue;
                         }
                         ("mod" | "include", _) if disabled => {}
+                        // What a macro's body declares isn't there until something calls it.
+                        ("macro_rules", _) if local_tests && code.is(at + 1, '!') => {
+                            at = code.closing(at + 3) + 1;
+                            files.clear();
+                            (disabled, uncertain) = (false, false);
+                            continue;
+                        }
                         ("mod", Some(name)) if code.is(at + 2, ';') => {
                             source.declared.push(Declared {
                                 scope: scope(),
-                                directory: mods
-                                    .iter()
-                                    .map(|(_, _, dir)| dir.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join("/"),
+                                directories: folders(),
                                 name: name.to_owned(),
                                 maybe: files.iter().all(|(_, conditional)| *conditional),
                                 uncertain: uncertain
@@ -1348,11 +1406,8 @@ impl Source {
                             {
                                 uncertain_from.get_or_insert(depth);
                             }
-                            let dir = files
-                                .iter()
-                                .find(|(_, conditional)| !conditional)
-                                .map_or(name, |(dir, _)| dir);
-                            mods.push((name.to_owned(), depth, dir.to_owned()));
+                            let folders = directories(&folders(), name, &files);
+                            mods.push((name.to_owned(), depth, folders));
                             let path = mods.iter().map(|(name, _, _)| name.clone()).collect();
                             source.inline.push(path);
                             files.clear();
@@ -2803,6 +2858,57 @@ mod tests {
         ] {
             assert_eq!(loads(root, file), [expected], "{root}");
         }
+    }
+
+    #[test]
+    fn a_conditional_path_of_an_inline_module_keeps_its_folder_and_the_default_one() {
+        let alt = r#"#[cfg_attr(feature = "alt", path = "alt")]"#;
+        let pages = |folder: &str| (format!("tests/{folder}/pages.rs"), true);
+        for (root, expected) in [
+            (
+                format!("{alt} mod group {{ mod pages; }}"),
+                vec![pages("alt"), pages("group")],
+            ),
+            (
+                format!("{alt} #[path = \"own\"] mod group {{ mod pages; }}"),
+                vec![pages("alt"), pages("own")],
+            ),
+            (
+                format!("mod a {{ {alt} mod group {{ mod pages; }} }}"),
+                vec![pages("a/alt"), pages("a/group")],
+            ),
+            (
+                format!("{alt} mod group {{ {alt} mod b {{ mod pages; }} }}"),
+                ["alt/alt", "alt/b", "group/alt", "group/b"]
+                    .map(pages)
+                    .to_vec(),
+            ),
+        ] {
+            let modules = test_modules("tests/ui.rs".into(), &|file| {
+                (file == "tests/ui.rs").then(|| root.clone())
+            });
+            let found: Vec<_> = (modules.iter())
+                .filter(|(file, _)| file.ends_with("/pages.rs"))
+                .map(|(file, loads)| (file.clone(), loads.iter().all(|load| load.uncertain)))
+                .collect();
+            assert_eq!(found, expected, "{root}");
+        }
+    }
+
+    #[test]
+    fn local_tests_skip_what_a_macros_body_declares_but_ci_dependencies_keep_it() {
+        let text = "#[cfg(false)]\n#[path = \"none.rs\"]\nmacro_rules! unused {\n    \
+                    () => { mod a; include!(\"b.rs\"); };\n}\nmod pages;\n";
+        let declared = |local_tests| -> Vec<(String, Vec<String>)> {
+            (Source::of(text, local_tests).declared.into_iter())
+                .map(|module| (module.name, module.paths))
+                .collect()
+        };
+        let plain = |name: &str| (name.to_owned(), Vec::new());
+        assert_eq!(declared(true), [plain("pages")]);
+        assert_eq!(declared(false), [plain("a"), plain("pages")]);
+        assert!(included_files("tests/ui.rs", text).is_empty());
+        assert_eq!(Source::of(text, false).includes.len(), 1);
     }
 
     #[test]
