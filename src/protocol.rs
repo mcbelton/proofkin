@@ -135,6 +135,10 @@ pub enum Message {
         /// answer. Older peers answer while it may still run, and aren't sent the step again.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         confirms_stops: bool,
+        /// The sender takes `task_withdraw` (#5226): it gives a task that never started there
+        /// back, and says so. Older peers don't, and keep a task while its plan is held.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        withdraws: bool,
         /// The sender's owner's recovery key: a revocation it signs drops the sender's key
         /// on the receiver (see [`crate::keys::Revocation`]). The receiver keeps the first
         /// one a peer tells it. Absent when its owner made none, and on older peers.
@@ -390,6 +394,13 @@ pub enum Message {
     /// just before its `TaskCancel`: the worker keeps the branch of its unfinished work until its
     /// requester says no resume needs it. Older workers ignore it and stop at the `TaskCancel`.
     TaskTimedOut {
+        task_id: u64,
+    },
+    /// The requester's plan is paused, or waits, while `task_id` was last said to be queued
+    /// (#5226). The worker stops it only if it never had one of its slots, and says so with
+    /// [`Progress::withdrawn`] before its result. One that started goes on, as what the requester
+    /// last heard may be older than that. Sent only to peers whose hello says `withdraws`.
+    TaskWithdraw {
         task_id: u64,
     },
     /// The plan steps the requester's kept runs still wait for at this worker, read from their
@@ -2199,6 +2210,10 @@ pub struct Progress {
     /// `merge_method`, to keep [`Message`] small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_refused: Option<Box<str>>,
+    /// The worker gave the task back as its requester asked with `task_withdraw` (#5226): it
+    /// never started there, and doesn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
     /// For a pull request step: the report of the maintenance round that just ended, as
     /// posted on the pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2642,6 +2657,14 @@ impl Progress {
             phase,
             text: text.into(),
             ..Self::default()
+        }
+    }
+
+    /// That the task never started here, and was given back to its requester (#5226).
+    pub(crate) fn given_back() -> Self {
+        Self {
+            withdrawn: true,
+            ..Self::new(Phase::Queued, "given back before it started")
         }
     }
 
@@ -4002,6 +4025,7 @@ mod tests {
             reviews: Vec::new(),
             relays_events: true,
             confirms_stops: true,
+            withdraws: true,
             recovery: None,
             os: Some("linux".into()),
             display_name: Some("Belton Albert".into()),
@@ -4076,6 +4100,7 @@ mod tests {
             .replace(r#","ranks":true"#, "")
             .replace(r#","relays_events":true"#, "")
             .replace(r#","confirms_stops":true"#, "")
+            .replace(r#","withdraws":true"#, "")
             .replace(r#","os":"linux""#, "")
             .replace(r#","display_name":"Belton Albert""#, "")
             .replace(r#","tasks":[12,40]"#, "")
@@ -4103,6 +4128,7 @@ mod tests {
             ranks,
             relays_events,
             confirms_stops,
+            withdraws,
             version,
             os,
             display_name,
@@ -4131,6 +4157,7 @@ mod tests {
                 && !ranks
                 && !relays_events
                 && !confirms_stops
+                && !withdraws
                 && version.is_none()
                 && os.is_none()
                 && display_name.is_none()

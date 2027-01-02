@@ -1,0 +1,16 @@
+{
+  "claims": [
+    {
+      "id": "PEER-REVIEW-RATINGS-5074",
+      "area": "pull-requests",
+      "claim": "A peer reviewer's model is asked to report only failures it can show, and to say of each new finding what goes wrong, what has to happen for it, and how bad and how likely it is in fixed words: serious, wrong result or cosmetic; normal use, unusual use or only made on purpose. Code derives high, medium or low from them, always high when a security boundary is crossed, also on purpose. The ratings reach the boss with the answer and are kept in the review records. A finding whose rating is missing, incomplete or in other words is posted and counted as before, unrated, and answers and records of earlier releases are still read.",
+      "tests": [
+        "lib::pulls::peer_review::severity_and_likelihood_give_the_level_and_a_crossed_security_boundary_is_always_high",
+        "lib::pulls::peer_review::a_reviewers_prompt_asks_for_shown_failures_rated_in_the_fixed_words",
+        "lib::pulls::peer_review::a_finding_is_rated_only_by_a_whole_rating_in_the_fixed_words",
+        "lib::pulls::peer_review::a_review_without_ratings_is_read_as_before",
+        "lib::pulls::review_records::ratings_are_kept_and_records_of_other_releases_still_load"
+      ]
+    }
+  ]
+}

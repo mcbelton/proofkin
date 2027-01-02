@@ -107,6 +107,8 @@ function plan(id, { title = null, issue = null, record = null, steps, waits = []
   const run = {
     ...(title ? { title } : {}), started_ms: ago(started),
     ...(ended != null ? { ended_ms: ago(ended) } : {}), ...(waits.length ? { waits } : {}),
+    // What its card in Tasks offers (#5226).
+    ...(ended == null ? { actions: ["start_without_waiting", "pause", "priority", "cancel"] } : {}),
   };
   const holding = waits.filter((w) => w.state === "waiting" || w.state === "blocked")
     .map((w) => ({ wait: w.wait, text: w.text, ...(w.state === "blocked" ? { blocked: true } : {}) }));

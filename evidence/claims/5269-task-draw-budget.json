@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "UI-TASK-DRAW-BUDGET-5269",
+      "area": "ui",
+      "claim": "The strict limit on a Tasks progress event's draw follows the runner's speed, not the page's (#5269): the median of 15 draws is at most twice the median of 15 rounds of fixed work. From given times, the same page passes on a runner and on one half as fast, a page that draws twice as slowly fails on both, and a page that makes or draws twice the cards fails on both even with its times within the limit. Without PROOFKIN_STRICT_LOAD_BUDGET the limit is 50 ms and the counts still hold. The report says the draw's time, the runner's, the limit and all 15 draws, and a run without times is an error.",
+      "tests": [
+        "ui::a_progress_draws_limit_follows_the_runners_speed_not_the_pages"
+      ]
+    }
+  ]
+}
