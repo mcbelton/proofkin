@@ -360,8 +360,55 @@ fn a_package_manager_keeps_its_version_and_hash_but_never_an_address() {
     assert_eq!((version(&plain).as_str(), &plain.hash), ("11.2.0", &None));
     let address = r#"{"packageManager": "pnpm@https://example.com/pnpm.tgz"}"#;
     let address = ask(address, Tool::Pnpm);
-    assert!(matches!(address.said, Said::Unknown(_)), "{address:?}");
+    assert_eq!(address.said, Said::Address);
     assert_eq!(address.fits("10.0.0"), None);
+    let tag = ask(r#"{"packageManager": "pnpm@latest"}"#, Tool::Pnpm);
+    assert_eq!(tag.said, Said::Unknown("latest".into()));
+}
+
+#[test]
+fn a_credential_in_a_package_managers_url_reaches_no_report() {
+    for package in [
+        r#"{"packageManager": "pnpm@https://me:s3cret@example.com/pnpm.tgz"}"#,
+        r#"{"packageManager": "pnpm@https://example.com/pnpm.tgz?token=s3cret"}"#,
+        r#"{"packageManager": "pnpm@https://example.com/pnpm.tgz+sha512.s3cret"}"#,
+        r#"{"packageManager": "pnpm@s3cret@example.com"}"#,
+        r#"{"devEngines": {"packageManager":
+            {"name": "pnpm", "version": "https://me:s3cret@example.com/pnpm.tgz"}}}"#,
+        r#"{"engines": {"pnpm": "https://example.com/pnpm.tgz?token=s3cret"}}"#,
+    ] {
+        let found = resolve(checkout(&[("package.json", package)]).path());
+        let path = tempfile::tempdir().unwrap();
+        let mut machine = crate::check_tools::Machine::new(path.path().as_os_str());
+        let lines = crate::check_tools::project_lines("app", &found, &mut machine);
+        assert_eq!(lines.len(), 1, "{package}: it is reported");
+        let report = format!("{found:?} {lines:?}");
+        assert!(!report.contains("s3cret"), "{report}");
+    }
+    let url = r#"{"packageManager": "pnpm@https://me:s3cret@example.com/pnpm.tgz"}"#;
+    assert_eq!(
+        top(&[("package.json", url)], Tool::Pnpm).unwrap(),
+        "package.json (packageManager) asks for pnpm from a URL, which isn't shown"
+    );
+}
+
+#[test]
+fn only_the_named_package_manager_is_asked_for() {
+    for named in [
+        r#""packageManager": "pnpm@10.15.0""#,
+        r#""devEngines": {"packageManager": {"name": "pnpm", "version": "10.15.0"}}"#,
+    ] {
+        let package = format!(r#"{{{named}, "engines": {{"npm": ">=10", "pnpm": ">=9"}}}}"#);
+        let found = resolve(checkout(&[("package.json", &package)]).path());
+        let tools: Vec<Tool> = found.folders[0].tools.keys().copied().collect();
+        assert_eq!(tools, [Tool::Pnpm], "{named}");
+        let pnpm = choice(&found, "", Tool::Pnpm).unwrap();
+        assert_eq!(pnpm.notes(""), [""; 0]);
+    }
+    // Without a name, each is asked for.
+    let package = r#"{"engines": {"npm": ">=10", "pnpm": ">=9"}}"#;
+    let found = resolve(checkout(&[("package.json", package)]).path());
+    assert_eq!(found.folders[0].tools.len(), 2);
 }
 
 #[test]
@@ -396,7 +443,8 @@ fn dotnet_reads_a_commented_global_json_and_plain_target_frameworks() {
     let net9 = project("<TargetFramework>net9.0</TargetFramework>");
     assert_eq!(
         top(&[("A.csproj", &net8), ("B.csproj", &net9)], Tool::Dotnet).unwrap(),
-        "B.csproj (TargetFrameworks) says net8.0;net9.0"
+        "B.csproj (TargetFramework) says net9.0",
+        "only what that file says itself"
     );
     let unknown = project("<TargetFramework>$(Framework)</TargetFramework>");
     let files = [("A.csproj", &*unknown), ("Directory.Build.props", &net8)];
@@ -452,6 +500,107 @@ fn broken_and_oversized_files_are_named_and_the_other_folders_still_resolve() {
     ] {
         assert_eq!(asked(&found, folder, tool), None, "{folder}");
     }
+}
+
+#[test]
+fn java_8_and_1_8_are_the_same_version() {
+    let java = |file: &str, listed: &str| {
+        let listed = format!("java {listed}\n");
+        let files = [(".java-version", file), (".tool-versions", &*listed)];
+        let found = resolve(checkout(&files).path());
+        choice(&found, "", Tool::Java).unwrap().clone()
+    };
+    for (file, listed) in [("8", "1.8"), ("1.8", "8"), ("1.8", "8.0.392")] {
+        let java = java(file, listed);
+        assert_eq!(java.notes(""), [""; 0], "{file} and {listed}");
+        assert_eq!(java.ask.fits("1.8.0_392"), Some(true), "{file}");
+        assert_eq!(java.ask.fits("17.0.2"), Some(false), "{file}");
+    }
+    assert_eq!(
+        java("1.8", "17").notes(""),
+        [".java-version says 1.8, .tool-versions says 17; the first counts"],
+        "as the file says it"
+    );
+}
+
+#[test]
+fn a_global_json_with_a_comment_that_doesnt_end_is_broken() {
+    let sdk = r#"{"sdk": {"version": "8.0.100"}}"#;
+    for end in ["/* ours", "/*/", "/* a */ /*"] {
+        let found = resolve(checkout(&[("global.json", &format!("{sdk} {end}"))]).path());
+        assert_eq!(asked(&found, "", Tool::Dotnet), None, "{end}");
+        let broken = "global.json can't be read: it isn't valid JSON";
+        assert_eq!(passed(&found), [broken], "{end}");
+    }
+}
+
+#[test]
+fn a_toml_file_its_own_tool_would_refuse_gives_no_version() {
+    let python = "[project]\nrequires-python = '>=3.11'\n";
+    for more in [
+        "requires-python = '>=3.12'",
+        "x = invalid",
+        "x = 1.2.3",
+        "x = 01",
+        "x = 2025-02-30",
+        "x =",
+        "x = 1 y = 2",
+        "x = 'a' 'b'",
+        "x = [1 2]",
+        "x = {a = 1, a = 2}",
+        r#"x = "\q""#,
+        r#"x = "\uD800""#,
+        r#"x = "\u+123""#,
+        r#"x = """a"#,
+        "x.a = 1\nx = 2",
+        "x = {}\nx.a = 1",
+        "x = {}\n[project.x]",
+        "x.a = 1\n[project.x]",
+        "x = []\n[[project.x]]",
+        "[project]",
+        "[[project]]",
+        "[a.b]\n[a]\nb.c = 1",
+        "[a]\n[a]",
+        "[]",
+        "[a] b = 1",
+    ] {
+        let text = format!("{python}{more}\n");
+        let found = resolve(checkout(&[("pyproject.toml", &text)]).path());
+        assert_eq!(asked(&found, "", Tool::Python), None, "{more}");
+        let broken = "pyproject.toml can't be read: it isn't valid TOML";
+        assert_eq!(passed(&found), [broken], "{more}");
+    }
+    for more in [
+        "x = [1, +2.5e-3, 0xFF, 1_000, -inf, true, [], {}, ] # all",
+        "x = [2025-02-28, 2025-02-28 07:32:00, 2025-02-28T07:32:00.5-07:00, 07:32]",
+        "x = {a.b = 1, a.c = 'no\\escape'}\r\n\"a b\".'c' = 2",
+        "x = \"\"\"\n a \\\n  \"\"b\"\"\"\"\"",
+        "x.a = 1\nx.b = 2\n[project.x.c]",
+        "[a.b]\n[a]\nc = 1\n[a.d]",
+        "[[a]]\nb = 1\n[a.c]\n[[a]]\nb = 1\n[a.c]",
+    ] {
+        let text = format!("{python}{more}");
+        let found = resolve(checkout(&[("pyproject.toml", &text)]).path());
+        assert_eq!(passed(&found), [""; 0], "{more}");
+        let said = "pyproject.toml (requires-python) says >=3.11";
+        assert_eq!(asked(&found, "", Tool::Python).unwrap(), said, "{more}");
+    }
+}
+
+#[test]
+fn an_escape_in_a_toml_string_is_read() {
+    for node in [
+        r#"node = "\u0032\u0030""#,
+        r#"node = "\U000000320""#,
+        r#""n\u006Fde" = "20""#,
+        "node = \"\"\"\\\n  2\\\n  0\"\"\"",
+    ] {
+        let mise = format!("[tools]\n{node}\n");
+        let said = top(&[("mise.toml", &mise)], Tool::Node);
+        assert_eq!(said.as_deref(), Some("mise.toml says 20"), "{node}");
+    }
+    let plain = r"tools.node = '\u0032\u0030'";
+    assert_eq!(top(&[("mise.toml", plain)], Tool::Node), None);
 }
 
 #[test]
@@ -522,11 +671,6 @@ fn links_are_never_followed_out_of_the_checkout() {
     assert_eq!(asked(&found, "web", Tool::Node), None);
     assert_eq!(passed(&found), ["web/.nvmrc is a link and wasn't followed"]);
 
-    // One that takes a folder's place after the walk saw it isn't followed either.
-    let root = app.path().canonicalize().unwrap();
-    let through = read_text(&root.join("linked").join("package.json"));
-    assert_eq!(through, Err(Why::Link));
-
     #[cfg(unix)]
     {
         let app = checkout(&[("package.json", "{}")]);
@@ -536,6 +680,49 @@ fn links_are_never_followed_out_of_the_checkout() {
         assert_eq!(asked(&found, "", Tool::Node), None);
         assert_eq!(passed(&found), [".nvmrc is a link and wasn't followed"]);
     }
+}
+
+#[test]
+fn a_folder_replaced_by_a_link_while_it_is_searched_leads_nowhere() {
+    let outside = checkout(&[
+        (".nvmrc", "16\n"),
+        ("package.json", "{}"),
+        ("deep/.nvmrc", "16\n"),
+        ("deep/package.json", "{}"),
+    ]);
+    // What `app` asks for when `web` is replaced once `when` is listed.
+    let replaced = |when: &str| {
+        let app = checkout(&[
+            ("web/.nvmrc", "20\n"),
+            ("web/package.json", "{}"),
+            ("web/deep/.nvmrc", "22\n"),
+        ]);
+        let web = app.path().join("web");
+        let mut times = 0;
+        let found = search(app.path(), |listed| {
+            if listed == when {
+                std::fs::rename(&web, app.path().join("moved")).unwrap();
+                link_folder(outside.path(), &web);
+                times += 1;
+            }
+        });
+        assert_eq!(times, 1);
+        found
+    };
+
+    // Seen in the top folder, and not opened yet.
+    let found = replaced("");
+    assert_eq!(names(&found), [""; 0]);
+    assert_eq!(passed(&found), ["web is a link and wasn't followed"]);
+
+    // Open already: its files are still its own, and what is below it isn't reached by the link.
+    let found = replaced("web");
+    assert_eq!(names(&found), ["web"]);
+    assert_eq!(
+        asked(&found, "web", Tool::Node).unwrap(),
+        "web/.nvmrc says 20"
+    );
+    assert_eq!(passed(&found), ["web/deep is a link and wasn't followed"]);
 }
 
 #[test]

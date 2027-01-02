@@ -7,16 +7,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
 
 use regex::RegexSet;
 use serde_json::Value;
 
-use crate::chat_context::{open_unfollowed, plain};
 use crate::check_tools::{Tool, Wanted, engines, global_sdk, go_directive, version_file};
-use crate::pulls::ci::{Toml, statements};
+
+mod folder;
+mod toml;
+use folder::{Folder, Kind};
+use toml::Table;
 
 /// The most project folders, the most levels below the top, and the largest file read.
 const MAX_FOLDERS: usize = 200;
@@ -24,8 +26,6 @@ const MAX_LEVELS: usize = 8;
 const MAX_FILE: u64 = 256 * 1024;
 /// The longest version or range taken from a file.
 const MAX_VERSION: usize = 200;
-/// How deep the values of a TOML file may nest.
-const MAX_NESTING: usize = 32;
 
 const PASSED: [&str; 5] = [".git", "node_modules", ".venv", "target", "vendor"];
 
@@ -102,8 +102,12 @@ pub struct Ask {
 pub enum Said {
     /// A version or a range, as the file says it.
     Version(Wanted),
-    /// What can't be told without running something (`$(Framework)`), or is an address.
+    /// What can't be told without running something (`$(Framework)`), or without asking a server
+    /// (`latest`).
     Unknown(String),
+    /// An address the package manager comes from. It may hold a password or a token, so it is
+    /// never kept.
+    Address,
     /// It names the package manager, without a version.
     Nothing,
 }
@@ -159,12 +163,20 @@ impl Ask {
         let Said::Version(wanted) = &self.said else {
             return None;
         };
-        // Java 8 calls itself 1.8.
-        let have = match have.strip_prefix("1.") {
-            Some(rest) if self.tool == Tool::Java && !wanted.version.starts_with("1.") => rest,
-            _ => have,
-        };
-        wanted.allows(have)
+        self.numbered(wanted).allows(self.number(have))
+    }
+
+    /// The `version` of its tool by the number that compares: Java 8 calls itself 1.8 too.
+    fn number<'v>(&self, version: &'v str) -> &'v str {
+        let old = version.strip_prefix("1.");
+        old.filter(|_| self.tool == Tool::Java).unwrap_or(version)
+    }
+
+    fn numbered(&self, wanted: &Wanted) -> Wanted {
+        Wanted {
+            version: self.number(&wanted.version).to_owned(),
+            ..wanted.clone()
+        }
     }
 
     /// Whether it says which package manager the folder uses, not only what one must meet.
@@ -177,7 +189,9 @@ impl Ask {
     fn goes_with(&self, other: &Self) -> bool {
         self.tool == other.tool
             && match (&self.said, &other.said) {
-                (Said::Version(mine), Said::Version(theirs)) => mine.agrees(theirs) != Some(false),
+                (Said::Version(mine), Said::Version(theirs)) => {
+                    self.numbered(mine).agrees(&other.numbered(theirs)) != Some(false)
+                }
                 _ => true,
             }
     }
@@ -196,6 +210,10 @@ impl fmt::Display for Ask {
             }
             Said::Version(wanted) => write!(f, " says {}", wanted.version),
             Said::Unknown(said) => write!(f, " says {said}, which isn't known"),
+            Said::Address => {
+                let name = self.tool.name();
+                write!(f, " asks for {name} from a URL, which isn't shown")
+            }
             Said::Nothing => write!(f, " is {}'s", self.tool.name()),
         }
     }
@@ -214,44 +232,54 @@ impl Choice {
 /// What each project folder of `checkout` asks of each tool: what its own files say, else
 /// those of the nearest folder above it that says anything of the tool.
 pub fn resolve(checkout: &Path) -> Toolsets {
+    search(checkout, |_| ())
+}
+
+/// [`resolve`], which calls `listed` with each folder once what is in it is known and before any
+/// of that is opened.
+fn search(checkout: &Path, mut listed: impl FnMut(&str)) -> Toolsets {
     let mut found = Toolsets::default();
     let root = match checkout.canonicalize() {
+        Ok(root) => Folder::open(&root),
+        Err(error) => Err(Why::Unreadable(error.to_string())),
+    };
+    let root = match root {
         Ok(root) => root,
-        Err(error) => {
-            found.pass("", Why::Unreadable(error.to_string()));
+        Err(why) => {
+            found.pass("", why);
             return found;
         }
     };
     let mut ignores = Vec::new();
-    let info = root.join(".git").join("info");
-    let is_folder = |path: &Path| {
-        path.symlink_metadata()
-            .is_ok_and(|meta| meta.is_dir() && plain(&meta))
-    };
-    if is_folder(&root.join(".git")) && is_folder(&info) && info.join("exclude").is_file() {
-        found.ignore(&info.join("exclude"), ".git/info/exclude", "", &mut ignores);
+    if let Ok(info) = root.below(".git/info")
+        && let Ok(entries) = info.entries()
+        && let Some(Kind::File | Kind::Link) = entries.get("exclude")
+    {
+        found.ignore(&info, "exclude", ".git/info", "", &mut ignores);
     }
     let mut too_deep = false;
-    let mut queue = VecDeque::from([(root, String::new(), 0, ignores)]);
-    while let Some((dir, folder, level, mut ignores)) = queue.pop_front() {
-        let at = |name: &str| match folder.as_str() {
-            "" => name.to_owned(),
-            folder => format!("{folder}/{name}"),
-        };
-        let entries = match entries(&dir) {
-            Ok(entries) => entries,
-            Err(error) => {
-                found.pass(&folder, Why::Unreadable(error.to_string()));
+    let mut queue = VecDeque::from([(String::new(), 0, ignores)]);
+    while let Some((folder, level, mut ignores)) = queue.pop_front() {
+        // Opened only now, from the top down: the queue may be longer than the number of files a
+        // process may have open.
+        let opened = root.below(&folder).and_then(|dir| {
+            let entries = dir.entries()?;
+            Ok((dir, entries))
+        });
+        let (dir, entries) = match opened {
+            Ok(opened) => opened,
+            Err(why) => {
+                found.pass(&folder, why);
                 continue;
             }
         };
+        listed(&folder);
         if entries.get(".gitignore") == Some(&Kind::File) {
-            let path = dir.join(".gitignore");
-            found.ignore(&path, &at(".gitignore"), &folder, &mut ignores);
+            found.ignore(&dir, ".gitignore", &folder, &folder, &mut ignores);
         }
         let mut names = BTreeSet::new();
         for (name, kind) in entries {
-            let path = at(&name);
+            let path = path_in(&folder, &name);
             let is_dir = kind == Kind::Folder;
             let wanted = if is_dir {
                 !PASSED.contains(&name.as_str())
@@ -271,7 +299,7 @@ pub fn resolve(checkout: &Path) -> Toolsets {
             }
             match kind {
                 Kind::Folder if level < MAX_LEVELS => {
-                    queue.push_back((dir.join(&name), path, level + 1, ignores.clone()));
+                    queue.push_back((path, level + 1, ignores.clone()));
                 }
                 Kind::Folder if !too_deep => {
                     too_deep = true;
@@ -328,13 +356,21 @@ impl Toolsets {
         None
     }
 
-    fn ignore(&mut self, file: &Path, path: &str, base: &str, ignores: &mut Vec<Rc<Ignore>>) {
-        let ignore = read_text(file).and_then(|text| {
+    /// Adds the rules of the file `name` in `dir`, whose path is `folder`, for what is in `base`.
+    fn ignore(
+        &mut self,
+        dir: &Folder,
+        name: &str,
+        folder: &str,
+        base: &str,
+        ignores: &mut Vec<Rc<Ignore>>,
+    ) {
+        let ignore = dir.text(name).and_then(|text| {
             Ignore::of(base, &text).ok_or(Why::Unreadable("it has too many rules".to_owned()))
         });
         match ignore {
             Ok(ignore) => ignores.push(Rc::new(ignore)),
-            Err(why) => self.pass(path, why),
+            Err(why) => self.pass(&path_in(folder, name), why),
         }
     }
 }
@@ -362,16 +398,23 @@ fn inherit(tools: &mut BTreeMap<Tool, Choice>, above: &BTreeMap<Tool, Choice>) {
     }
 }
 
-/// The first of `asks` for each tool, with those after it that don't go with it.
+/// The first of `asks` for each tool, with those after it that don't go with it. Of the package
+/// managers only the named one counts, where one is.
 fn settle(asks: Vec<Ask>) -> BTreeMap<Tool, Choice> {
-    let mut manager = None;
+    let manager = asks.iter().find(|ask| ask.names_manager());
+    let manager = manager.map(|ask| ask.tool);
     let mut tools: BTreeMap<Tool, Choice> = BTreeMap::new();
     for ask in asks {
-        // A folder has one package manager: a second one named is a disagreement.
-        let tool = if ask.names_manager() {
-            *manager.get_or_insert(ask.tool)
-        } else {
-            ask.tool
+        let tool = match manager {
+            Some(manager) if manager != ask.tool && MANAGERS.contains(&ask.tool) => {
+                // A second one named is a disagreement; what one must meet that the folder
+                // doesn't use (`engines.npm` beside pnpm) asks for nothing.
+                if !ask.names_manager() {
+                    continue;
+                }
+                manager
+            }
+            _ => ask.tool,
         };
         match tools.get_mut(&tool) {
             None => {
@@ -385,34 +428,12 @@ fn settle(asks: Vec<Ask>) -> BTreeMap<Tool, Choice> {
     tools
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    File,
-    Folder,
-    Link,
-}
-
-/// What is in `dir`, by name. What is no file, folder or link is left out.
-fn entries(dir: &Path) -> std::io::Result<BTreeMap<String, Kind>> {
-    let mut entries = BTreeMap::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        // Of the entry itself, not of what a link leads to. One that is gone by now is left out.
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let kind = if !plain(&meta) {
-            Kind::Link
-        } else if meta.is_dir() {
-            Kind::Folder
-        } else if meta.is_file() {
-            Kind::File
-        } else {
-            continue;
-        };
-        entries.insert(entry.file_name().to_string_lossy().into_owned(), kind);
+/// The path in the checkout of `name` in `folder`.
+fn path_in(folder: &str, name: &str) -> String {
+    match folder {
+        "" => name.to_owned(),
+        folder => format!("{folder}/{name}"),
     }
-    Ok(entries)
 }
 
 /// Whether a folder with the file `name` is a project folder.
@@ -423,32 +444,9 @@ fn makes_project(name: &str) -> bool {
         || name.starts_with("build.gradle")
 }
 
-/// The text of `path`, an absolute path without links: at most [`MAX_FILE`] of it, and never
-/// what a link put there or above it since leads to.
-fn read_text(path: &Path) -> Result<String, Why> {
-    let unreadable = |error: std::io::Error| Why::Unreadable(error.to_string());
-    let file = open_unfollowed(path).map_err(unreadable)?;
-    let meta = file.metadata().map_err(unreadable)?;
-    if !plain(&meta) || path.canonicalize().map_err(unreadable)? != path {
-        return Err(Why::Link);
-    }
-    if !meta.is_file() {
-        return Err(Why::Unreadable("it isn't a file".to_owned()));
-    }
-    let mut bytes = Vec::new();
-    let read = file.take(MAX_FILE + 1).read_to_end(&mut bytes);
-    read.map_err(unreadable)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(Why::TooLarge);
-    }
-    let text =
-        String::from_utf8(bytes).map_err(|_| Why::Unreadable("it isn't UTF-8 text".to_owned()))?;
-    Ok(text.trim_start_matches('\u{FEFF}').to_owned())
-}
-
 /// A project folder while its files are read.
 struct Reading<'a> {
-    dir: &'a Path,
+    dir: &'a Folder,
     folder: &'a str,
     /// Its files that may be read.
     names: BTreeSet<String>,
@@ -499,7 +497,7 @@ impl Reading<'_> {
         // The older file has only the channel, or what the newer one has.
         let channel = self.parsed("rust-toolchain", "TOML", |text| {
             if text.contains('[') {
-                Settings::of(text).map(|rust| rust.get(&["toolchain", "channel"]))
+                Table::of(text).map(|rust| rust.get(&["toolchain", "channel"]))
             } else {
                 Some(version_file(text))
             }
@@ -532,7 +530,7 @@ impl Reading<'_> {
         if !self.names.contains(name) {
             return None;
         }
-        match read_text(&self.dir.join(name)) {
+        match self.dir.text(name) {
             Ok(text) => Some(text),
             Err(why) => {
                 self.found.pass(&self.path(name), why);
@@ -557,22 +555,20 @@ impl Reading<'_> {
         parsed
     }
 
-    fn toml(&mut self, name: &str) -> Settings {
-        self.parsed(name, "TOML", Settings::of).unwrap_or_default()
+    fn toml(&mut self, name: &str) -> Table {
+        self.parsed(name, "TOML", Table::of).unwrap_or_default()
     }
 
     fn path(&self, name: &str) -> String {
-        match self.folder {
-            "" => name.to_owned(),
-            folder => format!("{folder}/{name}"),
-        }
+        path_in(self.folder, name)
     }
 
     /// Takes what `from` in `file` says of `tool`, if it says anything.
     fn ask(&mut self, tool: Tool, file: &str, from: &str, said: Option<String>) {
         let Some(said) = said else { return };
         let said = said.trim();
-        let odd = said.contains(|c| c == '\\' || !shown(c));
+        // No version has a `:`, but an address does, and that may hold a password.
+        let odd = said.contains(|c| matches!(c, '\\' | ':') || !shown(c));
         if said.is_empty() || said.len() > MAX_VERSION || odd {
             let why = Why::Unreadable(format!("its {from} is no version"));
             self.found.pass(&self.path(file), why);
@@ -600,7 +596,7 @@ impl Reading<'_> {
 
     /// What `.tool-versions` and `mise.toml` say of `tool`, which they call one of `names`:
     /// plain versions only, never a template, an address, a path or a plugin's word.
-    fn many_tools(&mut self, tool: Tool, names: &[&str], tool_versions: &str, mise: &Settings) {
+    fn many_tools(&mut self, tool: Tool, names: &[&str], tool_versions: &str, mise: &Table) {
         let listed = tool_versions.lines().find_map(|line| {
             let mut words = line.split('#').next()?.split_whitespace();
             names.contains(&words.next()?).then(|| words.next())?
@@ -636,9 +632,17 @@ impl Reading<'_> {
                 let said = Said::Version(Wanted::new(from, number));
                 self.push(tool, FILE, from, said).hash = hash.map(str::to_owned);
             } else {
-                // Such as an address: it may choose a version, never where that comes from.
-                let said = version.escape_debug().take(MAX_VERSION).collect();
-                self.push(tool, FILE, from, Said::Unknown(said));
+                // It may choose a version, never where that comes from. Only a tag or a range is
+                // shown: an address may hold a password or a token.
+                let plain = |c: char| c.is_ascii_alphanumeric() || " .-_^~*<>=".contains(c);
+                let said = if version.contains([':', '/']) {
+                    Said::Address
+                } else if version.chars().all(plain) {
+                    Said::Unknown(version.chars().take(MAX_VERSION).collect())
+                } else {
+                    Said::Unknown("more than a version".to_owned())
+                };
+                self.push(tool, FILE, from, said);
             }
         }
 
@@ -693,45 +697,36 @@ impl Reading<'_> {
         self.frameworks(&["Directory.Build.props".to_owned()]);
     }
 
-    /// What the project files `names` target, all of it together: the folder needs an SDK that
-    /// builds each of them. It is said to come from the one that asks for the newest.
+    /// What the one of the project files `names` targets that asks for the newest SDK, which
+    /// builds what the others target too.
     fn frameworks(&mut self, names: &[String]) {
-        let mut all: Vec<String> = Vec::new();
-        let mut newest: Option<(&String, Wanted)> = None;
+        let mut newest: Option<(&String, &str, Wanted)> = None;
         for name in names {
             let Some(text) = self.text(name) else {
                 continue;
             };
             let targets = target_frameworks(&text);
-            if targets.is_empty() {
-                continue;
-            }
+            let from = match targets.len() {
+                0 => continue,
+                1 => "TargetFramework",
+                _ => "TargetFrameworks",
+            };
             let said = targets.join(";");
             if said.contains("$(") {
                 let said = said.escape_debug().take(MAX_VERSION).collect();
                 self.push(Tool::Dotnet, name, "TargetFramework", Said::Unknown(said));
                 return;
             }
-            let wanted = Wanted::new("TargetFramework", &said);
-            // Only the newer asks for more than what the other does.
+            let wanted = Wanted::new(from, &said);
             let newer = newest
                 .as_ref()
-                .is_none_or(|(_, newest)| newest.lowest() < wanted.lowest());
+                .is_none_or(|(.., newest)| newest.lowest() < wanted.lowest());
             if newer {
-                newest = Some((name, wanted));
-            }
-            for target in targets {
-                if !all.contains(&target) {
-                    all.push(target);
-                }
+                newest = Some((name, from, wanted));
             }
         }
-        if let Some((name, _)) = newest {
-            let from = match all.len() {
-                1 => "TargetFramework",
-                _ => "TargetFrameworks",
-            };
-            self.ask(Tool::Dotnet, name, from, Some(all.join(";")));
+        if let Some((name, from, wanted)) = newest {
+            self.ask(Tool::Dotnet, name, from, Some(wanted.version));
         }
     }
 }
@@ -782,14 +777,21 @@ fn dev_engines(package: &Value, key: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// JSON `text` with a space for each `//` and `/* */` comment.
+/// JSON `text` with a space for each `//` and `/* */` comment. One without an end stays, so that
+/// the text is no JSON.
 fn without_comments(text: &str) -> String {
     let (mut json, mut rest) = (String::with_capacity(text.len()), text);
     let mut quoted = false;
     while let Some(c) = rest.chars().next() {
         let comment = match rest.get(..2).filter(|_| !quoted) {
             Some("//") => Some(rest.find('\n').unwrap_or(rest.len())),
-            Some("/*") => Some(rest[2..].find("*/").map_or(rest.len(), |end| end + 4)),
+            Some("/*") => match rest[2..].find("*/") {
+                Some(end) => Some(end + 4),
+                None => {
+                    json.push_str(rest);
+                    break;
+                }
+            },
             _ => None,
         };
         let mut len = c.len_utf8();
@@ -833,121 +835,6 @@ fn target_frameworks(project: &str) -> Vec<String> {
         }
     }
     targets
-}
-
-/// The settings of a TOML file whose values are strings, each with its whole key. Each string
-/// of a list has the list's key.
-#[derive(Debug, Default)]
-struct Settings(Vec<(Vec<String>, String)>);
-
-impl Settings {
-    /// None when `text` isn't TOML.
-    fn of(text: &str) -> Option<Self> {
-        let mut settings = Self::default();
-        let mut table = Vec::new();
-        let statements = statements(text);
-        if let Some([.., Toml::Text(cut), Toml::Mark('\\')]) = statements.last().map(Vec::as_slice)
-            && text.ends_with(|c| cut.ends_with(c))
-        {
-            // Its last string has no end.
-            return None;
-        }
-        for statement in &statements {
-            if statement[0] == Toml::Mark('[') {
-                let header = in_brackets(statement)?;
-                table = toml_key(in_brackets(header).unwrap_or(header))?;
-                continue;
-            }
-            let rest = settings.setting(&table, statement, 0)?;
-            if !rest.is_empty() {
-                return None;
-            }
-        }
-        Some(settings)
-    }
-
-    fn get(&self, key: &[&str]) -> Option<String> {
-        let found = self.0.iter().find(|(name, _)| name == key);
-        found.map(|(_, value)| value.clone())
-    }
-
-    /// Reads `key = value`, and gives what follows it.
-    fn setting<'t>(
-        &mut self,
-        table: &[String],
-        tokens: &'t [Toml],
-        depth: usize,
-    ) -> Option<&'t [Toml]> {
-        let equals = tokens.iter().position(|t| *t == Toml::Mark('='))?;
-        let key = [table, &toml_key(&tokens[..equals])?].concat();
-        self.value(&key, &tokens[equals + 1..], depth)
-    }
-
-    fn value<'t>(
-        &mut self,
-        key: &[String],
-        tokens: &'t [Toml],
-        depth: usize,
-    ) -> Option<&'t [Toml]> {
-        let (end, mut rest) = match tokens {
-            // One with an escape that wasn't read: a backslash stands for it, which no version
-            // has.
-            [Toml::Text(_), Toml::Mark('\\'), rest @ ..] => {
-                self.0.push((key.to_vec(), "\\".to_owned()));
-                return Some(rest);
-            }
-            [Toml::Text(text), rest @ ..] => {
-                self.0.push((key.to_vec(), text.clone()));
-                return Some(rest);
-            }
-            [Toml::Mark('['), rest @ ..] => (']', rest),
-            [Toml::Mark('{'), rest @ ..] => ('}', rest),
-            _ => {
-                // A number, a date or a truth value.
-                let part = |t: &Toml| matches!(t, Toml::Word(_) | Toml::Mark('.' | '+' | ':'));
-                let len = tokens.iter().take_while(|t| part(t)).count();
-                return (len > 0).then(|| &tokens[len..]);
-            }
-        };
-        if depth == MAX_NESTING {
-            return None;
-        }
-        loop {
-            if let [Toml::Mark(mark), after @ ..] = rest
-                && *mark == end
-            {
-                return Some(after);
-            }
-            rest = if end == '}' {
-                self.setting(key, rest, depth + 1)?
-            } else {
-                self.value(key, rest, depth + 1)?
-            };
-            match rest {
-                [Toml::Mark(','), after @ ..] => rest = after,
-                [Toml::Mark(mark), ..] if *mark == end => {}
-                _ => return None,
-            }
-        }
-    }
-}
-
-fn in_brackets(tokens: &[Toml]) -> Option<&[Toml]> {
-    match tokens {
-        [Toml::Mark('['), inner @ .., Toml::Mark(']')] => Some(inner),
-        _ => None,
-    }
-}
-
-/// The parts of a TOML key: names with dots between them.
-fn toml_key(tokens: &[Toml]) -> Option<Vec<String>> {
-    let names = tokens.chunks(2).enumerate().map(|(i, part)| match part {
-        [Toml::Word(name) | Toml::Text(name), Toml::Mark('.')] => Some(name.clone()),
-        [Toml::Word(name) | Toml::Text(name)] if i * 2 + 1 == tokens.len() => Some(name.clone()),
-        _ => None,
-    });
-    let names: Vec<String> = names.collect::<Option<_>>()?;
-    (tokens.len() % 2 == 1).then_some(names)
 }
 
 /// The rules of one .gitignore.

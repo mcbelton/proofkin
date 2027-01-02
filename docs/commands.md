@@ -546,8 +546,11 @@ own copy fits. For example, for a folder shared as `suite`:
 - **Only information.** The lines don't change doctor's verdict or its other lines, such as
   [other stacks' tools](lifecycle.md#other-stacks-tools). Nothing is installed.
 - **What a file says is shown as written.** A range such as `>=20` stays a range. What can't be
-  compared (`lts/iron`, `$(Framework)`, an address in `packageManager`) has neither `OK` nor
-  `MISS`, and no version is guessed for it.
+  compared (`lts/iron`, `$(Framework)`, a URL in `packageManager`) has neither `OK` nor `MISS`,
+  even when the tool is missing, and no version is guessed for it. Such a URL isn't shown, as it
+  may hold a password or a token.
+- **A prerelease isn't its release.** An SDK `9.0.100-preview.1` doesn't meet a pin of `9.0.100`.
+  A minimum such as `rust-version` takes one: Rust `1.92.0-nightly` meets `1.92`.
 - **The machine's own** is what `PATH` finds. For Rust that is rustup's default toolchain; the
   Rust lines above it say whether the one a folder pins is installed.
 - **Nothing of the repository runs.** Its files are only read, and links in it aren't followed.
@@ -565,12 +568,15 @@ Within one folder, the first file in this order counts:
 | Java | `.java-version`, `.tool-versions`, `mise.toml` |
 
 - **Each tool on its own** comes from the nearest folder upward that asks for it, up to the top of
-  the shared folder. A folder that names its package manager has only that one.
+  the shared folder. A folder that names its package manager has only that one: `engines.npm`
+  beside a named pnpm asks for nothing.
 - **Files that disagree** are named in a line below, as for `suite/web` above.
 - **`mise.toml` and `.tool-versions`:** only a plain version is taken, not `latest`, an alias, a
   template, a path or an address.
+- **Java:** `8` and `1.8` are the same version.
 - **.NET:** `global.json` follows its `rollForward` (`latestPatch` when it has none), and counts
-  for the folders below it too. Without one, the SDK must build the highest target framework.
+  for the folders below it too. Without one, the SDK must build the highest target framework,
+  and the line names the project file that has it, with that file's own targets.
   .NET Framework (`net48`) asks for no SDK.
 - **Where it doesn't look:** `.git`, `node_modules`, `.venv`, `target`, `vendor`, and what the
   repository's `.gitignore` files and `.git/info/exclude` name, even a tracked file. It reads at

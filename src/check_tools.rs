@@ -9,6 +9,7 @@
 //! agent tells its peers (see [`share_tools`]), and the boss sends steps where their checks
 //! can pass. It only asks: what it runs downloads, installs and changes nothing.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -433,16 +434,45 @@ impl Wanted {
     /// Whether the version `have` meets it. None: it can't tell (`lts/iron`, a range it
     /// can't read).
     pub fn allows(&self, have: &str) -> Option<bool> {
-        let have = parts(have)?;
-        let mut unreadable = false;
-        for alternative in self.alternatives() {
-            match alternative {
-                Some(bounds) if bounds.iter().all(|b| b.allows(&have)) => return Some(true),
-                Some(_) => {}
-                None => unreadable = true,
+        let numbers = parts(have)?;
+        let alternatives = self.alternatives();
+        let mut answers = self.ties(have, numbers).into_iter().map(|tie| {
+            let mut unreadable = false;
+            for alternative in &alternatives {
+                match alternative {
+                    Some(bounds) if tie.meets(bounds, &numbers) => return Some(true),
+                    Some(_) => {}
+                    None => unreadable = true,
+                }
             }
+            (!unreadable).then_some(false)
+        });
+        let first = answers.next()?;
+        answers.all(|answer| answer == first).then_some(first)?
+    }
+
+    /// How `have` compares by its prerelease with each version it names that has the same
+    /// `numbers`. Where none has, the numbers alone decide.
+    fn ties(&self, have: &str, numbers: [u64; 3]) -> Vec<Tie> {
+        let from = self.from.as_str();
+        let global = from == "global.json";
+        let semver = global
+            || matches!(from, "packageManager" | ".nvmrc" | ".node-version")
+            || from.starts_with("engines.")
+            || from.starts_with("devEngines.");
+        let words = self.version.split([' ', ',', '|']);
+        let words = words.map(|word| word.trim_start_matches(['<', '>', '=', '^', '~', '!']));
+        let same = words.filter(|word| parts(word) == Some(numbers));
+        let mut ties: Vec<Tie> = same
+            .map(|word| Tie {
+                order: by_prerelease(prerelease(have, semver), prerelease(word, semver)),
+                strict: global || (semver && given_parts(word).is_some_and(|g| g.len() == 3)),
+            })
+            .collect();
+        if ties.is_empty() {
+            ties.push(Tie::EVEN);
         }
-        (!unreadable).then_some(false)
+        ties
     }
 
     /// Whether some version meets both it and `other`. None: it can't tell.
@@ -661,6 +691,68 @@ fn given_parts(version: &str) -> Option<Vec<u64>> {
     Some(given)
 }
 
+/// A version's prerelease: `preview.1` of `9.0.100-preview.1`, `rc1` of `3.13.0rc1`. What else
+/// follows the numbers is one only in a `semver` version: Java's `21.0.2-tem` names a vendor,
+/// Rust's `1.92.0-x86_64-pc-windows-msvc` a machine.
+fn prerelease(version: &str, semver: bool) -> Option<&str> {
+    const WORDS: [&str; 11] = [
+        "a", "alpha", "b", "beta", "c", "dev", "ea", "nightly", "pre", "preview", "rc",
+    ];
+    let version = version.trim().trim_start_matches(['v', 'V', '=']);
+    let version = version.strip_prefix("go").unwrap_or(version);
+    let version = version.split('+').next()?;
+    let suffix = version.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let suffix = suffix.strip_prefix('-').unwrap_or(suffix);
+    let word = suffix.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+    let known = if semver {
+        suffix.starts_with(|c: char| c.is_ascii_alphanumeric()) && !matches!(word, "x" | "X")
+    } else {
+        WORDS.contains(&word.to_ascii_lowercase().as_str())
+    };
+    known.then_some(suffix)
+}
+
+/// The order of two versions with the same numbers, as semver has it: a prerelease comes before
+/// its release, and `rc.2` before `rc.10`.
+fn by_prerelease(mine: Option<&str>, theirs: Option<&str>) -> Ordering {
+    let (Some(mine), Some(theirs)) = (mine, theirs) else {
+        return mine.is_none().cmp(&theirs.is_none());
+    };
+    // A number comes before a word, and a longer number after a shorter one.
+    let key = |part: &str| {
+        let number = part.bytes().all(|b| b.is_ascii_digit());
+        let digits = if number { part.len() } else { 0 };
+        (!number, digits, part.to_owned())
+    };
+    mine.split('.').map(key).cmp(theirs.split('.').map(key))
+}
+
+/// How a version compares with one that has the same numbers.
+#[derive(Debug, Clone, Copy)]
+struct Tie {
+    order: Ordering,
+    /// Whether a prerelease is too old for a range that starts at its release. Where it isn't,
+    /// `rustc 1.92.0-nightly` builds a crate whose minimum is 1.92.
+    strict: bool,
+}
+
+impl Tie {
+    const EVEN: Self = Self {
+        order: Ordering::Equal,
+        strict: true,
+    };
+
+    fn meets(self, bounds: &[Bound], have: &[u64; 3]) -> bool {
+        let only = [Bound::AtLeast(*have), Bound::AtMost(*have)];
+        let order = if self.strict || only.iter().all(|bound| bounds.contains(bound)) {
+            self.order
+        } else {
+            self.order.max(Ordering::Equal)
+        };
+        bounds.iter().all(|bound| bound.allows(have, order))
+    }
+}
+
 fn pad(given: &[u64]) -> [u64; 3] {
     let mut full = [0; 3];
     for (slot, part) in full.iter_mut().zip(given) {
@@ -699,13 +791,15 @@ enum Bound {
 }
 
 impl Bound {
-    fn allows(self, have: &[u64; 3]) -> bool {
+    /// Whether `have` meets it; `tie` is how it compares with a version of the same numbers.
+    fn allows(self, have: &[u64; 3], tie: Ordering) -> bool {
+        let order = |v: [u64; 3]| have.cmp(&v).then(tie);
         match self {
-            Self::AtLeast(v) => *have >= v,
-            Self::Above(v) => *have > v,
-            Self::AtMost(v) => *have <= v,
-            Self::Below(v) => *have < v,
-            Self::Not(v) => *have != v,
+            Self::AtLeast(v) => order(v).is_ge(),
+            Self::Above(v) => order(v).is_gt(),
+            Self::AtMost(v) => order(v).is_le(),
+            Self::Below(v) => order(v).is_lt(),
+            Self::Not(v) => order(v).is_ne(),
             Self::Outside(from, to) => *have < from || *have >= to,
         }
     }
@@ -727,7 +821,7 @@ fn lowest(bounds: &[Bound]) -> [u64; 3] {
 /// Whether some version meets all of `bounds`.
 fn can_meet(bounds: &[Bound]) -> bool {
     let mut version = lowest(bounds);
-    while let Some(unmet) = bounds.iter().find(|b| !b.allows(&version)) {
+    while let Some(unmet) = bounds.iter().find(|b| !b.allows(&version, Ordering::Equal)) {
         version = match *unmet {
             Bound::Not([major, minor, patch]) => [major, minor, patch + 1],
             Bound::Outside(_, to) => to,
@@ -1293,8 +1387,9 @@ pub(crate) fn project_lines(
             let (ask, name) = (&choice.ask, tool.name());
             let (fits, own) = match machine.own(*tool) {
                 Own::Missing => {
-                    // .NET Framework's targets (`net48`) ask for no SDK.
-                    let needed = *tool != Tool::Dotnet || ask.fits("0").is_some();
+                    // What can't be told of a version (`lts/iron`, a URL) can't be told of none
+                    // either, and .NET Framework's targets (`net48`) ask for no SDK.
+                    let needed = ask.said == Said::Nothing || ask.fits("0").is_some();
                     let fits = needed.then_some(false);
                     (fits, format!("this machine has no {name} on PATH"))
                 }
@@ -1722,6 +1817,69 @@ pub(crate) mod tests {
                 "pytest 8.3.1 in .venv"
             ]
         );
+    }
+
+    #[test]
+    fn a_prerelease_is_not_its_release() {
+        let sdk = |version: &str, roll_forward: &str, have: &str| {
+            let wanted = Wanted {
+                roll_forward: Some(roll_forward.to_owned()),
+                ..Wanted::new("global.json", version)
+            };
+            wanted.allows(have).unwrap()
+        };
+        let preview = "9.0.100-preview.1";
+        for (version, roll_forward, have, fits) in [
+            (preview, "disable", "9.0.100-preview.1", true),
+            (preview, "disable", "9.0.100-preview.2", false),
+            (preview, "disable", "9.0.100", false),
+            (preview, "latestPatch", "9.0.100", true),
+            ("9.0.100-rc.2", "latestPatch", "9.0.100-rc.1", false),
+            ("9.0.100-rc.2", "latestPatch", "9.0.100-rc.10", true),
+            ("9.0.100", "disable", preview, false),
+            ("9.0.100", "latestPatch", preview, false),
+            ("9.0.100", "latestPatch", "9.0.101", true),
+        ] {
+            let case = format!("{version} {roll_forward} and {have}");
+            assert_eq!(sdk(version, roll_forward, have), fits, "{case}");
+        }
+        for (from, version, have, fits) in [
+            ("packageManager", "10.0.0-rc.1", "10.0.0", false),
+            ("packageManager", "10.0.0-rc.1", "10.0.0-rc.1", true),
+            ("packageManager", "10.0.0", "10.0.0-rc.1", false),
+            ("engines.node", ">=22.0.0-rc.2", "22.0.0-rc.1", false),
+            ("engines.node", ">=22.0.0-rc.2", "22.0.0", true),
+            ("engines.node", ">=22.0.0", "22.0.0-rc.1", false),
+            ("engines.node", ">=20.x", "20.0.0", true),
+            (".python-version", "3.13.0", "3.13.0rc1", false),
+            // What follows these numbers is no prerelease, and a minimum takes one.
+            (".java-version", "21.0.2-tem", "21.0.2", true),
+            ("rust-version", "1.92", "1.92.0-nightly", true),
+        ] {
+            let said = Wanted::new(from, version).allows(have);
+            assert_eq!(said, Some(fits), "{from} {version} and {have}");
+        }
+    }
+
+    #[test]
+    fn a_missing_tool_is_a_miss_only_where_the_file_says_a_version_or_a_manager() {
+        let path = fake_path(&[]);
+        let fits = |file: &str, text: &str| {
+            let found = resolve(repo(&[(file, text)]).path());
+            let lines = project_lines("app", &found, &mut Machine::new(path.path().as_os_str()));
+            assert_eq!(lines.len(), 1, "{file}: {lines:?}");
+            let missing = lines[0].detail.contains("this machine has no ");
+            assert!(missing, "{lines:?}");
+            lines[0].fits
+        };
+        let url = r#"{"packageManager": "pnpm@https://example.com/pnpm.tgz"}"#;
+        let project = "<Project><TargetFramework>$(Framework)</TargetFramework></Project>";
+        assert_eq!(fits(".nvmrc", "lts/iron\n"), None);
+        assert_eq!(fits("package.json", url), None);
+        assert_eq!(fits("A.csproj", project), None);
+        assert_eq!(fits(".nvmrc", "20\n"), Some(false));
+        let named = r#"{"packageManager": "pnpm"}"#;
+        assert_eq!(fits("package.json", named), Some(false));
     }
 
     /// What can't be compared is neither a fit nor a misfit, any SDK that fits will do, a

@@ -1066,7 +1066,7 @@ impl Manifest {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Toml {
+enum Toml {
     /// A bare key, or a value without quotes.
     Word(String),
     Text(String),
@@ -1074,7 +1074,7 @@ pub(crate) enum Toml {
 }
 
 /// The headers and settings of TOML `text`, without its comments.
-pub(crate) fn statements(text: &str) -> Vec<Vec<Toml>> {
+fn statements(text: &str) -> Vec<Vec<Toml>> {
     let (mut found, mut statement) = (Vec::new(), Vec::new());
     let mut depth = 0usize;
     let mut rest = text;
