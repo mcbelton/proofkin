@@ -1,0 +1,32 @@
+{
+  "claims": [
+    {
+      "id": "WORK-DRIVE-MOUNT-TASK-5056",
+      "area": "setup",
+      "claim": "The scheduled task that mounts the work drive's Dev Drive is registered from a definition that starts it, as SYSTEM, 30 seconds after Windows starts and when anyone signs in, also on battery and when a start was missed. Its script, run in the tests by PowerShell with stand-ins for the storage cmdlets, mounts the disk image unless it is attached, gives its data partition the configured letter when it has another or none, and leaves a drive that has its letter alone. It tries up to 20 times, 15 seconds apart, writes each failure with its time and reason to mount.log beside the drive's file, and ends with status 0 only once the drive has its letter (issue #5056).",
+      "tests": [
+        "lib::work_drive::mount_task::the_mount_script_tries_again_logs_each_failure_and_ends_well_only_with_the_letter",
+        "lib::work_drive::mount_task::the_mount_task_starts_with_windows_and_at_sign_in_also_on_battery"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-MOUNT-PROOF-5056",
+      "area": "setup",
+      "claim": "After it makes or repairs the mount task, the setup runs it once through Task Scheduler, waits until it ended, and checks that the drive letter is a partition of the configured disk image: a task that started, or another volume on the letter, isn't success. It detaches the drive first, for SYSTEM to mount it, only when it can lock the volume, so never while anything uses it, and not while another profile's agent, a task or a check runs; a drive that stayed attached is said to be untried. When the task fails, the setup gives the reason this run logged, never an earlier run's, or says it logged none, and attaches the drive again (issue #5056).",
+      "tests": [
+        "lib::work_drive::mount_task::the_try_of_the_task_detaches_only_a_drive_nothing_uses",
+        "lib::work_drive::mount_task::the_try_of_the_task_fails_with_the_reason_this_run_logged",
+        "lib::work_drive::the_setup_repairs_an_earlier_releases_start_up_task_once"
+      ]
+    },
+    {
+      "id": "WORK-DRIVE-MOUNT-REPAIR-5056",
+      "area": "setup",
+      "claim": "proofkin doctor and proofkin setup work-drive tell a mount task of an earlier release, or one changed since, though the drive is mounted: by the task's definition or, when this account can't read it, by the setup's record. A changed script, trigger or battery setting counts, and so does a task Windows says, in English, isn't there. Doctor's work drive line names it, a drive that isn't mounted and the last failure in mount.log, with the setup command that repairs it. That setup repairs the task with one elevation, for a drive that isn't mounted too unless --to names another drive, and then finds nothing to do; when SYSTEM couldn't mount the drive, it records that, so the next setup tries again (issue #5056).",
+      "tests": [
+        "lib::work_drive::mount_task::doctor_names_an_earlier_releases_mount_task_and_the_last_failure",
+        "lib::work_drive::the_setup_repairs_an_earlier_releases_start_up_task_once"
+      ]
+    }
+  ]
+}

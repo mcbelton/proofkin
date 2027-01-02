@@ -613,9 +613,10 @@ clones and toolchain caches onto it; in WSL it moves the worktrees and clones of
 macOS it keeps Spotlight and Time Machine out of them; on Linux it changes nothing. It shows
 each step and asks first (`--dry-run` shows them and changes nothing), and not while the
 profile's agent runs. On Windows, Windows asks for elevation once, for the Dev Drive and the
-scheduled task that mounts it when Windows starts. It copies gently (one thread at low
-priority, pausing while the processors are 80% busy), compares each copy and removes the
-originals last, and never changes antivirus exclusions ([work drive](work-drive.md)).
+scheduled task that mounts it when Windows starts and when someone signs in. It copies gently
+(one thread at low priority, pausing while the processors are 80% busy), compares each copy and
+removes the originals last, and never changes antivirus exclusions ([work
+drive](work-drive.md)).
 
 Your name is also your display name wherever people read who did something (#1890):
 - **Pull requests**: one a worker opens for your plan's step names your agent by the name

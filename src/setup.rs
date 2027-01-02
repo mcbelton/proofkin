@@ -19,6 +19,7 @@ use crate::protocol::{ShareTool, ShareToolchain, ToolchainOrigin};
 use crate::repo_account::RepoAccount;
 use crate::shares::Share;
 use crate::toolchain::{CiHistory, Status as RustStatus};
+use crate::work_drive::{MissingDrive, missing_drive};
 
 /// Bridge sources compiled into the binary; `setup` writes them out and runs `npm ci`. The modules
 /// come before `index.mjs`, which imports them, so that no new one starts without them.
@@ -134,6 +135,26 @@ fn tool_version(program: &Path, arg: &str) -> Option<String> {
         .next()
         .map(|l| l.trim().to_owned())
         .filter(|l| !l.is_empty())
+}
+
+/// Whether the drive that isn't mounted explains why there is no Rust to check: `rustc` isn't
+/// on `PATH`, or it is rustup's, which starts and says it has no toolchain. One that can't
+/// start, or fails otherwise, has another cause.
+fn rust_on_drive(missing: &MissingDrive, rustc: Option<&Path>, rust: &dyn RustTools) -> bool {
+    let Some(rustc) = rustc else {
+        return missing.explains(crate::llm::policy::tools::RUST.name);
+    };
+    // The first when RUSTUP_HOME's drive is gone, the others when another drive has its letter.
+    let no_toolchain = |line: &str| {
+        line.contains("could not create home directory")
+            || line.contains("no default is configured")
+            || (line.contains("error: toolchain '") && line.contains("' is not installed"))
+    };
+    missing.has_toolchains()
+        && matches!(
+            rust.run(Path::new("."), &rustc.to_string_lossy(), &["--version"]),
+            Err(ToolError::Failed(said)) if said.lines().any(no_toolchain)
+        )
 }
 
 fn on_path(name: &str) -> Option<PathBuf> {
@@ -609,10 +630,12 @@ fn presets_of(profile: &Profile) -> Vec<(String, McpPreset)> {
 /// sign-in it and Microsoft Dev Box's run with, as the Dev Box waker does (`account`, which keeps
 /// only the user's and the subscription's names, never a token), and Dev Box's installs
 /// ([`devbox_lines`]). Each is optional unless one of the servers `offered`
-/// ([`offered_presets`]) needs it.
+/// ([`offered_presets`]) needs it. With `node_on_drive`, Node.js is gone with a work drive that
+/// isn't mounted: what only its absence causes is left out.
 async fn built_in_mcp_lines(
     offered: &[(String, McpPreset)],
     node: Option<&str>,
+    node_on_drive: bool,
     npx: Option<&str>,
     account: &AzAccount,
     install: impl Fn(&str) -> Result<Install>,
@@ -628,22 +651,23 @@ async fn built_in_mcp_lines(
         };
         report_line(ok, what, &detail)
     };
-    let mut lines = vec![
-        line(
+    let mut lines = Vec::new();
+    if !node_on_drive {
+        lines.push(line(
             "npx (Data Explorer)",
             adx,
             "--azure-data-explorer",
             crate::mcp_preset::npx_ready(node, npx),
-        ),
-        // Both built-in servers sign in with it, and so does the Dev Box waker.
-        line(
-            "Azure sign-in",
-            !offered.is_empty(),
-            "--azure-data-explorer or --devbox",
-            account.report(),
-        ),
-    ];
-    lines.extend(devbox_lines(offered, install, node).await);
+        ));
+    }
+    // Both built-in servers sign in with it, and so does the Dev Box waker.
+    lines.push(line(
+        "Azure sign-in",
+        !offered.is_empty(),
+        "--azure-data-explorer or --devbox",
+        account.report(),
+    ));
+    lines.extend(devbox_lines(offered, install, node, node_on_drive).await);
     lines
 }
 
@@ -653,10 +677,12 @@ async fn built_in_mcp_lines(
 /// runs it, it is installed in Proofkin's own folder, and its server answers and lists the
 /// tools of the tested version (`tools/list`). `install` gives a version's install. With none
 /// offered, optional: whether `node` (what `node --version` says; none: not found) can run one.
+/// With `node_on_drive`, what only Node.js's absence causes is left out.
 async fn devbox_lines(
     offered: &[(String, McpPreset)],
     install: impl Fn(&str) -> Result<Install>,
     node: Option<&str>,
+    node_on_drive: bool,
 ) -> Vec<String> {
     const WHAT: &str = "Dev Box MCP server";
     let mut versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -666,6 +692,9 @@ async fn devbox_lines(
         }
     }
     if versions.is_empty() {
+        if node_on_drive {
+            return Vec::new();
+        }
         let line = match crate::mcp_preset::devbox::node_ready(node) {
             Ok(node) => report_line(true, WHAT, &format!("none offered; node {node} can run it")),
             Err(why) => report_line(false, WHAT, &format!("optional; for --devbox: {why}")),
@@ -682,6 +711,10 @@ async fn devbox_lines(
         lines.push(match install(version) {
             Ok(install) => {
                 let found = install.check().await;
+                let no_node = matches!(found, Err(crate::mcp_preset::devbox::Problem::Node(_)));
+                if node_on_drive && no_node {
+                    continue;
+                }
                 let status = install.status(&found);
                 report_line(found.is_ok(), WHAT, &format!("{what}: {status}"))
             }
@@ -1399,19 +1432,28 @@ fn rust_toolchains_ready(
 /// Prints the checks of the tools besides Rust's that `profile`'s shared folders' checks
 /// need (Node and its package managers, Python, Go, the .NET SDK, Java, make), as `path` (a
 /// PATH) finds them, each problem with its fix (#1154), through `say`; returns whether all
-/// passed, with what peers learn of each folder's tools.
+/// passed, with what peers learn of each folder's tools. It leaves out tools when the unmounted
+/// work drive `missing` explains why they aren't on PATH.
 fn check_tools_ready(
     profile: &Profile,
     path: &std::ffi::OsStr,
+    missing: Option<&MissingDrive>,
     mut say: impl FnMut(String),
 ) -> Result<(bool, BTreeMap<String, Vec<ShareTool>>)> {
     let shares = profile.shares()?;
     let (mut ready, mut checked) = (true, false);
     let mut told = BTreeMap::new();
     for share in &shares.shares {
-        let found = crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
+        let mut found =
+            crate::check_tools::check_tools(&share.name, &share.path, &share.checks, path);
+        checked |= !found.is_empty();
+        let not_found = |problem: &String| problem.contains("(not on PATH)");
+        found.retain(|check| {
+            let program = check.tool.program();
+            !(missing.is_some_and(|missing| missing.explains_program(program))
+                && check.problems.iter().any(not_found))
+        });
         for check in &found {
-            checked = true;
             ready &= check.ok();
             say(report_line(check.ok(), &check.what, &check.detail()));
         }
@@ -1490,12 +1532,22 @@ fn keep_tools(
     }
 }
 
+/// Whether `text`, a line on what a hook setup lacks, is on a hook tool that `missing` explains.
+fn took_hook_tool(missing: &MissingDrive, text: &str) -> bool {
+    use crate::hook_setup::Tool;
+    [Tool::PreCommit, Tool::Lefthook, Tool::Node]
+        .iter()
+        .any(|tool| text.ends_with(tool.hint()) && missing.explains_program(tool.program()))
+}
+
 /// Doctor's lines on the git hook setups of each of `profile`'s shared folders (see
 /// [`crate::hook_setup`]): which it has, or that it has none, and each hook tool or environment
 /// they need that this machine lacks, with how to install it. They don't make the machine
-/// unready: steps' commits don't run hooks.
-fn hook_setup_lines(profile: &Profile) -> Result<Vec<String>> {
+/// unready: steps' commits don't run hooks. It leaves out a tool that isn't found while
+/// `missing`, a work drive that isn't mounted, explains it.
+fn hook_setup_lines(profile: &Profile, missing: Option<&MissingDrive>) -> Result<Vec<String>> {
     use crate::hook_setup::{Line, Worker, folder_lines};
+    let took = |text: &str| missing.is_some_and(|missing| took_hook_tool(missing, text));
     let shares = profile.shares()?;
     if shares.shares.is_empty() {
         return Ok(vec![format!(
@@ -1510,6 +1562,7 @@ fn hook_setup_lines(profile: &Profile) -> Result<Vec<String>> {
         for line in folder_lines(&share.path, &worker) {
             lines.push(match &line {
                 Line::Ok(text) => report_line(true, &what, text),
+                Line::Missing(text) if took(text) => continue,
                 Line::Missing(text) => report_line(false, &what, text),
                 Line::Note(text) => format!("       {what:<22} {text}"),
             });
@@ -1552,6 +1605,11 @@ pub(crate) fn work_folder_lines(
     );
     let found = check(facts, &profile.name, &folders, share.as_ref());
     lines.extend(found.iter().map(crate::work_folders::Finding::line));
+    if facts.os() == crate::work_folders::Os::Windows {
+        let drive =
+            crate::work_drive::finding(home, &profile.name, facts, &|log| std::fs::read(log));
+        lines.extend(drive.map(|found| found.line()));
+    }
     lines
 }
 
@@ -1777,6 +1835,24 @@ async fn gh_account_lines(
     lines
 }
 
+/// The work drive of `profile`, else of the first profile that has one, that isn't mounted.
+fn missing_work_drive(
+    profile: Option<&Profile>,
+    facts: &dyn crate::work_folders::OsFacts,
+    home: &Path,
+) -> Result<Option<MissingDrive>> {
+    if let Some(profile) = profile {
+        return Ok(missing_drive(profile, facts, home));
+    }
+    for name in Profile::list()? {
+        let missing = missing_drive(&Profile::open(&name)?, facts, home);
+        if missing.is_some() {
+            return Ok(missing);
+        }
+    }
+    Ok(None)
+}
+
 /// Checks the machine for everything agents need; returns whether the core parts are ready.
 /// With `profile`, it also checks the Rust toolchain of its folders whose checks run Cargo,
 /// uses its self-hosted relays and lookup, asks GitHub about its linked repositories, and shows
@@ -1788,6 +1864,8 @@ async fn gh_account_lines(
 /// work folders for this OS (see [`work_folder_lines`]). It says of each tool a model's shell
 /// needs whether it answers in the sandbox (see [`crate::tool_check`]), and of `profile`'s
 /// project folders which versions they ask for (see [`project_version_lines`]).
+/// One line says that the work drive isn't mounted, in place of the tools it took away
+/// (see [`missing_drive`]).
 pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let profile = match profile {
         Some(name) if Profile::list()?.iter().any(|p| p == name) => Some(Profile::open(name)?),
@@ -1800,6 +1878,13 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
         data_root()?.display()
     );
     let mut ready = true;
+    let home = std::path::absolute(data_root()?).context("resolving the Proofkin home")?;
+    let facts = crate::work_folders::SystemFacts;
+    let missing = missing_work_drive(profile.as_ref(), &facts, &home)?;
+    let missing = missing.as_ref();
+    if let Some(missing) = missing {
+        ready = report(false, "work drive", missing.to_string());
+    }
 
     ready &= match find_copilot_cli() {
         Ok(cli) => {
@@ -1827,8 +1912,13 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             "optional; easiest Copilot sign-in: winget install GitHub.cli, then gh auth login",
         ),
     };
-    match on_path("node").and_then(|node| tool_version(&node, "--version")) {
+    let node = on_path("node");
+    let node_on_drive =
+        node.is_none() && missing.is_some_and(|missing| missing.explains_program("node"));
+    let node = node.and_then(|node| tool_version(&node, "--version"));
+    match &node {
         Some(v) => report(true, "node (claude/codex)", v),
+        None if node_on_drive => false,
         None => report(
             false,
             "node (claude/codex)",
@@ -1850,7 +1940,6 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     }
     // The built-in MCP servers: Azure Data Explorer's npx, the Azure sign-in, and the installs
     // of the Dev Box server (#886).
-    let node = on_path("node").and_then(|node| tool_version(&node, "--version"));
     let npx = on_path("npx").and_then(|npx| tool_version(&npx, "--version"));
     let account = match on_path("az") {
         Some(az) => AzAccount::check(&az).await,
@@ -1860,6 +1949,7 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     let built_in = built_in_mcp_lines(
         &offered,
         node.as_deref(),
+        node_on_drive,
         npx.as_deref(),
         &account,
         Install::of,
@@ -1867,7 +1957,9 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
     for line in built_in.await {
         println!("{line}");
     }
-    ready &= e2e_ready(profile.as_ref());
+    if !node_on_drive {
+        ready &= e2e_ready(profile.as_ref());
+    }
     let bridge_ok = bridge.is_file()
         && bridge
             .parent()
@@ -1980,34 +2072,43 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
             work_folders_of.push(profile);
         }
     }
-    let home = std::path::absolute(data_root()?).context("resolving the Proofkin home")?;
-    let facts = crate::work_folders::SystemFacts;
     for profile in &work_folders_of {
         for line in work_folder_lines(profile, &facts, &home) {
             println!("{line}");
         }
     }
     println!("  Tools a model's shell needs, as they answer in its sandbox:");
-    let (lines, has_tools) = crate::tool_check::doctor_lines().await;
+    let (lines, has_tools) = crate::tool_check::doctor_lines(missing).await;
     for line in lines {
         println!("{line}");
     }
     ready &= has_tools;
     if let Some(profile) = &profile {
-        println!(
-            "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
-            profile.name
-        );
-        let (rust_ready, toolchains) = rust_toolchains_ready(profile, &SystemRust)?;
-        ready &= rust_ready;
+        let mut toolchains = BTreeMap::new();
+        let rustc = on_path("rustc");
+        let on_drive =
+            missing.is_some_and(|missing| rust_on_drive(missing, rustc.as_deref(), &SystemRust));
+        if !on_drive {
+            println!(
+                "  Rust toolchains of profile {}'s folders, as rustup picks them in this shell:",
+                profile.name
+            );
+            let (rust_ready, found) = rust_toolchains_ready(profile, &SystemRust)?;
+            ready &= rust_ready;
+            toolchains = found;
+        }
         println!(
             "  Tools of profile {}'s folders' checks, as this shell's PATH finds them:",
             profile.name
         );
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let (tools_ready, tools) = check_tools_ready(profile, &path, |line| println!("{line}"))?;
+        let (tools_ready, tools) =
+            check_tools_ready(profile, &path, missing, |line| println!("{line}"))?;
         ready &= tools_ready;
-        keep_tools(profile, toolchains, tools);
+        // What a missing drive hides says nothing of the folders' fit.
+        if missing.is_none() {
+            keep_tools(profile, toolchains, tools);
+        }
         println!(
             "  Versions the project folders of profile {} ask for, and whether this machine's \
              own fit:",
@@ -2021,7 +2122,7 @@ pub async fn doctor(bridge: &Path, profile: Option<&str>) -> Result<bool> {
              hook tools this machine lacks:",
             profile.name
         );
-        for line in hook_setup_lines(profile)? {
+        for line in hook_setup_lines(profile, missing)? {
             println!("{line}");
         }
         for line in work_folder_lines(profile, &facts, &home) {
@@ -2807,7 +2908,7 @@ mod tests {
         ];
         let doctor = async |offered: &[(String, McpPreset)], node: Option<&str>| {
             let install = |version: &str| Install::in_home(&home, version);
-            built_in_mcp_lines(offered, node, None, &AzAccount::SignedOut, install).await
+            built_in_mcp_lines(offered, node, false, None, &AzAccount::SignedOut, install).await
         };
         let what = "Dev Box MCP server";
         let tested_line = |ok: bool, status: &str| {
@@ -2903,7 +3004,8 @@ mod tests {
         // Without Node.js 18 or later, it isn't checked: it says what to do.
         let no_node = dir.path().join("no-node");
         let install = |version: &str| Ok(Install::in_home(&home, version)?.with_node(&no_node));
-        let lines = built_in_mcp_lines(one, None, None, &AzAccount::SignedOut, install).await;
+        let lines =
+            built_in_mcp_lines(one, None, false, None, &AzAccount::SignedOut, install).await;
         assert_eq!(
             lines[2],
             tested_line(
@@ -2957,7 +3059,7 @@ mod tests {
         let home = dir.path().join("home");
         let install = |version: &str| Install::in_home(&home, version);
         let account = AzAccount::SignedOut;
-        let lines = built_in_mcp_lines(&[waker], None, None, &account, install).await;
+        let lines = built_in_mcp_lines(&[waker], None, false, None, &account, install).await;
         let installs = Install::in_home(&home, DEVBOX_VERSION).unwrap();
         assert_eq!(
             lines[1..],
@@ -3191,6 +3293,112 @@ mod tests {
         ] {
             assert!(lines[2].contains(want), "{want:?} in {}", lines[2]);
         }
+    }
+
+    /// #5056: a check's or a hook's tool that isn't on PATH isn't to be installed while the
+    /// work drive with its folder isn't mounted; another tool keeps its line.
+    #[test]
+    fn doctor_leaves_out_a_checks_tools_that_a_missing_work_drive_took_away() {
+        use crate::work_drive::missing::tests::missing_w;
+        let home = tempfile::tempdir().unwrap();
+        let profile = Profile::open_in(&home.path().join("profiles"), "p").unwrap();
+        profile.save().unwrap();
+        let app = home.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let both = checks(&[("build", "dotnet build"), ("test", "node --test")]);
+        profile
+            .update_shares(|shares| {
+                let access = crate::llm::Access::Full;
+                shares.add_with("app", &app, access, both, false).map(drop)
+            })
+            .unwrap();
+        let found = |missing: Option<MissingDrive>| {
+            let empty = std::ffi::OsStr::new("");
+            let (ready, told) =
+                check_tools_ready(&profile, empty, missing.as_ref(), |_| {}).unwrap();
+            (ready, told["app"].len())
+        };
+        assert_eq!(found(Some(missing_w(true))), (false, 1), "only .NET's");
+        assert_eq!(found(Some(missing_w(false))), (false, 2));
+        assert_eq!(found(None), (false, 2));
+
+        use crate::hook_setup::Tool;
+        let drive = missing_w(true);
+        let took = [Tool::Node, Tool::PreCommit, Tool::Lefthook].map(|tool| {
+            let text = format!("it needs {}: {}", tool.name(), tool.hint());
+            took_hook_tool(&drive, &text)
+        });
+        assert_eq!(took, [true, false, false]);
+    }
+
+    /// #5056: while Node.js is gone with the missing work drive, doctor leaves out only what its
+    /// absence causes of the built-in MCP servers, never a server's own error.
+    #[tokio::test]
+    async fn doctor_keeps_a_dev_box_servers_own_error_while_node_is_on_the_missing_drive() {
+        use crate::mcp_preset::DEVBOX_VERSION;
+        let home = tempfile::tempdir().unwrap();
+        let no_node = home.path().join("no-node");
+        let install = |version: &str| {
+            Install::in_home(home.path(), version).map(|install| install.with_node(&no_node))
+        };
+        let server = |name: &str, version: &str| {
+            let version = version.to_owned();
+            (name.to_owned(), McpPreset::DevBox { version })
+        };
+        let offered = [
+            server("alice's app/devbox", DEVBOX_VERSION),
+            server("bob's ops/boxes", "latest"),
+        ];
+        let account = AzAccount::SignedOut;
+        let lines = built_in_mcp_lines(&offered, None, true, None, &account, install).await;
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("Azure sign-in"), "{lines:#?}");
+        let error = format!("{:#}", install("latest").unwrap_err());
+        for want in ["bob's ops/boxes", &error] {
+            assert!(lines[1].contains(want), "{want} in {lines:#?}");
+        }
+
+        let lines = built_in_mcp_lines(&[], None, true, None, &account, install).await;
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("Azure sign-in"), "{lines:#?}");
+    }
+
+    /// #5056: with RUSTUP_HOME on the missing work drive, doctor leaves out the folders' Rust
+    /// checks only when rustup says it has no toolchain, never when the `rustc` on PATH can't
+    /// start or fails otherwise.
+    #[test]
+    fn doctor_checks_rust_when_rustc_cant_start_though_the_work_drive_is_missing() {
+        let missing = crate::work_drive::missing::tests::missing_w(false);
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("rustc.exe");
+        std::fs::write(&broken, "not a program").unwrap();
+        assert!(!rust_on_drive(&missing, Some(&broken), &SystemRust));
+        assert!(rust_on_drive(&missing, None, &SystemRust));
+
+        for (said, explained) in [
+            (
+                "error: could not create home directory: 'W:\\rustup': The system cannot find \
+                 the path specified. (os error 3)",
+                true,
+            ),
+            (
+                "error: rustup could not choose a version of rustc to run, because one wasn't \
+                 specified explicitly, and no default is configured.",
+                true,
+            ),
+            ("error: toolchain 'stable' is not installed", true),
+            (
+                "error: 'rustc.exe' is not installed for the toolchain 'stable'",
+                false,
+            ),
+            ("exit code: 0xc0000135", false),
+        ] {
+            let rust = fake(|_, _| Err(ToolError::Failed(said.to_owned())));
+            let found = rust_on_drive(&missing, Some(Path::new("rustc")), &rust);
+            assert_eq!(found, explained, "{said}");
+        }
+        let works = fake(|_, _| Ok("rustc 1.101.0".to_owned()));
+        assert!(!rust_on_drive(&missing, Some(Path::new("rustc")), &works));
     }
 
     /// A fake rustup and rustc: answers each command (`rustup show active-toolchain`) by folder.
@@ -3565,7 +3773,8 @@ rustfmt-x86_64-unknown-linux-gnu
         let path = path.path().as_os_str();
         let tools_lines = || {
             let mut lines = Vec::new();
-            let (ready, _) = check_tools_ready(&profile, path, |line| lines.push(line)).unwrap();
+            let (ready, _) =
+                check_tools_ready(&profile, path, None, |line| lines.push(line)).unwrap();
             (ready, lines)
         };
         assert_eq!(
