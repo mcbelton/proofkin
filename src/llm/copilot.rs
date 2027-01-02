@@ -2451,7 +2451,7 @@ mod tests {
     fn says_where_files_go(prompt: &str, task: &str) {
         let (dir, _) = workspace();
         let temp = shell_temp(Access::Full, false, dir.path());
-        let told = task_instructions(prompt, temp.is_some(), cfg!(windows), true);
+        let told = task_instructions(prompt, temp.is_some(), cfg!(windows), true, true);
         let says = "Your Copilot session folder, with its `plan.md` and `files`, can't be reached \
                     from your shell or file tools: keep your files in the workspace's \
                     `.proofkin-tmp` instead.";
