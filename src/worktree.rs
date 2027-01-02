@@ -12,7 +12,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -43,6 +43,9 @@ pub(crate) const CI_QUEUED_REF: &str = "proofkin-ci-queued";
 // Local bookkeeping too: what a PR step's record says of the description its pull request was
 // opened with (#4643), on the step's signed commit, for a try that finds it open already.
 pub(crate) const PR_DESCRIPTIONS_REF: &str = "proofkin-pr-descriptions";
+
+/// Lists the repository's stashes, which all its worktrees share, by their commits.
+const STASHES: &[&str] = &["stash", "list", "--format=%H"];
 
 type GitLock = Mutex<()>;
 
@@ -125,15 +128,27 @@ pub struct Handover {
     /// It hands on what the worktree committed as it went ([`Worktree::keep_unfinished`]),
     /// nothing if it committed nothing.
     committed: bool,
-    /// The worktree went, and its branch has no commit of its work.
+    /// The worktree went, and its branch has no commit of its work, or only some of the work it
+    /// was handed, the rest being stashed.
     nothing: AtomicBool,
     /// The worktree started with unfinished work handed to it.
-    took_up: AtomicBool,
-    /// The worktree went with none of that work left in it, nor any other.
+    took_up: OnceLock<TookUp>,
+    /// The worktree went with none of that work left in it, nor any other, and not because it was
+    /// stashed.
     undid: AtomicBool,
     left: StdMutex<Option<String>>,
     /// The worktree that went, when what is left in it couldn't be read.
     unread: StdMutex<Option<UnreadWorktree>>,
+}
+
+/// A worktree as it was once it had the unfinished work it was handed: each None if it couldn't
+/// be read.
+#[derive(Debug)]
+struct TookUp {
+    /// The repository's stashes (see [`STASHES`]).
+    stashes: Option<String>,
+    /// The worktree's files, with that work (see [`Worktree::snapshot`]).
+    files: Option<String>,
 }
 
 /// A worktree that stays on disk because what is left in it couldn't be read as a patch when it
@@ -179,19 +194,15 @@ impl Handover {
         self.asked.load(Ordering::SeqCst)
     }
 
-    /// Whether the worktree went, asked for the commit it keeps, and is known to have made none:
-    /// nothing was left in it, or its step may not commit that.
+    /// Whether the worktree went, asked for the commit it keeps, and is known to have made none
+    /// of new work: nothing was left in it, its step may not commit that, or it is only some of
+    /// the work it was handed, the rest being stashed.
     pub(crate) fn committed_nothing(&self) -> bool {
         self.nothing.load(Ordering::SeqCst)
     }
 
-    /// The worktree has the unfinished work it was handed: gone with nothing left, it undid that.
-    pub(crate) fn took_up(&self) {
-        self.took_up.store(true, Ordering::SeqCst);
-    }
-
     /// Whether the worktree went, asked for the commit it keeps, with all of the unfinished work
-    /// it was handed undone: a commit that was refused undoes nothing.
+    /// it was handed undone: a commit that was refused undoes nothing, nor does a stash.
     pub(crate) fn undid(&self) -> bool {
         self.undid.load(Ordering::SeqCst)
     }
@@ -2320,6 +2331,31 @@ impl Worktree {
         self.handover = Some(to);
     }
 
+    /// The worktree has the unfinished work it was handed: gone with nothing left, it undid that,
+    /// unless the repository's stashes changed since, as one of them may have it (#4923).
+    pub(crate) async fn took_up(&self) {
+        if let Some(to) = &self.handover {
+            let _ = to.took_up.set(TookUp {
+                stashes: git(&self.path, &self.hooks, STASHES).await.ok(),
+                files: self.snapshot().await.ok(),
+            });
+        }
+    }
+
+    /// Whether all the worktree's commit changes is as in `files`, the worktree's with the work
+    /// it was handed, and some of that work isn't there: a plain `git stash` leaves that work's
+    /// new files, which git doesn't track yet. It blocks.
+    fn has_only_some_of(&self, files: &str) -> Result<bool> {
+        let changed_since = |from: &str| {
+            let args = ["diff", "--name-only", "--no-renames", "-z", from, "HEAD"];
+            let paths = git_blocking(&self.path, &self.hooks, &args)?;
+            let paths = paths.split('\0').filter(|path| !path.is_empty());
+            anyhow::Ok(paths.map(str::to_owned).collect::<BTreeSet<_>>())
+        };
+        let other = changed_since(files)?;
+        Ok(!other.is_empty() && other.is_disjoint(&changed_since(&self.base)?))
+    }
+
     /// Has the worktree hand on, as what is left in it, the work committed as `commit` since
     /// `from`: a round's checked work, which it hasn't pushed (#4476).
     pub(crate) async fn hand_on_commit(
@@ -4198,13 +4234,24 @@ impl Drop for Worktree {
             }
         }
         if let Some(message) = self.unfinished.take() {
+            let mut rest_stashed = false;
             let kept = self.commit_left(&message).and_then(|_| {
                 let Some(to) = handover.as_ref().filter(|to| to.committed) else {
                     return Ok(());
                 };
-                let left = commit_patch(&self.path, &self.hooks, &self.base)?;
-                let undid = left.is_none() && to.took_up.load(Ordering::SeqCst);
-                to.undid.store(undid, Ordering::SeqCst);
+                let mut left = commit_patch(&self.path, &self.hooks, &self.base)?;
+                if let Some(took_up) = to.took_up.get() {
+                    // Stashes that can't be read may have that work, as changed ones may.
+                    let now = git_blocking(&self.path, &self.hooks, STASHES).ok();
+                    let stashed = now.is_none() || took_up.stashes != now;
+                    to.undid.store(left.is_none() && !stashed, Ordering::SeqCst);
+                    // Handed on, some of that work would replace all of it.
+                    rest_stashed = stashed
+                        && left.is_some()
+                        && (took_up.files.as_deref())
+                            .is_some_and(|files| self.has_only_some_of(files).unwrap_or(false));
+                    left = left.filter(|_| !rest_stashed);
+                }
                 *to.left.lock().unwrap() = left;
                 Ok(())
             });
@@ -4217,7 +4264,7 @@ impl Drop for Worktree {
             if let Some(to) = handover.as_ref().filter(|to| to.committed) {
                 let branch = format!("refs/heads/{}", self.branch);
                 let tip = git_blocking(&self.repo, &self.hooks, &["rev-parse", &branch]);
-                let nothing = tip.is_ok_and(|tip| tip.trim() == self.base);
+                let nothing = rest_stashed || tip.is_ok_and(|tip| tip.trim() == self.base);
                 to.nothing.store(nothing, Ordering::SeqCst);
             }
         }
@@ -6401,7 +6448,7 @@ pub(crate) mod tests {
             let to = Arc::new(Handover::of_kept_commit());
             wt.hand_on(to.clone());
             if handed {
-                to.took_up();
+                wt.took_up().await;
             }
             if let Some(file) = left {
                 write_file(&wt.path, file, "half\n");
@@ -6409,6 +6456,61 @@ pub(crate) mod tests {
             to.ask();
             drop(wt);
             assert_eq!(to.undid(), undid, "{branch}");
+        }
+    }
+
+    /// Issue #4923: a task that stashed the work it was handed didn't undo it, and hands on that
+    /// it kept nothing, also when a plain `git stash` left that work's new files. One that dropped
+    /// its stash too did, though the repository has an older stash. What one made of its own is
+    /// handed on.
+    #[tokio::test]
+    async fn a_stopped_task_that_stashed_the_work_it_was_handed_didnt_undo_it() {
+        let repo = repo().await;
+        let root = tempfile::tempdir().unwrap();
+        let plain = [
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "stash",
+            "push",
+            "-q",
+        ];
+        let all = [&plain[..], &["--include-untracked"]].concat();
+        for (branch, stash, dropped, own) in [
+            ("p2p/boss/7-1", &all[..], false, false),
+            ("p2p/boss/8-1", &all[..], true, false),
+            ("p2p/boss/9-1", &plain[..], false, false),
+            ("p2p/boss/10-1", &plain[..], false, true),
+        ] {
+            let mut wt = Worktree::create(repo.path(), root.path(), branch)
+                .await
+                .unwrap();
+            wt.keep_unfinished("Half done (unfinished)".into());
+            let to = Arc::new(Handover::of_kept_commit());
+            wt.hand_on(to.clone());
+            write_file(&wt.path, "a.txt", "half\n");
+            write_file(&wt.path, "new.txt", "half\n");
+            wt.took_up().await;
+            git(&wt.path, &wt.hooks, stash).await.unwrap();
+            assert_eq!(wt.path.join("new.txt").exists(), stash == plain, "{branch}");
+            if dropped {
+                let drop_it = ["stash", "drop", "-q"];
+                git(&wt.path, &wt.hooks, &drop_it).await.unwrap();
+            }
+            if own {
+                write_file(&wt.path, "own.txt", "own\n");
+            }
+            to.ask();
+            drop(wt);
+            assert_eq!(
+                (to.undid(), to.committed_nothing()),
+                (dropped, !own),
+                "{branch}"
+            );
+            let left = to.take();
+            assert_eq!(left.is_some(), own, "{branch}: {left:?}");
+            assert!(left.is_none_or(|patch| patch.contains("+++ b/own.txt")));
         }
     }
 

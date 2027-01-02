@@ -295,8 +295,9 @@ fn start_blocker(
 /// every other member of `full`, `holder`'s machine when `holder` says the step waits for a free
 /// slot in its task budget, and each member of a machine another of `members` there reports at
 /// its budget (#2266); the member that did the work it checks (`maker`): its check stays
-/// independent (#1671); and one whose tools fail the step's checks while its holder's pass them,
-/// as squad placement skips one.
+/// independent (#1671); one whose tools fail the step's checks while its holder's pass them, as
+/// squad placement skips one; and one `cant_go_on` says can't take the unfinished work the step
+/// goes on from (see [`cant_take_up`], #4923).
 pub(super) fn shift_left_out<'a>(
     step: &Step,
     members: &[&'a PeerInfo],
@@ -304,6 +305,7 @@ pub(super) fn shift_left_out<'a>(
     full: Option<&FullMachine>,
     maker: Option<&str>,
     own: impl Fn(&PeerInfo, &str) -> Vec<String>,
+    cant_go_on: impl Fn(&PeerInfo) -> Option<String>,
 ) -> Vec<(&'a PeerInfo, String)> {
     let holder_passes = members
         .iter()
@@ -328,10 +330,29 @@ pub(super) fn shift_left_out<'a>(
                             failing.join("; ")
                         )
                     })
-                })?;
+                })
+                .or_else(|| cant_go_on(member))?;
             Some((member, why))
         })
         .collect()
+}
+
+/// Why a member can't take the unfinished work squad `step` goes on from, if `holder`, where it
+/// is queued, can: waiting there keeps that work, which moving to such a member would leave
+/// behind (#4923).
+pub(super) fn cant_take_up(
+    ctx: &RunContext,
+    step: &Step,
+    holder: &PeerInfo,
+) -> impl Fn(&PeerInfo) -> Option<String> {
+    let refusal = |work: &super::CutWork, peer: &PeerInfo| {
+        (peer.name != work.peer)
+            .then(|| super::left_work::refusal(peer, step))
+            .flatten()
+    };
+    let work =
+        super::left_work::handed_on(ctx, step).filter(|work| refusal(work, holder).is_none());
+    move |peer| refusal(work.as_ref()?, peer)
 }
 
 /// Why a squad step sent to a member of `#squad`, whose model hasn't started there, moves
@@ -684,7 +705,8 @@ pub(crate) fn check_resume_members(
 /// results of a step in such a folder (`carries`), goes only to a company-managed machine
 /// (#2311, see [`super::managed`]). A fan-in on the plan's code model now, having run out of
 /// time on its light one, goes to another machine than that try's if it can (#3830), and a squad
-/// step with unfinished work to go on from to a member that can take that if one can (#4837).
+/// step with unfinished work to go on from to a member that can take that if one can (#4837),
+/// other than the one that did the work it checks (`maker`) while another is free to (#4923).
 /// With `wakes`, for work placed to be sent, not only checked:
 /// while every member that could take a squad step is full, the Dev Box of another member that
 /// could is woken, the step's card saying so, whether its work is queued on a member or waits
@@ -827,7 +849,9 @@ pub(super) fn pick_peer(
         };
         choose(&refusal).ok()
     });
-    // One that goes on from unfinished work goes where it can, if a member can (#4837).
+    // One that goes on from unfinished work goes where it can, if a member can (#4837). Its
+    // check staying independent comes first: if only the work's maker can, any other member that
+    // may check it does (#4923).
     let goes_on = || {
         let work = super::left_work::handed_on(ctx, step)?;
         let refusal = |peer: &PeerInfo| {
@@ -837,7 +861,9 @@ pub(super) fn pick_peer(
                     .flatten()
             })
         };
-        choose(&refusal).ok()
+        choose(&refusal)
+            .ok()
+            .filter(|choice| maker != Some(choice.peer.name.as_str()))
     };
     let chosen = match elsewhere.or_else(goes_on) {
         Some(choice) => Ok(choice),

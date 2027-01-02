@@ -331,7 +331,10 @@ run that is still going (#2962). It runs again on the member that kept its unfin
 going on from that work, or on another member given that work as a patch (#4837), with twice
 the timeout of its last attempt; its card says
 `tried again now with timeout=<new>: its timeout=<old> cut it short after <n> edits` (without
-the edits when its member reported none). The
+the edits when its member reported none). When the other member can't be given that work, the card
+goes on with which work and why, such as `it isn't given 1 edit kept on <member>: its patch may
+lack what an attempt before it left (3 edits kept on <member>)` (#4923): the work stays on the
+branches of the member that kept it. The
 steps skipped behind it, and those skipped behind them, wait again and start once it is done.
 A step that is also behind another failed step stays skipped. This survives a restart of the
 boss. A resume queued for the run no longer runs the step once the run stops, and is cancelled

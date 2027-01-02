@@ -1891,7 +1891,7 @@ impl Inner {
                     moved_rounds::apply_handed_whole(wt, &taken.patch, &taken.changes).await?;
                 let (note, took_up) = match applied {
                     Ok(()) => {
-                        left.took_up();
+                        wt.took_up().await;
                         let note = format!(
                             "goes on from the work {} kept, handed on here",
                             taken.member

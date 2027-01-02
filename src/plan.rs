@@ -148,7 +148,7 @@ pub use controls::{
 pub(crate) use escalation::Escalations;
 pub use escalation::{Escalation, StepModel};
 pub use estimate::{Estimate, StepEstimate, estimate};
-pub(crate) use fan_in::{applied, unquote as unquote_git_path};
+pub(crate) use fan_in::{applied, starts_from, unquote as unquote_git_path};
 pub(crate) use finished_runs::shipped_by;
 pub use finished_runs::{RunWork, base_patch, run_pull_request, run_work};
 pub(crate) use holder_waits::{gave_up_on_holder, holds_branch};

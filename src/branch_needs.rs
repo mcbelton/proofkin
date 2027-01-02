@@ -1018,6 +1018,7 @@ pub(crate) mod tests {
                     work,
                     as_patch: false,
                     given: true,
+                    not_given: None,
                     taken_back: Vec::new(),
                 };
                 retries.retried("fix", again);
@@ -1186,6 +1187,7 @@ pub(crate) mod tests {
             work,
             as_patch: false,
             given: false,
+            not_given: None,
             taken_back: Vec::new(),
         };
         retries.retried("fix", again(work(1)));

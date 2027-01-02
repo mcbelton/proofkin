@@ -56,6 +56,9 @@ impl KeptPatch {
     }
 }
 
+/// Why work with other work kept beside it isn't handed to another member.
+pub(super) const MAY_LACK_EARLIER: &str = "its patch may lack what an attempt before it left";
+
 impl CutWork {
     /// The patch of this work, kept in `runs_dir`, else why there is none to hand on.
     pub(crate) fn patch_in(&self, runs_dir: Option<&Path>) -> Result<String, String> {
@@ -78,7 +81,7 @@ impl CutWork {
         let patch = self.patch_in(runs_dir)?;
         match self.beside.is_empty() {
             true => Ok(patch),
-            false => Err("its patch may lack what an attempt before it left".into()),
+            false => Err(MAY_LACK_EARLIER.into()),
         }
     }
 }

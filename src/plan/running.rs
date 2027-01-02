@@ -61,10 +61,10 @@ use super::round_moves::{
     round_move, round_on, round_squad,
 };
 use super::routing::{
-    StepMove, Work, checked_work_maker, fresh_recipients, gone_peer, gone_wait, held_by_machine,
-    movable, moves_off_machine, own_recipients, own_tasks_in, pausing_rounds, pick_peer,
-    queue_full_wait, rejoin, routed, shift_left_out, shift_reason, step_move, unless_moved,
-    within_pauses,
+    StepMove, Work, cant_take_up, checked_work_maker, fresh_recipients, gone_peer, gone_wait,
+    held_by_machine, movable, moves_off_machine, own_recipients, own_tasks_in, pausing_rounds,
+    pick_peer, queue_full_wait, rejoin, routed, shift_left_out, shift_reason, step_move,
+    unless_moved, within_pauses,
 };
 use super::sharing::{Gate, Receiver, Shares, kept_note};
 use super::step_clock::{StepClock, TimeoutResumes};
@@ -4135,6 +4135,7 @@ pub(crate) async fn run_plan_reporting(
                         full.as_ref(),
                         maker,
                         |member, folder| own_tasks_in(agent, member.id, folder, ctx, id),
+                        cant_take_up(ctx, &step, at),
                     )
                 }
                 _ => Vec::new(),

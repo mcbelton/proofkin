@@ -3135,9 +3135,8 @@ mod tests {
         let members: Vec<&PeerInfo> = peers.iter().collect();
         let at = peers.iter().find(|p| p.name == holder).unwrap();
         let full = FullMachine::of(at, card);
-        let left_out = shift_left_out(step, &members, holder, full.as_ref(), maker, |_, _| {
-            Vec::new()
-        });
+        let none = |_: &PeerInfo, _: &str| Vec::new();
+        let left_out = shift_left_out(step, &members, holder, full.as_ref(), maker, none, |_| None);
         let left: Vec<PeerInfo> = peers
             .iter()
             .filter(|p| p.name != holder && !left_out.iter().any(|(out, _)| out.name == p.name))
