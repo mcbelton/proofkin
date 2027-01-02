@@ -1,0 +1,12 @@
+{
+  "claims": [
+    {
+      "id": "REVIEW-ROUND-TIMED-OUT-UNKNOWN-FAILURES",
+      "area": "pull request steps",
+      "claim": "Issue #4940: When a test that CI didn't name fails in a review round's named run before that run times out, the run counts as that test's failure, not as a timeout of the tests CI named, so it goes back to the model and blocks the push if it persists.",
+      "tests": [
+        "lib::agent::pull_rounds::a_named_run_that_times_out_still_says_that_another_test_failed_in_it"
+      ]
+    }
+  ]
+}
