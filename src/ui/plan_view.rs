@@ -62,6 +62,9 @@ pub(super) struct StepCard {
     /// Checks left for CI to decide, not local passes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) left_to_ci: Vec<String>,
+    /// For `changed` in `left_to_ci`: the files whose tests no Cargo target is known to hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) left_to_ci_warning: Option<String>,
     /// Its checks its signed record has as not affected by its change, unrun, each with why
     /// (#2884), once it ended: never among `checks`, never as passed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -272,6 +275,8 @@ pub(super) struct StepWait {
 pub(super) struct CheckSeen {
     pub(super) name: String,
     pub(super) passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) warning: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) timed_out_to_ci: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,12 +554,15 @@ impl StepCard {
             .map(|check| CheckSeen {
                 name: check.name.clone(),
                 passed: check.passed,
+                warning: crate::changed_tests::unmapped_note(check).map(str::to_owned),
                 timed_out_to_ci: check.timed_out_for_ci(),
                 toolchain: check.toolchain.clone(),
                 millis: check.millis,
             })
             .collect();
         self.left_to_ci.clone_from(&evidence.left_to_ci);
+        self.left_to_ci_warning
+            .clone_from(&evidence.left_to_ci_warning);
         self.not_affected = evidence.not_affected.clone();
     }
 }
@@ -1303,6 +1311,32 @@ mod tests {
         assert_eq!(moved.kind, "squad");
         assert_eq!(moved.who, "#qa:app");
         assert_eq!(shown(&moved), (Value::Null, Value::Null));
+    }
+
+    #[test]
+    fn the_signed_changed_result_keeps_unmapped_tests_on_the_card() {
+        let id = iroh::SecretKey::generate().public();
+        let mut evidence = Evidence::new(EvidenceKind::Task, "worker", id, id, 1);
+        let note = "Not run: the tests in `tests/x/y.rs`, which no Cargo target is known to hold.";
+        for passed in [true, false] {
+            let mut result = check("changed", passed, 400);
+            result.output = format!("Ran the 1 test ...\n{note}");
+            evidence.checks = vec![result, check("fmt", true, 10)];
+            let mut card = StepCard::default();
+            card.ended(Some(&evidence));
+            let checks = json!(card.checks);
+            assert_eq!(checks[0]["warning"], note);
+            assert_eq!(checks[0]["passed"], passed);
+            assert!(checks[1].get("warning").is_none());
+        }
+        evidence.checks.clear();
+        evidence.left_to_ci = vec!["changed".into()];
+        evidence.left_to_ci_warning = Some(note.into());
+        let mut card = StepCard::default();
+        card.ended(Some(&evidence));
+        let card = json!(card);
+        assert_eq!(card["left_to_ci"], json!(["changed"]));
+        assert_eq!(card["left_to_ci_warning"], note);
     }
 
     #[test]

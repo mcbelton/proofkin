@@ -137,6 +137,7 @@ pub mod test_peers;
 pub mod tool_check;
 pub mod tool_progress;
 pub mod toolchain;
+pub mod toolsets;
 pub mod tracker;
 pub mod trust;
 pub mod ui;
