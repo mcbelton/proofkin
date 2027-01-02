@@ -48,6 +48,15 @@ async fn the_channel_check_api_posts_what_it_showed_once_and_only_for_the_owner_
     assert_eq!(stale.status, 409, "{}", stale.body);
     assert!(writes().is_empty(), "nothing is posted before a yes");
 
+    // Refused confirmations of the message shown neither post it nor use up its marker.
+    let yes = json!({ "marker": shown["marker"] });
+    let anonymous = call_ui(port, None, "POST", POST, yes.clone()).await;
+    assert_eq!(anonymous.status, 401, "{}", anonymous.body);
+    let body = yes.to_string();
+    let away = request(port, "POST", POST, remote, Some(&token), Some(&body)).await;
+    assert_eq!(away.status, 403, "{}", away.body);
+    assert!(writes().is_empty(), "a refused confirmation posts nothing");
+
     let posted = confirm(&shown["marker"]).await;
     assert_eq!(posted.status, 200, "{}", posted.body);
     assert_eq!(posted.json()["result"], "posted", "{}", posted.body);
