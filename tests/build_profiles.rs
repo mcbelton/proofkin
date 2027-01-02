@@ -10,6 +10,18 @@ fn repo_file(path: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
+/// The source of the test target `target`: tests/<target>.rs, then each file it includes at its
+/// top level, as tests/ui.rs does its areas' (#4944).
+fn test_target_source(target: &str) -> String {
+    let entry = repo_file(&format!("tests/{target}.rs")).replace("\r\n", "\n");
+    let included: Vec<String> = entry
+        .lines()
+        .filter_map(|line| line.strip_prefix("include!(\"")?.strip_suffix("\");"))
+        .map(|file| repo_file(&format!("tests/{file}")).replace("\r\n", "\n"))
+        .collect();
+    format!("{entry}\n{}", included.join("\n"))
+}
+
 /// Cargo.toml's `key = value` lines by (section, key), each value as written.
 fn manifest_values() -> HashMap<(String, String), String> {
     let mut values = HashMap::new();
@@ -3213,12 +3225,12 @@ fn the_whole_page_clock_check_runs_on_main_and_nightly_and_never_on_a_pull_reque
         .take_while(|line| *line != ")")
         .collect();
     assert!(!names.is_empty(), "{check}");
-    let ui = repo_file("tests/ui.rs").replace("\r\n", "\n");
+    let ui = test_target_source("ui");
     for name in names {
         assert!(
             ui.contains(&format!("\nasync fn {name}() {{\n"))
                 || ui.contains(&format!("\nfn {name}() {{\n")),
-            "tests/ui.rs has no test {name}"
+            "the ui target has no test {name}"
         );
     }
 
@@ -3373,18 +3385,18 @@ fn the_latency_job_builds_once_and_runs_each_strict_gate_alone_from_that_build()
         );
         assert!(after < at(name), "{name} is out of order");
         after = at(name);
-        let source = repo_file(&format!("tests/{target}.rs")).replace("\r\n", "\n");
+        let source = test_target_source(target);
         for test in tests {
             assert!(
                 source.contains(&format!("\nfn {test}() {{\n"))
                     || source.contains(&format!("\nasync fn {test}() {{\n")),
-                "tests/{target}.rs has no test {test}"
+                "the {target} target has no test {test}"
             );
         }
     }
 
     // The gates name their tests exactly, so a new test of a strict budget must be added here.
-    let ui = repo_file("tests/ui.rs");
+    let ui = test_target_source("ui");
     let named: Vec<&str> = STRICT_GATES
         .iter()
         .flat_map(|gate| gate.3)
@@ -3583,7 +3595,7 @@ fn the_strict_load_budget_runs_alone_in_a_release_build_in_the_latency_job() {
             "{run}"
         );
     }
-    let ui = repo_file("tests/ui.rs").replace("\r\n", "\n");
+    let ui = test_target_source("ui");
     assert!(ui.contains(&format!("\nconst STRICT_LOAD_BUDGET: &str = \"{FLAG}\";\n")));
 
     let sets = |text: &str| {
